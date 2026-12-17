@@ -165,20 +165,6 @@ private data class DividendHistoryEditDraft(
     val defaultAnnualDividend: Double?
 )
 
-private fun formatMarketDailyChange(security: com.kurogane.dividend.data.CloudflareSecurity?): String? {
-    security ?: return null
-    val previousClose = security.marketPreviousClose?.takeIf { it.isFinite() && it > 0.0 } ?: return null
-    val change = security.marketPriceChange?.takeIf { it.isFinite() } ?: return null
-    val changePercent = security.marketPriceChangePercent?.takeIf { it.isFinite() } ?: return null
-    val quoteDate = security.marketPriceDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return null
-    if (previousClose + change <= 0.0) return null
-    val amountSign = if (change < 0.0) "−" else "+"
-    val amount = com.kurogane.dividend.model.formatStockPriceDisplay(
-        kotlin.math.abs(change), security.code, date = quoteDate
-    )
-    return "$amountSign$amount (${String.format(Locale.JAPAN, "%+.2f%%", changePercent)})"
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StockDetailScreen(
@@ -204,6 +190,7 @@ fun StockDetailScreen(
     val securityCategories by viewModel.securityCategories.collectAsStateWithLifecycle()
     val cloudflareSecurityData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
     val exchangeRate by viewModel.exchangeRate.collectAsStateWithLifecycle()
+    val publishedQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
     val usTaxDeduction by viewModel.usTaxDeduction.collectAsStateWithLifecycle()
     val localSnackbarHostState = remember { SnackbarHostState() }
     val snackbarHostState = sharedSnackbarHostState ?: localSnackbarHostState
@@ -244,7 +231,15 @@ fun StockDetailScreen(
         lookupFinished = true
     }
     val currentHolding = com.kurogane.dividend.model.StockDetailResolver.resolve(stockCode, holdings, watchlist, resolvedSecurity)?.let { holding ->
-        val price = resolvedSecurity?.marketPrice?.takeIf { it.isFinite() && it > 0.0 } ?: holding.price
+        val japanese = holding.category == com.kurogane.dividend.model.Category.JAPAN
+        val publishedQuote = if (japanese) publishedQuotes[normalizeJapaneseSecurityCode(holding.code)] else null
+        val detailQuote = if (japanese) resolvedSecurity?.let { security ->
+            com.kurogane.dividend.model.PublishedJapaneseQuote.from(
+                security.code, security.marketPriceDate, security.marketPrice, security.marketPreviousClose, security.marketPriceCurrency
+            )
+        } else null
+        val displayedQuote = publishedQuote ?: detailQuote
+        val price = displayedQuote?.close ?: resolvedSecurity?.marketPrice?.takeIf { it.isFinite() && it > 0.0 } ?: holding.price
         val securityHasDividend = resolvedSecurity?.annualDividendPerShare?.let { it > 0.0 } == true
         val noDividendConfirmed = when {
             securityHasDividend -> false
@@ -268,12 +263,10 @@ fun StockDetailScreen(
             resolvedSecurity?.marketYieldSource != "yfinance_reported_dividendYield" && dps == irbankYieldDps
         }
         val displayYield = yfinanceYieldRate ?: irbankYieldRate ?: calculatedYield
-        val marketDailyChange = formatMarketDailyChange(resolvedSecurity)
-        val marketChangePositive = resolvedSecurity?.marketPriceChange
-            ?.takeIf { marketDailyChange != null }?.let { it >= 0.0 }
+        val marketDailyChange = displayedQuote?.movement()
         val resolved = holding.copy(price = price, dps = dps, yieldRate = displayYield,
-            dailyChange = marketDailyChange ?: holding.dailyChange.takeIf { it.isNotBlank() } ?: "—",
-            isPositive = marketChangePositive ?: holding.isPositive,
+            dailyChange = if (japanese) marketDailyChange ?: "—" else holding.dailyChange.takeIf { it.isNotBlank() } ?: "—",
+            isPositive = if (japanese) displayedQuote?.isPositive ?: true else holding.isPositive,
             isNoDividendConfirmed = noDividendConfirmed,
             irbankYieldRate = irbankYieldRate,
             irbankYieldDps = irbankYieldDps,

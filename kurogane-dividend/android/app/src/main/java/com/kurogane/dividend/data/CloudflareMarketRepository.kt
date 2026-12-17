@@ -139,7 +139,8 @@ data class CloudflareSecurity(
     val marketPreviousClose: Double? = null,
     val marketPriceChange: Double? = null,
     val marketPriceChangePercent: Double? = null,
-    val marketPriceDate: String? = null
+    val marketPriceDate: String? = null,
+    val marketPriceCurrency: String? = null
 )
 
 data class CloudflareDataRetrieval(
@@ -192,7 +193,9 @@ data class CloudflareMarketQuote(
     val quoteDate: String? = null,
     val sourceLabel: String? = null,
     val licenseNote: String? = null,
-    val processedBy: String? = null
+    val processedBy: String? = null,
+    val previousClose: Double? = null,
+    val currency: String? = null
 )
 
 data class CloudflarePriceCatalogSnapshot(
@@ -299,6 +302,7 @@ class CloudflareMarketRepository(
     @Volatile
     private var cachedSearchCatalogQuotes: CachedSearchCatalogQuotes? = null
     private val searchCatalogQuotesLock = Any()
+    @Volatile private var legacyQuoteEndpoint = false
     private val searchResults = SearchResultCache()
     private val searchQuotes = SearchQuoteCache()
 
@@ -538,6 +542,7 @@ class CloudflareMarketRepository(
             marketPriceChangePercent = marketQuote?.numberOrNull("change_percent")
                 ?.takeIf { !catalogPriceIsNewer },
             marketPriceDate = if (catalogPriceIsNewer) catalogQuote?.quoteDate else detailQuoteDate,
+            marketPriceCurrency = marketQuote?.stringOrNull("currency")?.takeUnless { catalogPriceIsNewer },
             marketYieldRate = if (root.hasUnknownDividendStatus()
                 && root.stringOrNull("market_yield_source") != "yfinance_reported_dividendYield") null else
                 root.numberOrNull("market_yield_rate")
@@ -646,7 +651,8 @@ class CloudflareMarketRepository(
     /** Fetches requested notification quotes from existing YFinance v2 security records only. */
     suspend fun fetchTargetedPriceSnapshot(
         codes: Collection<String>,
-        marketDataDate: LocalDate = TseTradingCalendar.latestCompletedSessionDate()
+        marketDataDate: LocalDate = TseTradingCalendar.latestCompletedSessionDate(),
+        expectedRunId: String? = null
     ): CloudflarePriceCatalogSnapshot = withContext(ioDispatcher) {
         val requestedCodes = codes.map(::normalizeJapaneseSecurityCode)
             .filter { it.matches(Regex("[A-Z0-9]{4,5}")) }
@@ -654,7 +660,7 @@ class CloudflareMarketRepository(
         if (requestedCodes.isEmpty()) return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), null)
 
         val requestedDate = marketDataDate.toString()
-        var generation: String? = null
+        var generation = expectedRunId
         val quotes = linkedMapOf<String, CloudflareMarketQuote>()
         for (batch in requestedCodes.chunked(NOTIFICATION_PRICE_BATCH_SIZE)) {
             val requestBody = JSONObject()
@@ -662,7 +668,20 @@ class CloudflareMarketRepository(
                 .put("market_data_date", requestedDate)
             generation?.let { requestBody.put("run_id", it) }
             val response = try {
-                postJson("/api/v1/notification-prices", requestBody)
+                // Some deployments predate POST support. Fall back only on an explicit
+                // method rejection, never on rate limits or publication conflicts.
+                val posted = if (legacyQuoteEndpoint) null else try {
+                    postJson("/api/v1/notification-prices", requestBody)
+                } catch (error: MarketHttpException) {
+                    if (error.status != 405) throw error
+                    legacyQuoteEndpoint = true
+                    null
+                }
+                posted ?: run {
+                    val codesParam = URLEncoder.encode(batch.joinToString(","), Charsets.UTF_8.name())
+                    val pin = generation?.let { "&run_id=$it" }.orEmpty()
+                    getJson("/api/v1/live-quotes?codes=$codesParam$pin", bypassHttpCache = true)
+                }
             } catch (error: MarketHttpException) {
                 val retryable = error.status == 408 || error.status == 425 || error.status == 429 || error.status in 500..599
                 if (generation == null || !retryable) throw error
@@ -717,7 +736,9 @@ class CloudflareMarketRepository(
                     quoteDate = quoteDate,
                     sourceLabel = attribution?.stringOrNull("source_label"),
                     licenseNote = attribution?.stringOrNull("license_note"),
-                    processedBy = attribution?.stringOrNull("processed_by")
+                    processedBy = attribution?.stringOrNull("processed_by"),
+                    previousClose = item.numberOrNull("previous_close"),
+                    currency = item.stringOrNull("currency")
                 )
             }
         }
