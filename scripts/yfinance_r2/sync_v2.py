@@ -7,6 +7,7 @@ import hashlib
 import gzip
 import json
 import math
+from numbers import Real
 import os
 import re
 import sys
@@ -581,7 +582,7 @@ def put_json_if_changed(client: Any, bucket: str, key: str, value: dict[str, Any
 
 
 def finite_number(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, Real):
         return None
     result = float(value)
     return result if math.isfinite(result) else None
@@ -1156,13 +1157,20 @@ def fetch_repaired_action_history(ticker: Any, as_of: date, *, period: str = "ma
     return fresh_dividends, fresh_splits, coverage_start, coverage_end
 
 
-def fetch_daily_history_with_actions(ticker: Any, as_of: date, *, period: str = "1y") -> tuple[
+def fetch_daily_history_with_actions(ticker: Any, as_of: date, *, period: str = "1y",
+                                     bounded: bool = False) -> tuple[
     list[dict[str, Any]], Any
 ]:
     """Fetch one daily chart containing both the current close and action columns."""
-    count_yfinance_call(f"history_daily_{period}_with_actions")
+    # Yahoo's rolling window can omit the last session. A separate date-range
+    # request bypasses that window while retaining the action history we need.
+    window = {"period": period}
+    if bounded:
+        window = {"start": (as_of - timedelta(days=370 if period == "1y" else 14)).isoformat(),
+                  "end": (as_of + timedelta(days=1)).isoformat()}
+    count_yfinance_call(f"history_daily_{period}_with_actions" + ("_bounded" if bounded else ""))
     frame = ticker.history(
-        period=period, interval="1d", auto_adjust=False, actions=True,
+        **window, interval="1d", auto_adjust=False, actions=True,
         repair=False, keepna=True, raise_errors=True,
         timeout=float(os.environ.get("YFINANCE_HTTP_TIMEOUT_SECONDS", "30")),
     )
@@ -1175,6 +1183,25 @@ def fetch_daily_history_with_actions(ticker: Any, as_of: date, *, period: str = 
         if row_date is not None and row_date <= as_of and close is not None:
             daily_rows.append({"date": row_date.isoformat(), "close": close})
     return daily_rows, frame
+
+
+def fetch_session_history(ticker: Any, as_of: date, period: str) -> tuple[list[dict[str, Any]], Any]:
+    rows = []
+    try:
+        rows, frame = fetch_daily_history_with_actions(ticker, as_of, period=period)
+        completed_close_for_session(rows, as_of)
+        return rows, frame
+    except RuntimeError as exc:
+        if not str(exc).startswith(("yfinance returned no closing price", "yfinance returned no daily price")):
+            raise
+    retry, retry_frame = fetch_daily_history_with_actions(ticker, as_of, period=period, bounded=True)
+    try:
+        completed_close_for_session(retry, as_of)
+    except RuntimeError as exc:
+        raise RuntimeError(f"missing {as_of} after bounded retry; "
+                           f"rolling latest={max((row['date'] for row in rows), default=None)}, "
+                           f"bounded latest={max((row['date'] for row in retry), default=None)}") from exc
+    return retry, retry_frame
 
 
 def action_candidate_from_history(frame: Any, as_of: date) -> tuple[
@@ -2465,6 +2492,7 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     info_last_attempt_at = prior_sync.get("info_last_attempt_at")
     info_last_attempt_status = prior_sync.get("info_last_attempt_status")
     info_refresh_failure = prior_sync.get("info_refresh_failure")
+    profile_recovery_history = None
     if already_fetched_this_session:
         info = cached_company_info()
     elif refresh_info_now:
@@ -2483,7 +2511,16 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             info_last_fetched_at = iso_now()
         except Exception as exc:
             if not cached_info_available:
-                raise
+                # Company metadata and chart availability are independent.
+                # Only continue without a profile if the chart proves today's close.
+                if exception_http_status(exc) != 404:
+                    raise
+                try:
+                    profile_recovery_history = fetch_session_history(ticker, as_of, "1y")
+                except Exception as chart_error:
+                    if classify_yfinance_error(chart_error) == "no_data":
+                        raise exc from chart_error
+                    raise
             info = cached_company_info()
             info_refresh_failed = True
             info_last_attempt_status = "failed"
@@ -2556,7 +2593,9 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     prior_price = prior_current.get("price") if isinstance(prior_current.get("price"), dict) else {}
     market_history_frame = None
     market_history_error: Exception | None = None
-    if same_session_retry and str(prior_price.get("date") or "")[:10] == as_of.isoformat():
+    if (same_session_retry and str(prior_price.get("date") or "")[:10] == as_of.isoformat()
+            and (finite_number(prior_price.get("close")) or 0) > 0
+            and prior_field_status.get("price", "available") == "available"):
         latest = {"date": prior_price["date"], "close": prior_price.get("close")}
         price_status = str(prior_field_status.get("price") or "available")
     else:
@@ -2564,8 +2603,8 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             nonlocal market_history_frame, market_history_error
             try:
                 quote_period = "5d" if forced_repair_expected or skip_action_retry else "1y"
-                daily_rows, market_history_frame = fetch_daily_history_with_actions(
-                    ticker, as_of, period=quote_period,
+                daily_rows, market_history_frame = profile_recovery_history or fetch_session_history(
+                    ticker, as_of, quote_period,
                 )
                 return daily_rows
             except Exception as exc:
@@ -3725,6 +3764,10 @@ def catalog_item_from_documents(code: str, security: dict[str, Any], profile: di
         "price": price.get("close"),
         "quote_date": price.get("date"),
         "currency": price.get("currency"),
+        **({"previous_close": stored_previous}
+           if field_status.get("price") == "available" and price.get("currency") == "JPY"
+           and (stored_previous := finite_number(price.get("previous_close"))) is not None
+           and stored_previous > 0 else {}),
         "annual_dividend_per_share": annual_dps,
         "trailing_12_month_distribution_per_share": dividend.get("trailing_12_month_per_share"),
         "dividend_period": yield_basis or "unknown",
@@ -3836,6 +3879,34 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
         "ranking": "security_code",
         "items": items,
     }
+
+
+def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
+                                previous: dict[str, Any] | None, universe_size: int) -> None:
+    """Never advance the public catalog on widespread quote loss."""
+    day = session_date.isoformat()
+    items = catalog["items"]
+    fresh = {row["code"] for row in items if row.get("quote_date") == day
+             and (finite_number(row.get("price")) or 0) > 0}
+    prior = {row["code"] for row in (previous or {}).get("items", [])
+             if (finite_number(row.get("price")) or 0) > 0}
+    expected = max(len(items), len(prior), universe_size)
+    print(f"Closing prices for {day}: fresh={len(fresh)}, expected={expected}", flush=True)
+    if not fresh or len(fresh) * 100 < expected * 95:
+        raise RuntimeError(f"Refusing catalog publication: less than 95% current closes for {day}")
+    lost = prior - fresh
+    if (previous or {}).get("market_data_date") == day and any(
+        row["code"] in lost and row.get("quote_date") == day
+        for row in previous["items"]
+    ):
+        raise RuntimeError(f"Refusing same-session loss of published closes for {day}")
+    for row in items:
+        if row["code"] not in fresh:
+            # Keep identity and dividends searchable without publishing a stale quote.
+            row.update(price=None, quote_date=None, yield_rate=None, yield_source=None,
+                       status="failed", failure_reason=row.get("failure_reason") or f"No close for {day}")
+            row.pop("income_advice", None)
+            row.pop("previous_close", None)
 
 
 def write_sync_metrics_artifact(path: str | Path, report: dict[str, Any]) -> None:
@@ -3950,7 +4021,21 @@ def run(
         for field in ("security_type", "jquants_product_category"):
             if security.get(field) is None and previous.get(field) is not None:
                 security[field] = previous[field]
-    previous_catalog = read_json(client, bucket, object_key("catalog", "current.json"))
+    manifest_key = object_key("manifest.json")
+    prior_manifest = read_json(client, bucket, manifest_key)
+    prior_active = prior_manifest.get("active_generation") if isinstance(prior_manifest, dict) else None
+    if prior_manifest is not None:
+        if (not isinstance(prior_active, str)
+                or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:-[0-9a-f]{32})?", prior_active)
+                or date_value(prior_active[:10]) is None):
+            raise RuntimeError("Refusing sync against an invalid catalog manifest")
+        previous_catalog = read_json(client, bucket, object_key("catalog", "generations", f"{prior_active}.json"))
+        if not isinstance(previous_catalog, dict) or previous_catalog.get("generation") != prior_active \
+                or previous_catalog.get("market_data_date") != prior_active[:10] \
+                or not isinstance(previous_catalog.get("items"), list):
+            raise RuntimeError("Refusing sync without the committed catalog generation")
+    else:
+        previous_catalog = read_json(client, bucket, object_key("catalog", "current.json"))
     previous_catalog_items = {
         str(row.get("code")): row
         for row in (previous_catalog or {}).get("items", [])
@@ -3961,9 +4046,11 @@ def run(
     schedule_state = read_json(client, bucket, schedule_key) or {}
     phase_seconds["initial_r2_state"] = round(time.perf_counter() - phase_started, 3)
     active_session = date_value(schedule_state.get("active_session_date"))
-    if active_session is not None and active_session > session_date:
+    published_session = date_value(prior_active[:10]) if prior_active else None
+    latest_active = max((day for day in (active_session, published_session) if day is not None), default=None)
+    if latest_active is not None and latest_active > session_date:
         print(
-            f"Skipping stale scheduled session {session_date}; R2 already publishes newer session {active_session}.",
+            f"Skipping stale scheduled session {session_date}; R2 already publishes newer session {latest_active}.",
             flush=True,
         )
         return 0
@@ -4150,6 +4237,7 @@ def run(
         client, bucket, fetched, session_date, previous_catalog,
         processed_items=processed_items, failures=failures,
     )
+    validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched))
     generation = catalog["generation"]
     income_advice_catalog = {
         "schema_version": 1,
@@ -4175,7 +4263,6 @@ def run(
         "session_date": session_date.isoformat(), "security_count": len(fetched), "securities": universe_rows,
     })
     put_json_if_changed(client, bucket, object_key("catalog", "generations", f"{generation}.json"), catalog)
-    put_json_if_changed(client, bucket, object_key("catalog", "current.json"), catalog)
     put_json_if_changed(client, bucket, object_key("derived", "income_advice", "current.json"), income_advice_catalog)
     phase_seconds["catalog_publication"] = round(time.perf_counter() - phase_started, 3)
     elapsed_seconds = round(time.perf_counter() - started_at, 3)
@@ -4224,9 +4311,21 @@ def run(
             "december_end_session": december_end_session,
         },
     }
-    put_json_if_changed(client, bucket, object_key("publications", "current.json"), publication)
-    put_json_if_changed(client, bucket, object_key("manifest.json"), {
+    # The sync workflow serializes its runs. Do not replace a manifest that
+    # changed since collection started (e.g. a separately triggered writer).
+    # This check is not a cross-writer atomic compare-and-set.
+    if read_json(client, bucket, manifest_key) != prior_manifest:
+        raise RuntimeError("Refusing to replace a catalog manifest changed during collection")
+    previous_active = [prior_active] if prior_active else []
+    historic = (prior_manifest or {}).get("previous_active_generations")
+    if isinstance(historic, list):
+        previous_active.extend(value for value in historic[:8]
+                               if isinstance(value, str)
+                               and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:-[0-9a-f]{32})?", value)
+                               and date_value(value[:10]) is not None)
+    put_json_if_changed(client, bucket, manifest_key, {
         "schema_version": 1, "active_generation": generation,
+        "previous_active_generations": list(dict.fromkeys(previous_active))[:8],
         "generated_at": iso_now(), "source": "Yahoo Finance via yfinance",
         "yfinance_version": yf.__version__,
         "universe_source": universe_source,
@@ -4235,6 +4334,9 @@ def run(
         "security_count": len(fetched),
         "catalog_count": len(catalog["items"]),
     })
+    # These mutable compatibility mirrors are never modern quote authorities.
+    put_json_if_changed(client, bucket, object_key("publications", "current.json"), publication)
+    put_json_if_changed(client, bucket, object_key("catalog", "current.json"), catalog)
     put_json_if_changed(client, bucket, schedule_key, {
         "schema_version": 1,
         "active_session_date": session_date.isoformat(),

@@ -274,7 +274,8 @@ async function appDefinitionDocument(env, key) {
   return readDefinitionFromR2(env, key);
 }
 
-async function latestMarketForSecurity(env, displayCode, { catalogItem = null, activeUniverseMember = false } = {}) {
+async function latestMarketForSecurity(env, displayCode,
+  { catalogItem = null, activeUniverseMember = false, committedMarketDate = null } = {}) {
   if (!env.MARKET_DATA) return null;
   const normalizedCode = yfinanceV2Code(displayCode);
   let profileDocument = null;
@@ -287,8 +288,8 @@ async function latestMarketForSecurity(env, displayCode, { catalogItem = null, a
     profileDocument = profile;
     if (current) {
       const profile = profileDocument || {};
-      const price = current.price || {};
-      const valuation = calculateDailyValuation(current);
+      const price = (committedMarketDate ? committedQuote(catalogItem, committedMarketDate) : current.price) || {};
+      const valuation = calculateDailyValuation({ ...current, price });
       const summary = {
         ...(current.statistics || {}),
         trailingPE: valuation.per,
@@ -310,14 +311,15 @@ async function latestMarketForSecurity(env, displayCode, { catalogItem = null, a
         source: current.source || 'Yahoo Finance via yfinance',
         // Updating financials/current metadata does not refresh the quote.
         generated_at: /^\d{4}-\d{2}-\d{2}$/.test(price.date || '') ? `${price.date}T06:00:00.000Z` : null,
-        status: current.field_status?.price ?? null,
+        status: committedMarketDate ? price.close > 0 ? 'available' : 'empty' : current.field_status?.price ?? null,
       }};
     }
   }
   if (catalogItem) {
-    const catalogPrice = finiteNumber(catalogItem.price);
+    const committed = committedMarketDate ? committedQuote(catalogItem, committedMarketDate) : null;
+    const catalogPrice = committedMarketDate ? committed?.close ?? null : finiteNumber(catalogItem.price);
     const close = catalogPrice !== null && catalogPrice > 0 ? catalogPrice : null;
-    const rawQuoteDate = String(catalogItem.quote_date || '');
+    const rawQuoteDate = String((committedMarketDate ? committed?.date : catalogItem.quote_date) || '');
     const quoteDate = /^\d{4}-\d{2}-\d{2}$/.test(rawQuoteDate) ? rawQuoteDate : null;
     return {
       summary: { ...catalogItem, symbol: `${normalizedCode}.T`, shortName: catalogItem.name || null },
@@ -675,7 +677,15 @@ function selectedDividendSource(dividend) {
 async function readV2Json(env, key) {
   return sharedMarketJson(env, key, async () => {
     const object = await env.MARKET_DATA?.get(key);
-    return object ? object.json() : null;
+    if (!object) return null;
+    const document = await object.json();
+    // Sync retains the last known close internally for recovery. A failed
+    // price field is never a current quote, even if the old close is positive.
+    if (key.startsWith(`${YFINANCE_V2_ROOT}/securities/`) && key.endsWith('/current.json')
+        && document?.field_status?.price === 'failed') {
+      return { ...document, price: null };
+    }
+    return document;
   });
 }
 
@@ -720,17 +730,95 @@ async function readV2DividendHistoryBounds(env, symbol) {
 
 const CATALOG_GENERATION_PATTERN = /^\d{4}-\d{2}-\d{2}(?:-[0-9a-f]{32})?$/;
 
-async function readV2Catalog(env, generation = '') {
-  const key = generation
-    ? `${YFINANCE_V2_ROOT}/catalog/generations/${generation}.json`
-    : `${YFINANCE_V2_ROOT}/catalog/current.json`;
-  const catalog = await readV2Json(env, key);
+const COMMITTED_CATALOG = Symbol('committedCatalog');
+
+class UncommittedCatalogError extends Error {}
+
+function validCatalogDay(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+function validCatalogGeneration(value) {
+  return typeof value === 'string' && CATALOG_GENERATION_PATTERN.test(value)
+    && validCatalogDay(value.slice(0, 10));
+}
+
+async function readV2Manifest(env) {
+  // A null object alone means legacy absence. Parse failure or a present
+  // malformed pointer must not fall back to catalog/current.json.
+  const object = await env.MARKET_DATA?.get(`${YFINANCE_V2_ROOT}/manifest.json`);
+  return object ? { value: await object.json() } : null;
+}
+
+function manifestActiveGeneration(manifest) {
+  const generation = manifest?.value?.active_generation;
+  return validCatalogGeneration(generation) ? generation : null;
+}
+
+async function readCatalogGeneration(env, generation) {
+  const document = await readV2Json(env, `${YFINANCE_V2_ROOT}/catalog/generations/${generation}.json`);
+  return document?.generation === generation && document.market_data_date === generation.slice(0, 10)
+    && Array.isArray(document.items) ? document : null;
+}
+
+function committedQuote(row, marketDataDate) {
+  const close = finiteNumber(row?.price);
+  if (!(close > 0) || row.quote_date !== marketDataDate || !validCatalogDay(marketDataDate)) return null;
+  // Legacy immutable generations have no previous close; don't borrow a
+  // change from a mutable symbol document, even on the same trading day.
+  const previous = finiteNumber(row.previous_close);
+  const currency = typeof row.currency === 'string' && /^[A-Z]{3}$/.test(row.currency) ? row.currency : null;
+  const quote = { close, date: marketDataDate, currency };
+  if (previous > 0 && currency === 'JPY') {
+    const change = close - previous;
+    quote.previous_close = previous;
+    quote.change = Number(change.toFixed(8));
+    quote.change_percent = Number((100 * change / previous).toFixed(8));
+  }
+  return quote;
+}
+
+async function readV2Catalog(env, requestedGeneration = '', knownManifest = undefined) {
+  let manifest;
+  try {
+    manifest = knownManifest === undefined ? await readV2Manifest(env) : knownManifest;
+  } catch {
+    return null;
+  }
+  let catalog;
+  if (manifest) {
+    const active = manifestActiveGeneration(manifest);
+    if (!active) return null;
+    const allowed = Array.isArray(manifest.value.previous_active_generations)
+      ? manifest.value.previous_active_generations.slice(0, 8).filter(validCatalogGeneration) : [];
+    if (requestedGeneration && requestedGeneration !== active && !allowed.includes(requestedGeneration)) {
+      throw new UncommittedCatalogError();
+    }
+    try {
+      catalog = await readCatalogGeneration(env, requestedGeneration || active);
+    } catch {
+      return null;
+    }
+  } else {
+    const key = requestedGeneration
+      ? `${YFINANCE_V2_ROOT}/catalog/generations/${requestedGeneration}.json`
+      : `${YFINANCE_V2_ROOT}/catalog/current.json`;
+    catalog = await readV2Json(env, key);
+  }
   if (!catalog || !Array.isArray(catalog.items)) return catalog;
   return {
     ...catalog,
-    items: catalog.items.map(row => row?.dividend_period !== 'trailing_12_months'
-      ? row
-      : row?.dividend_status === 'no_dividend'
+    [COMMITTED_CATALOG]: Boolean(manifest),
+    items: catalog.items.map(raw => {
+      // A historical committed catalog can predate the collector's omission of
+      // obsolete quote values, so normalize those on read as well.
+      const row = manifest && !committedQuote(raw, catalog.market_data_date)
+        ? { ...raw, price: null, quote_date: null, previous_close: undefined, yield_rate: null, yield_source: null }
+        : raw;
+      if (row?.dividend_period !== 'trailing_12_months') return row;
+      return row.dividend_status === 'no_dividend'
         ? {
             ...row,
             annual_dividend_per_share: 0,
@@ -744,7 +832,8 @@ async function readV2Catalog(env, generation = '') {
           dividend_period: 'unknown',
           yield_rate: null,
           yield_basis: null,
-        }),
+        };
+    }),
   };
 }
 
@@ -2645,11 +2734,41 @@ export default {
       if (!await enforceRateLimit(request, env, `public:${route}`, config.rate_limit_public, '', config)) {
         return rateLimitedResponse(config);
       }
+      let publicationMode = null;
+      let committedRows = null;
+      let committedGeneration = null;
+      let committedCatalogTime = null;
       return notificationPricesPostResponse(request, env, {
         json,
         normalizeCode: yfinanceV2Code,
-        readPublication: async () => readV2Json(env, `${YFINANCE_V2_ROOT}/publications/current.json`),
+        readPublication: async () => {
+          const manifest = await readV2Manifest(env);
+          if (!manifest) {
+            if (publicationMode === 'committed') return null;
+            publicationMode = 'legacy';
+            return readV2Json(env, `${YFINANCE_V2_ROOT}/publications/current.json`);
+          }
+          if (publicationMode === 'legacy') return null;
+          publicationMode = 'committed';
+          const generation = manifestActiveGeneration(manifest);
+          const publishedAt = manifest.value?.generated_at;
+          if (!generation || typeof publishedAt !== 'string' || !Number.isFinite(Date.parse(publishedAt))) return null;
+          if (!committedGeneration) {
+            const catalog = await readCatalogGeneration(env, generation);
+            if (!catalog || !Number.isFinite(Date.parse(catalog.generated_at))
+              || Date.parse(catalog.generated_at) > Date.parse(publishedAt)) return null;
+            committedGeneration = generation;
+            committedCatalogTime = catalog.generated_at;
+            committedRows = new Map(catalog.items.map(row => [String(row.code || '').toUpperCase(), row]));
+          }
+          return { generation, market_data_date: generation.slice(0, 10), last_completed_at: publishedAt };
+        },
         readSecurity: async (_requestEnv, code) => {
+          if (publicationMode === 'committed') {
+            const row = committedRows?.get(code);
+            const price = committedQuote(row, committedGeneration.slice(0, 10));
+            return price ? { price, updated_at: committedCatalogTime, source: 'Yahoo Finance via yfinance' } : null;
+          }
           const symbol = yfinanceV2Symbol(code);
           return symbol ? readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`) : null;
         },
@@ -3220,10 +3339,11 @@ export default {
           const itemYield = irbankDividend.dividend_status === 'unknown' ? null : irbankDividend.dividend_status === 'no_dividend' ? 0 : yieldFromDividend(
             row.price, irbankDividend.annual_dps, irbankDividend.yield_rate, null, catalogYield,
           );
+          const published = catalog[COMMITTED_CATALOG] ? committedQuote(row, marketDataDate) : null;
           const item = {
             code: row.code,
-            price: row.price,
-            quote_date: row.quote_date,
+            price: catalog[COMMITTED_CATALOG] ? published?.close ?? null : row.price,
+            quote_date: catalog[COMMITTED_CATALOG] ? published?.date ?? null : row.quote_date,
             annual_dividend_per_share: irbankDividend.annual_dps,
             trailing_12_month_distribution_per_share: row.trailing_12_month_distribution_per_share,
             dividend_period: irbankDividend.dividend_period,
@@ -3249,14 +3369,21 @@ export default {
             ? await readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`)
             : null;
           const selected = searchDividend(row, issuerDividend, current);
-          const quote = row.security_type === 'reit' && selected.dividend_amount_basis === 'yfinance_forward_dividend_rate'
-            ? reitForwardQuote(row, current) : null;
-          const close = quote ? quote.price : finiteNumber(current?.price?.close) ?? finiteNumber(row.price);
+          const committed = catalog[COMMITTED_CATALOG] ? committedQuote(row, marketDataDate) : null;
+          const quote = !catalog[COMMITTED_CATALOG] && row.security_type === 'reit'
+            && selected.dividend_amount_basis === 'yfinance_forward_dividend_rate' ? reitForwardQuote(row, current) : null;
+          const useCurrent = !catalog[COMMITTED_CATALOG]
+            && current?.price?.date >= marketDataDate && finiteNumber(current.price.close) > 0;
+          const close = catalog[COMMITTED_CATALOG] ? committed?.close ?? null
+            : quote ? quote.price : useCurrent ? finiteNumber(current.price.close) : finiteNumber(row.price);
           const selectedYield = searchYield(close, selected);
           return {
             ...item,
-            price: close ?? item.price,
-            quote_date: quote ? quote.date : current?.price?.date ?? item.quote_date,
+            price: catalog[COMMITTED_CATALOG] ? close : close ?? item.price,
+            quote_date: catalog[COMMITTED_CATALOG] ? committed?.date ?? null
+              : quote ? quote.date : useCurrent ? current.price.date : item.quote_date,
+            ...(committed?.previous_close > 0
+              ? { previous_close: committed.previous_close, currency: committed.currency } : {}),
             annual_dividend_per_share: selected.annual_dps,
             dividend_period: selected.dividend_period,
             dividend_amount_basis: selected.dividend_amount_basis,
@@ -3275,7 +3402,8 @@ export default {
           items, next_cursor: requestedCodes ? null : nextOffset < catalogItems.length ? String(nextOffset) : null });
         response.headers.set('cache-control', 'public, max-age=300');
         return response;
-      } catch {
+      } catch (error) {
+        if (error instanceof UncommittedCatalogError) return json({ error: 'catalog_generation_mismatch' }, 409);
         return json({ error: 'live_quotes_unavailable' }, 503);
       }
     }
@@ -3405,9 +3533,10 @@ export default {
           const current = issuer.forecast == null && yahooForwardEligible(row) && symbol
             ? await readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`) : null;
           const dividend = searchDividend(row, issuer, current);
-          const quote = row.security_type === 'reit' && dividend.dividend_amount_basis === 'yfinance_forward_dividend_rate'
-            ? reitForwardQuote(row, current) : null;
-          const price = quote ? quote.price : finiteNumber(current?.price?.close) ?? finiteNumber(row.price);
+          const quote = !v2Catalog[COMMITTED_CATALOG] && row.security_type === 'reit'
+            && dividend.dividend_amount_basis === 'yfinance_forward_dividend_rate' ? reitForwardQuote(row, current) : null;
+          const price = v2Catalog[COMMITTED_CATALOG] ? committedQuote(row, v2Catalog.market_data_date)?.close ?? null
+            : quote ? quote.price : finiteNumber(current?.price?.close) ?? finiteNumber(row.price);
           const yieldRate = searchYield(price, dividend);
           return {
             code: row.code,
@@ -3539,12 +3668,13 @@ export default {
         || null;
       const selectedDividend = searchDividend(item, irbankDividendForCode(irbankDividendIndex, code), current);
       const selectedDps = selectedDividend.annual_dps;
-      const valuation = calculateDailyValuation(current);
-      const reportedYield = current.statistics?.dividendYield;
+      const price = catalog[COMMITTED_CATALOG] ? committedQuote(item, catalog.market_data_date) : current.price;
+      const valuation = calculateDailyValuation({ ...current, price });
+      const reportedYield = catalog[COMMITTED_CATALOG] ? null : current.statistics?.dividendYield;
       const marketYieldRate = selectedDividend.dividend_amount_basis === 'yfinance_forward_dividend_rate'
-        ? searchYield(current.price?.close, selectedDividend)
+        ? searchYield(price?.close, selectedDividend)
         : selectedDividend.dividend_status === 'unknown' ? null : selectedDividend.dividend_status === 'no_dividend' ? 0 : yieldFromDividend(
-        current.price?.close, selectedDps, selectedDividend.yield_rate, reportedYield,
+        price?.close, selectedDps, selectedDividend.yield_rate, reportedYield,
       );
       const infoFailure = sync?.info_refresh_failure || {};
       const companyInfoHasData = Boolean(
@@ -3576,7 +3706,7 @@ export default {
             forecast_dividend: selectedDividend.forecast != null ? 'available' : 'empty',
           },
         },
-        market_price: current.price || null,
+        market_price: price || null,
         market_yield_rate: marketYieldRate,
         market_yield_source: marketYieldRate === null ? null : selectedDividend.dividend_amount_basis === 'yfinance_forward_dividend_rate'
           ? 'calculated_from_yfinance_dividend_and_quote' : yieldSourceFromDividend(
@@ -3596,7 +3726,7 @@ export default {
         data_retrieval: {
           yfinance_ticker: profile.symbol || current.symbol || symbol,
           source: current.source || profile.source || null,
-          currency: current.price?.currency || null,
+          currency: price?.currency || null,
           last_attempt_at: sync?.last_attempt_at || null,
           processing_status: sync?.status || null,
           failure_reason: sync?.failure_reason || null,
@@ -3663,8 +3793,20 @@ export default {
       const code = yfinanceV2Code(financialMatch[1]);
       if (!code) return json({ error: 'invalid_security_code' }, 400);
       const v2Payload = await readV2FinancialPayload(env, code);
-      if (v2Payload) return json(v2Payload);
-      return json({ error: 'not_found' }, 404);
+      if (!v2Payload) return json({ error: 'not_found' }, 404);
+      if (v2Payload.market) {
+        try {
+          const manifest = await readV2Manifest(env);
+          if (manifest) {
+            const catalog = await readV2Catalog(env, '', manifest);
+            const row = catalog?.items?.find(item => String(item.code || '').toUpperCase() === code);
+            v2Payload.market.price = committedQuote(row, catalog?.market_data_date);
+          }
+        } catch {
+          v2Payload.market.price = null;
+        }
+      }
+      return json(v2Payload);
     }
 
     const irbankMatch = url.pathname.match(/^\/api\/v1\/irbank\/securities\/([^/]+)(?:\/(prices|weekly-margin|jsf-margin))?$/);
@@ -3769,7 +3911,8 @@ export default {
       readV2Catalog(env),
       readV2Json(env, 'market/irbank/v1/catalog.json'),
       readV2Json(env, `${YFINANCE_V2_ROOT}/universe/current.json`)]);
-      const catalogItem = catalog?.items?.find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
+      if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const catalogItem = catalog.items?.find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === displayCode);
       const universeMember = (universe?.securities || []).find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const activeUniverseMember = universeMember?.status === 'active';
@@ -3783,7 +3926,8 @@ export default {
       const targetYield = url.searchParams.get('target_yield');
       try {
         return json(await buildAnalysisSnapshot(env, security, targetYield === null ? null : Number(targetYield), {
-          marketContext: { catalogItem, activeUniverseMember },
+          marketContext: { catalogItem, activeUniverseMember,
+            committedMarketDate: catalog?.[COMMITTED_CATALOG] ? catalog.market_data_date : null },
         }));
       } catch (error) {
         if (error instanceof AnalysisDefinitionsUnavailableError) return json({ error: 'definitions_unavailable' }, 503);
@@ -3798,9 +3942,9 @@ export default {
       if (!code) return json({ error: 'invalid_security_code' }, 400);
       const symbol = yfinanceV2Symbol(code);
       const publishedCatalog = await readV2Catalog(env);
-      if (!publishedCatalog || !(publishedCatalog.items || []).some(row => String(row.code || '').toUpperCase() === code)) {
-        return json({ error: 'not_found' }, 404);
-      }
+      if (!publishedCatalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const publishedItem = (publishedCatalog.items || []).find(row => String(row.code || '').toUpperCase() === code);
+      if (!publishedItem) return json({ error: 'not_found' }, 404);
       const [v2Profile, v2Current, irbankDividendIndex] = await Promise.all([
         readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/profile.json`),
         readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`),
@@ -3811,10 +3955,13 @@ export default {
       const stats = v2Current.statistics || {};
       const rawPayoutRatio = finiteNumber(stats.payoutRatio);
       const payoutRatio = ratioAsPercent(rawPayoutRatio, yfinanceStatisticsFieldUnit(v2Current, 'payoutRatio'));
-      const valuation = calculateDailyValuation(v2Current);
+      const price = publishedCatalog[COMMITTED_CATALOG]
+        ? committedQuote(publishedItem, publishedCatalog.market_data_date) : v2Current.price;
+      const valuation = calculateDailyValuation({ ...v2Current, price });
       const selectedDividend = irbankDividendForCode(irbankDividendIndex, code);
+      const reportedYield = publishedCatalog[COMMITTED_CATALOG] ? null : stats.dividendYield;
       const marketYieldRate = yieldFromDividend(
-        v2Current.price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate, stats.dividendYield,
+        price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate, reportedYield,
       );
       return json({
         code,
@@ -3833,21 +3980,21 @@ export default {
           field_units: { payout_ratio: financialUnitContract.api_units.ratio },
         } : null,
         market_yield_rate: yieldFromDividend(
-          v2Current.price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate,
-          stats.dividendYield,
+          price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate,
+          reportedYield,
         ),
         market_yield_source: yieldSourceFromDividend(
           yieldFromDividend(
-            v2Current.price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate,
-            stats.dividendYield,
+            price?.close, selectedDividend.annual_dps, selectedDividend.yield_rate,
+            reportedYield,
           ),
-          selectedDividend.yield_rate, selectedDividend.yield_source, stats.dividendYield,
+          selectedDividend.yield_rate, selectedDividend.yield_source, reportedYield,
         ),
         market_yield_as_of: selectedDividend.yield_as_of,
         market_yield_attribution: selectedDividend.yield_attribution,
         dividend_status: selectedDividend.dividend_status,
         financial: null,
-        market_price: includeMarket ? v2Current.price || null : null,
+        market_price: includeMarket ? price || null : null,
         valuation: includeMarket ? {
           per: valuation.per,
           pbr: valuation.pbr,

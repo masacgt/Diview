@@ -71,6 +71,10 @@ def main() -> int:
     if manual_override:
         is_open = True
         print("Manual run requested; allowing collection outside a Tokyo trading session.")
+    elif os.environ.get("RECOVER_UNPUBLISHED_ONLY", "").lower() == "true":
+        active_date = active_generation()
+        is_open = not active_date or active_date < session_date.isoformat()
+        print(f"Recovery check: latest closed session={session_date}, active={active_date}, collect={is_open}")
     elif is_session:
         # A scheduled run can start after midnight. Use the latest close available
         # when the collector starts, and pass that exact date into the sync job.

@@ -1221,6 +1221,50 @@ class SyncPolicyTests(TestCase):
             date(2026, 10, 15),
         )
 
+    def test_missing_rolling_close_retries_with_an_exclusive_end_and_uses_new_frame(self):
+        ticker = Mock()
+        history = pd.DataFrame({"Close": [3429, 3319]}, index=pd.to_datetime(["2026-12-15", "2026-12-16"]))
+        ticker.history.side_effect = [history.iloc[:1], history]
+        rows, frame = sync.fetch_session_history(ticker, date(2026, 12, 16), "1y")
+        self.assertEqual(rows[-1]["close"], 3319)
+        self.assertIs(frame, history)
+        self.assertEqual(ticker.history.call_args.kwargs["end"], "2026-12-17")
+        self.assertNotIn("period", ticker.history.call_args.kwargs)
+        ticker.history.side_effect = [history.iloc[:1], history.iloc[:1]]
+        with self.assertRaisesRegex(RuntimeError, "after bounded retry"):
+            sync.fetch_session_history(ticker, date(2026, 12, 16), "5d")
+
+    def test_publication_rejects_mass_staleness_and_removes_isolated_stale_prices(self):
+        day = date(2026, 12, 16)
+        rows = [{"code": str(i), "price": 100, "quote_date": day.isoformat()} for i in range(20)]
+        catalog = {"items": rows}
+        previous = dict(deepcopy(catalog), market_data_date=day.isoformat())
+        rows[0]["quote_date"] = "2026-12-15"
+        with self.assertRaisesRegex(RuntimeError, "same-session"):
+            sync.validate_publication_quotes(catalog, day, previous, 20)
+        with self.assertRaisesRegex(RuntimeError, "95%"):
+            sync.validate_publication_quotes(catalog, day, None, 21)
+        sync.validate_publication_quotes(catalog, day, None, 20)
+        self.assertIsNone(rows[0]["price"])
+        self.assertIsNone(rows[0]["quote_date"])
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(rows[1]["price"], 100)
+
+    def test_recovery_schedule_only_runs_for_an_unpublished_close(self):
+        import check_market_day as calendar
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            output = Path(tmp) / "output"
+            stack.enter_context(patch.dict(calendar.os.environ, {
+                "RECOVER_UNPUBLISHED_ONLY": "true", "ALLOW_CLOSED_MARKET": "false", "GITHUB_OUTPUT": str(output),
+            }))
+            stack.enter_context(patch.object(calendar, "latest_completed_session", return_value=date(2026, 12, 17)))
+            stack.enter_context(patch.object(calendar, "active_generation", side_effect=["2026-12-16", "2026-12-17"]))
+            calendar.main()
+            calendar.main()
+            self.assertEqual(output.read_text().splitlines(), [
+                "is_open=true", "session_date=2026-12-17", "is_open=false", "session_date=2026-12-17",
+            ])
+
     def test_today_close_requires_exact_session_date(self):
         rows = [
             {"date": "2026-10-14", "close": 100.0},
@@ -1895,6 +1939,26 @@ class OfflineFinancialSyncTests(TestCase):
         self.assertEqual(current['field_status']['statistics_refresh'],'failed')
         self.assertEqual(store.documents[prefix + '/sync.json']['info_refresh_status'],'failed_using_cache')
 
+    def test_profile_404_does_not_discard_an_available_daily_chart(self):
+        store = self.Store()
+        ticker = self.ticker()
+        ticker.calendar = {}
+        ticker.get_info.side_effect = RuntimeError("HTTP Error 404: Not Found")
+        ticker.history.return_value = pd.DataFrame(
+            {"Close": [1990, 2000], "Dividends": [0, 0], "Stock Splits": [0, 0]},
+            index=pd.to_datetime(["2026-10-16", "2026-10-19"]),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync.yf, "Ticker", return_value=ticker))
+            stack.enter_context(patch.object(sync, "read_json", side_effect=store.read))
+            stack.enter_context(patch.object(sync, "put_json_if_changed", side_effect=store.write))
+            stack.enter_context(patch.object(sync, "legacy_document", return_value={}))
+            result = sync.collect_symbol(store, "b", "7203", "7203.T", date(2026, 10, 19),
+                                         prior_sync_document={}, force_refresh_info=True)
+        self.assertTrue(result["info_refresh_failed"])
+        self.assertEqual(result["catalog_item"]["price"], 2000)
+        self.assertEqual(result["catalog_item"]["quote_date"], "2026-10-19")
+
     def test_repeated_publication_keeps_immutable_generations_and_consistent_references(self):
         legacy_key = sync.object_key("catalog", "generations", "2026-10-19.json")
         old_item = {"code": "7203", "name": "Toyota", "status": "ok", "price": 100, "quote_date": "2026-10-18",
@@ -1957,6 +2021,22 @@ class OfflineFinancialSyncTests(TestCase):
                 self.assertEqual(store.documents[sync.object_key("catalog", "generations", generation + ".json")], catalog)
                 self.assertEqual(store.documents[sync.object_key("publications", "current.json")]["generation"], generation)
                 self.assertEqual(store.documents[sync.object_key("manifest.json")]["active_generation"], generation)
+                self.assertEqual(store.documents[sync.object_key("manifest.json")]["previous_active_generations"],
+                                 generations[:-1])
+                # Complete immutable quote before exposing the pointer, then
+                # update mutable compatibility mirrors for old readers.
+                positions = {key: max(i for i, value in enumerate(store.writes) if value == key)
+                             for key in (
+                                 sync.object_key("catalog", "generations", generation + ".json"),
+                                 sync.object_key("manifest.json"),
+                                 sync.object_key("catalog", "current.json"),
+                                 sync.object_key("publications", "current.json"),
+                             )}
+                self.assertLess(positions[sync.object_key("catalog", "generations", generation + ".json")],
+                                positions[sync.object_key("manifest.json")])
+                for kind in ("catalog", "publications"):
+                    self.assertLess(positions[sync.object_key("manifest.json")],
+                                    positions[sync.object_key(kind, "current.json")])
                 advice = store.documents[sync.object_key("derived", "income_advice", "current.json")]
                 self.assertEqual(advice["generation"], generation)
                 self.assertEqual(advice["items"][0]["source_catalog_generation"], generation)
@@ -1968,6 +2048,21 @@ class OfflineFinancialSyncTests(TestCase):
             key = sync.object_key("catalog", "generations", generation + ".json")
             self.assertEqual(store.writes.count(key), 1)
             self.assertEqual(store.documents[key]["generation"], generation)
+
+    def test_catalog_previous_close_requires_available_same_currency_quote(self):
+        price = {"close": 200, "previous_close": 190, "date": "2026-10-19", "currency": "JPY"}
+        profile = {"display_name": "Fixture"}
+        for state, currency, expected in (
+            ("available", "JPY", 190.0),
+            ("failed", "JPY", None),
+            ("available", "USD", None),
+        ):
+            row = sync.catalog_item_from_documents(
+                "7203", {}, profile,
+                {"price": {**price, "currency": currency}, "field_status": {"price": state}},
+                {},
+            )
+            self.assertEqual(row.get("previous_close"), expected)
 
     def test_catalog_publication_preserves_existing_advice_for_foreign_etfs(self):
         previous = {
