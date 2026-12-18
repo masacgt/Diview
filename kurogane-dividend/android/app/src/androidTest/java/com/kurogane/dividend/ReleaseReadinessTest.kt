@@ -205,6 +205,7 @@ class ReleaseReadinessTest {
             app.getString(R.string.watchlist_label_18),
             app.getString(R.string.watchlist_label_20)
         )
+        revealWatchlistListItem(hasText(codeAscendingLabel))
         compose.onNodeWithText(codeAscendingLabel).assertIsDisplayed()
         revealFirstWatchlistCard()
         compose.waitUntil(30_000) { firstVisibleWatchlistCardCode(compose) == "1000" }
@@ -212,6 +213,7 @@ class ReleaseReadinessTest {
         compose.onNodeWithText("タブ切替").performClick()
         compose.onNodeWithText("タブ切替").performClick()
 
+        revealWatchlistListItem(hasText(codeAscendingLabel))
         compose.onNodeWithText(codeAscendingLabel).assertIsDisplayed()
         revealFirstWatchlistCard()
         compose.waitUntil(30_000) { firstVisibleWatchlistCardCode(compose) == "1000" }

@@ -104,6 +104,17 @@ class AssetManagementPerformanceTest {
         assertBoundedCards()
     }
 
+    private fun scrollToFilteredHolding() {
+        val list = compose.onNodeWithTag("asset_management_list")
+        val key = "holding:asset-299"
+        // The list is derived on a background dispatcher. Compose can be idle
+        // before the filtered or restored list has reached the UI.
+        compose.waitUntil(10_000) {
+            list.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.IndexForKey](key) >= 0
+        }
+        list.performScrollToKey(key)
+    }
+
     @Test fun searchSurvivesRestorationAndMonthFilteringStillShowsTheEmptyState() {
         val restoration = StateRestorationTester(compose)
         restoration.setContent { KuroganeDividendTheme { AssetManagementScreen(model) } }
@@ -111,7 +122,7 @@ class AssetManagementPerformanceTest {
         compose.onNode(hasSetTextAction()).performTextInput("ZTEST299")
         compose.onNode(hasSetTextAction()).assertTextEquals("ZTEST299")
         compose.waitForIdle()
-        compose.onNodeWithTag("asset_management_list").performScrollToKey("holding:asset-299")
+        scrollToFilteredHolding()
         compose.onNodeWithText("表示検証銘柄 299").assertIsDisplayed()
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithTag("asset_management_list").performScrollToNode(hasSetTextAction())
@@ -120,7 +131,7 @@ class AssetManagementPerformanceTest {
         compose.onNodeWithTag("asset_management_list").performScrollToNode(hasText("該当する保有銘柄はありません"))
         compose.onNodeWithText("該当する保有銘柄はありません").assertIsDisplayed()
         compose.runOnIdle { model.selectMonth(1) }
-        compose.onNodeWithTag("asset_management_list").performScrollToKey("holding:asset-299")
+        scrollToFilteredHolding()
         compose.onNodeWithText("表示検証銘柄 299").assertIsDisplayed()
     }
 }

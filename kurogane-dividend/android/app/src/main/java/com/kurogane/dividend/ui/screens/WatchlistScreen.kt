@@ -330,17 +330,8 @@ fun WatchlistScreen(
 ) {
     val feedbackView = LocalView.current
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
-    val rawWatchlist by viewModel.watchlist.collectAsStateWithLifecycle()
+    val watchlist by viewModel.watchlist.collectAsStateWithLifecycle()
     val publishedQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
-    val watchlist = remember(rawWatchlist, publishedQuotes) {
-        rawWatchlist.map { stock ->
-            if (stock.category != "jp") stock else {
-                val quote = publishedQuotes[com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code)]
-                    ?.takeIf { it.close == stock.price }
-                stock.copy(dailyChange = quote?.movement() ?: "—", isPositive = quote?.isPositive ?: true)
-            }
-        }
-    }
     val incomeAdviceCatalog by viewModel.incomeAdviceCatalog.collectAsStateWithLifecycle()
     val incomeAdviceFetchFailed by viewModel.incomeAdviceFetchFailed.collectAsStateWithLifecycle()
     val savedSortSelection by viewModel.watchlistSortSelection.collectAsStateWithLifecycle()
@@ -1372,11 +1363,14 @@ fun WatchlistScreen(
                                     fontFamily = AppNumericFontFamily
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
+                                val published = publishedQuotes[com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code)]
+                                    ?.takeIf { stock.category == "jp" && it.close == stock.price }
+                                val movement = if (stock.category == "jp") published?.movement() ?: "—" else stock.dailyChange
                                 Text(
-                                    stock.dailyChange,
+                                    movement,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (stock.dailyChange == "—") OnSurfaceVariant
-                                        else if (stock.isPositive) StatusSuccess else ErrorRed,
+                                    color = if (movement == "—") OnSurfaceVariant
+                                        else if (published?.isPositive ?: stock.isPositive) StatusSuccess else ErrorRed,
                                     fontSize = AppTextSize.dense,
                                     maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1
                                 )
