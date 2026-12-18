@@ -1250,6 +1250,19 @@ class SyncPolicyTests(TestCase):
         self.assertEqual(rows[0]["status"], "failed")
         self.assertEqual(rows[1]["price"], 100)
 
+    def test_publication_protects_both_priced_catalog_and_full_universe(self):
+        day = date(2026, 12, 18)
+        rows = [{"code": str(i), "price": 100, "quote_date": day.isoformat()} for i in range(100)]
+        previous = {"items": deepcopy(rows), "market_data_date": "2026-12-17"}
+        for row in rows[:5]:
+            row["quote_date"] = "2026-12-17"
+        with self.assertRaisesRegex(RuntimeError, "90% universe"):
+            sync.validate_publication_quotes({"items": rows}, day, previous, 106)
+        with self.assertRaisesRegex(RuntimeError, "95%"):
+            sync.validate_publication_quotes({"items": rows[6:]}, day, previous, 104)
+        sync.validate_publication_quotes({"items": rows}, day, previous, 104)
+        self.assertEqual(sum(row["price"] is not None for row in rows), 95)
+
     def test_recovery_schedule_only_runs_for_an_unpublished_close(self):
         import check_market_day as calendar
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

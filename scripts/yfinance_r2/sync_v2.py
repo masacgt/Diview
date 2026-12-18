@@ -3890,10 +3890,14 @@ def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
              and (finite_number(row.get("price")) or 0) > 0}
     prior = {row["code"] for row in (previous or {}).get("items", [])
              if (finite_number(row.get("price")) or 0) > 0}
-    expected = max(len(items), len(prior), universe_size)
-    print(f"Closing prices for {day}: fresh={len(fresh)}, expected={expected}", flush=True)
+    # The issuer universe includes codes with no Yahoo chart. Protect both the
+    # established catalog and the universe so a shrinking catalog cannot pass.
+    expected = max(len(items), len(prior)) if prior else max(len(items), universe_size)
+    print(f"Closing prices for {day}: fresh={len(fresh)}, catalog={expected}, universe={universe_size}", flush=True)
     if not fresh or len(fresh) * 100 < expected * 95:
         raise RuntimeError(f"Refusing catalog publication: less than 95% current closes for {day}")
+    if len(fresh) * 100 < universe_size * 90:
+        raise RuntimeError(f"Refusing catalog publication: less than 90% universe coverage for {day}")
     lost = prior - fresh
     if (previous or {}).get("market_data_date") == day and any(
         row["code"] in lost and row.get("quote_date") == day
