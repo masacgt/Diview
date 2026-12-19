@@ -4056,6 +4056,21 @@ def run(
             raise RuntimeError("Refusing sync without the committed catalog generation")
     else:
         previous_catalog = read_json(client, bucket, object_key("catalog", "current.json"))
+    retry_codes = set()
+    if (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and os.environ.get("GITHUB_REF") == "refs/heads/codex/once-retry-404-20261218"
+            and allow_one_extra_attempt and not refresh_company_info):
+        if (session_date.isoformat() != "2026-12-18"
+                or prior_active != "2026-12-18-1c9b63144be44cd48138903513d5f2c8"
+                or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
+            raise RuntimeError("One-off retry requires the original session and publication")
+        retry_codes = {code for code, row in old_status.items()
+                       if row.get("sync_status") == "failed" and row.get("status") == "active"
+                       and "HTTP Error 404" in str(row.get("failure_reason"))}
+        if len(retry_codes) != 158:
+            raise RuntimeError(f"Expected 158 prior Yahoo 404 records, found {len(retry_codes)}")
+        reprocess_successful = False
+        print("One-off retry of 158 prior 404 records, reusing successful quotes", flush=True)
     previous_catalog_items = {
         str(row.get("code")): row
         for row in (previous_catalog or {}).get("items", [])
@@ -4112,7 +4127,10 @@ def run(
                 attempts_used = max(0, int(previous_sync.get("attempt_count_today", 0)))
             except (TypeError, ValueError):
                 attempts_used = 0
-        if skip_same_session_no_data_retry(previous_sync, session_date):
+        retry_404 = code in retry_codes and skip_same_session_no_data_retry(previous_sync, session_date)
+        if retry_404:
+            print(f"RETRY prior 404 {code}", flush=True)
+        elif skip_same_session_no_data_retry(previous_sync, session_date):
             return {
                 "code": code,
                 "symbol": symbol,
@@ -4134,7 +4152,7 @@ def run(
             return {"code": code, "symbol": symbol, "status": "ok", "field_failures": [],
                     "catalog_item": catalog_item}
         attempt_limit = MAX_DAILY_ATTEMPTS + (1 if allow_one_extra_attempt else 0)
-        if attempts_used >= attempt_limit:
+        if attempts_used >= attempt_limit and not retry_404:
             reason = str(previous_sync.get("failure_reason") or "")
             fields = reason.removeprefix("Field fetch failed: ").split(", ") if reason else []
             if previous_sync.get("status") == "partial":
