@@ -28,7 +28,7 @@ def latest_completed_session(now: datetime) -> date:
     return session.date()
 
 
-def active_generation() -> str | None:
+def publication_state() -> tuple[str | None, bool]:
     account = os.environ["CLOUDFLARE_ACCOUNT_ID"].strip()
     bucket = os.environ["R2_BUCKET"].strip()
     client = boto3.client(
@@ -44,20 +44,22 @@ def active_generation() -> str | None:
     except ClientError as exc:
         code = str((exc.response.get("Error") or {}).get("Code") or "")
         if code in {"NoSuchKey", "404", "NotFound"}:
-            return None
+            return None, False
         raise
     body = response["Body"]
     try:
         state = json.loads(body.read().decode("utf-8"))
     finally:
         body.close()
-    value = state.get("active_session_date") if isinstance(state, dict) else None
+    if not isinstance(state, dict) or not isinstance(state.get("retry_pending", False), bool):
+        raise ValueError("Invalid R2 schedule")
+    value = state.get("active_session_date")
     if not value:
-        return None
+        return None, False
     normalized = date.fromisoformat(str(value)).isoformat()
     if normalized != str(value):
         raise ValueError(f"Invalid active XTKS session date in R2: {value!r}")
-    return normalized
+    return normalized, state.get("retry_pending", False)
 
 
 def main() -> int:
@@ -72,16 +74,19 @@ def main() -> int:
         is_open = True
         print("Manual run requested; allowing collection outside a Tokyo trading session.")
     elif os.environ.get("RECOVER_UNPUBLISHED_ONLY", "").lower() == "true":
-        active_date = active_generation()
-        is_open = not active_date or active_date < session_date.isoformat()
-        print(f"Recovery check: latest closed session={session_date}, active={active_date}, collect={is_open}")
+        active_date, retry_pending = publication_state()
+        is_open = not active_date or active_date < session_date.isoformat() or (
+            active_date == session_date.isoformat() and retry_pending
+        )
+        print(f"Recovery check: latest closed session={session_date}, active={active_date}, "
+              f"retry_pending={retry_pending}, collect={is_open}")
     elif is_session:
         # A scheduled run can start after midnight. Use the latest close available
         # when the collector starts, and pass that exact date into the sync job.
         is_open = True
         print(f"Tokyo Stock Exchange session for {today_jst}: OPEN; selected completed session {session_date}.")
     else:
-        active_date = active_generation()
+        active_date, _ = publication_state()
         is_open = active_date != session_date.isoformat()
         if is_open:
             print(

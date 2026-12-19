@@ -14,9 +14,11 @@ on:
       - ".github/workflows/yfinance-r2.yml"
       - ".github/workflows/irbank-v2-dividend-batch.yml"
   schedule:
-    # 12:17 UTC is 21:17 JST, after the Tokyo market close and away from the hourly boundary.
+    # Mon-Fri 18:37, 21:17 JST and Tue-Sat 00:47, 07:47 JST.
+    # Delayed events always check the latest completed session before collecting.
+    - cron: "37 9 * * 1-5"
     - cron: "17 12 * * 1-5"
-    # 07:47 JST the following morning. Skip if the latest close was published.
+    - cron: "47 15 * * 1-5"
     - cron: "47 22 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -63,7 +65,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: yfinance-r2-v2
+  # Read-only CI must not replace a pending publication. Keep all writers serialized.
+  group: >-
+    ${{ (github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && !contains(github.event.head_commit.message, '[yfinance-')) ||
+        (github.event_name == 'workflow_dispatch' && (inputs.run_mode == 'test' || inputs.run_mode == 'check-calendar')))
+        && format('yfinance-ci-{0}', github.run_id) || 'yfinance-r2-v2' }}
   cancel-in-progress: false
 
 jobs:
@@ -86,7 +93,7 @@ jobs:
         id: check
         run: python scripts/yfinance_r2/check_market_day.py
         env:
-          RECOVER_UNPUBLISHED_ONLY: ${{ github.event.schedule == '47 22 * * 1-5' }}
+          RECOVER_UNPUBLISHED_ONLY: "true"
           ALLOW_CLOSED_MARKET: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_mode == 'sync' || inputs.run_mode == 'refresh-company-info') }}
           CLOUDFLARE_ACCOUNT_ID: 8d8f4f1f3c53232aaf7c7d6dd7b33944
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

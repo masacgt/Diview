@@ -423,11 +423,17 @@ def exception_http_status(error: Exception) -> int | None:
     return None
 
 
+class YahooSymbolUnavailable(RuntimeError):
+    """Both the Yahoo profile and chart are unavailable for this symbol."""
+
+
 def classify_yfinance_error(error: Exception) -> str:
     """Separate absent Yahoo data from retryable service/network errors."""
     error_name = type(error).__name__
     status = exception_http_status(error)
-    if error_name == "YFPricesMissingError" or status == 404:
+    if isinstance(error, YahooSymbolUnavailable) or status == 404 or (
+        error_name == "YFPricesMissingError" and status is None
+    ):
         return "no_data"
     if error_name == "YFRateLimitError" or status in {408, 425, 429} or (status is not None and 500 <= status <= 599):
         return "transient"
@@ -2519,7 +2525,7 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
                     profile_recovery_history = fetch_session_history(ticker, as_of, "1y")
                 except Exception as chart_error:
                     if classify_yfinance_error(chart_error) == "no_data":
-                        raise exc from chart_error
+                        raise YahooSymbolUnavailable(f"{exc}; chart: {chart_error}") from chart_error
                     raise
             info = cached_company_info()
             info_refresh_failed = True
@@ -3405,6 +3411,7 @@ def save_failure(client: Any, bucket: str, code: str, symbol: str, session_date:
         "last_attempt_session_date": session_date.isoformat(),
         "failure_reason": f"{type(error).__name__}: {error}"[:500],
         "failure_class": failure_class,
+        "confirmed_yahoo_no_data": isinstance(error, YahooSymbolUnavailable),
         "retry_policy": "next_market_session" if failure_class == "no_data" else "same_session_retryable_limited",
         "attempt_count_today": attempt_count,
         "retry_count_today": max(0, attempt_count - 1),
@@ -3437,6 +3444,7 @@ def record_attempt_start(client: Any, bucket: str, code: str, symbol: str,
     prior.update({
         "schema_version": 1, "code": code, "symbol": symbol,
         "status": "running", "last_attempt_at": iso_now(),
+        "failure_class": None, "confirmed_yahoo_no_data": False,
         "last_attempt_session_date": session_date.isoformat(),
         "attempt_count_today": attempt_count,
         "retry_count_today": max(0, attempt_count - 1),
@@ -3956,6 +3964,14 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
     return rows
 
 
+def publication_exit_code(failures: dict[str, str], unavailable: set[str]) -> int:
+    """Called only after coverage validation and successful R2 publication."""
+    if unavailable:
+        print(f"::warning::Yahoo profile and chart unavailable for {len(unavailable)} securities. "
+              "See the sync metrics for codes. Retry next market session.", flush=True)
+    return int(bool(failures.keys() - unavailable))
+
+
 def run(
     *, publish: bool,
     max_workers: int,
@@ -4081,6 +4097,7 @@ def run(
     security_by_code = {row["security_code_display"]: row for row in fetched}
     results: dict[str, dict[str, Any]] = {}
     failures: dict[str, str] = {}
+    unavailable: set[str] = set()
 
     def process(code: str) -> dict[str, Any]:
         with r2_document_cache_scope():
@@ -4101,6 +4118,7 @@ def run(
                 "symbol": symbol,
                 "status": "failed",
                 "skip_no_data_retry": True,
+                "confirmed_yahoo_no_data": previous_sync.get("confirmed_yahoo_no_data") is True,
                 "failure_reason": previous_sync.get("failure_reason") or "Yahoo returned no data",
             }
         if (previous_sync.get("status") == "ok"
@@ -4189,19 +4207,25 @@ def run(
                     result = future.result()
                     if result.get("skip_no_data_retry"):
                         failures[code] = str(result.get("failure_reason") or "Yahoo returned no data")
+                        if result["confirmed_yahoo_no_data"]:
+                            unavailable.add(code)
                         print(f"SKIP same-session no-data retry {code}: {failures[code]}", flush=True)
                     else:
                         results[code] = result
                 except Exception as exc:
                     log_attribute_error_traceback(exc)
                     failures[code] = f"{type(exc).__name__}: {exc}"
-                    print(f"FAILED {code}: {failures[code]}", file=sys.stderr, flush=True)
+                    if isinstance(exc, YahooSymbolUnavailable):
+                        unavailable.add(code)
+                    label = "UNAVAILABLE" if code in unavailable else "FAILED"
+                    print(f"{label} {code}: {failures[code]}", file=sys.stderr, flush=True)
                 if completed_count % 100 == 0 or completed_count == len(futures):
                     with _YF_CALL_LOCK:
                         partial_call_count = sum(_YF_CALLS.values())
                     print(
                         f"Progress {completed_count}/{len(futures)}: success={len(results)}, "
-                        f"failed={len(failures)}, elapsed={time.perf_counter() - started_at:.1f}s, "
+                        f"unavailable={len(unavailable)}, failed={len(failures) - len(unavailable)}, "
+                        f"elapsed={time.perf_counter() - started_at:.1f}s, "
                         f"yfinance_calls={partial_call_count}",
                         flush=True,
                     )
@@ -4288,6 +4312,8 @@ def run(
         "success_count": len(results),
         "partial_count": sum(1 for row in results.values() if row.get("status") == "partial"),
         "failure_count": len(failures),
+        "unavailable_count": len(unavailable),
+        "operational_failure_count": len(failures) - len(unavailable),
         "company_info_refresh_attempt_count": company_info_refresh_attempt_count,
         "company_info_refreshed_count": company_info_refreshed_count,
         "company_info_refresh_failed_count": max(
@@ -4344,6 +4370,7 @@ def run(
     put_json_if_changed(client, bucket, schedule_key, {
         "schema_version": 1,
         "active_session_date": session_date.isoformat(),
+        "retry_pending": bool(failures.keys() - unavailable),
         "active_full_history_bucket": full_history_bucket,
         "active_financial_bucket": financial_bucket,
         "next_full_history_bucket": (full_history_bucket + 1) % FULL_HISTORY_BUCKETS,
@@ -4373,14 +4400,15 @@ def run(
             "script_total_elapsed_seconds": round(time.perf_counter() - started_at, 3),
             "r2_metrics_final": r2_metrics.snapshot(),
             "top_level_failures": [
-                {"code": code, "reason": reason[:500]}
+                {"code": code, "reason": reason[:500], "confirmed_yahoo_no_data": code in unavailable}
                 for code, reason in sorted(failures.items())
             ],
             "field_failures": field_failures,
         }
         write_sync_metrics_artifact(metrics_path, metrics_report)
     print(
-        f"Published v2 generation {generation}: success={len(results)}, failed={len(failures)}, "
+        f"Published v2 generation {generation}: success={len(results)}, unavailable={len(unavailable)}, "
+        f"failed={len(failures) - len(unavailable)}, "
         f"catalog={len(catalog['items'])}, elapsed={elapsed_seconds}s, "
         f"yfinance_calls={sum(yfinance_calls.values())} {json.dumps(yfinance_calls, ensure_ascii=False, sort_keys=True)}"
     )
@@ -4395,7 +4423,7 @@ def run(
         + "; R2 operations: " + json.dumps(r2_metrics.snapshot(), ensure_ascii=False, sort_keys=True),
         flush=True,
     )
-    return 1 if failures else 0
+    return publication_exit_code(failures, unavailable)
 
 
 def main() -> int:

@@ -1111,6 +1111,7 @@ class SyncPolicyTests(TestCase):
             response = type("Response", (), {"status_code": 503})()
 
         self.assertEqual(sync.classify_yfinance_error(YFPricesMissingError()), "no_data")
+        self.assertEqual(sync.classify_yfinance_error(YFPricesMissingError("HTTP Error 429")), "transient")
         self.assertEqual(sync.classify_yfinance_error(HttpError("missing")), "no_data")
         self.assertEqual(sync.classify_yfinance_error(RateLimited("rate limited")), "transient")
         self.assertEqual(sync.classify_yfinance_error(ServerFailure("unavailable")), "transient")
@@ -1263,7 +1264,34 @@ class SyncPolicyTests(TestCase):
         sync.validate_publication_quotes({"items": rows}, day, previous, 104)
         self.assertEqual(sum(row["price"] is not None for row in rows), 95)
 
-    def test_recovery_schedule_only_runs_for_an_unpublished_close(self):
+    def test_only_confirmed_absence_is_nonfatal_after_publication(self):
+        failures = {str(i): "missing" for i in range(158)}
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(sync.publication_exit_code({}, set()), 0)
+            self.assertEqual(sync.publication_exit_code(failures, set(failures)), 0)
+            self.assertIn("::warning::", stdout.getvalue())
+            for cause in ("R2 HTTP 404", "HTTP Error 429", "timeout", "unknown"):
+                self.assertEqual(sync.publication_exit_code({**failures, "7203": cause}, set(failures)), 1)
+
+    def test_interrupted_new_attempt_does_not_inherit_yesterday_missing_symbol(self):
+        with patch.object(sync.collector, "put_json"):
+            running = sync.record_attempt_start(object(), "b", "7203", "7203.T", date(2026, 12, 21), 1,
+                previous_sync={"failure_class": "no_data", "confirmed_yahoo_no_data": True,
+                               "retry_session_date": "2026-12-18"})
+        self.assertFalse(sync.skip_same_session_no_data_retry(running, date(2026, 12, 21)))
+        self.assertFalse(running["confirmed_yahoo_no_data"])
+
+    def test_delayed_schedule_uses_latest_completed_tokyo_session(self):
+        import check_market_day as calendar
+        for now, expected in [
+            (datetime(2026, 12, 19, 7, 47), date(2026, 12, 18)),
+            (datetime(2026, 12, 21, 14, 56), date(2026, 12, 18)),
+            (datetime(2026, 12, 21, 18, 37), date(2026, 12, 21)),
+            (datetime(2026, 12, 22, 0, 47), date(2026, 12, 21)),
+        ]:
+            self.assertEqual(calendar.latest_completed_session(now), expected)
+
+    def test_recovery_schedule_skips_complete_publications_and_retries_operational_errors(self):
         import check_market_day as calendar
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             output = Path(tmp) / "output"
@@ -1271,10 +1299,15 @@ class SyncPolicyTests(TestCase):
                 "RECOVER_UNPUBLISHED_ONLY": "true", "ALLOW_CLOSED_MARKET": "false", "GITHUB_OUTPUT": str(output),
             }))
             stack.enter_context(patch.object(calendar, "latest_completed_session", return_value=date(2026, 12, 17)))
-            stack.enter_context(patch.object(calendar, "active_generation", side_effect=["2026-12-16", "2026-12-17"]))
+            stack.enter_context(patch.object(calendar, "publication_state", side_effect=[
+                ("2026-12-16", False), ("2026-12-17", False), ("2026-12-17", True), ("2026-12-18", True),
+            ]))
+            calendar.main()
+            calendar.main()
             calendar.main()
             calendar.main()
             self.assertEqual(output.read_text().splitlines(), [
+                "is_open=true", "session_date=2026-12-17", "is_open=false", "session_date=2026-12-17",
                 "is_open=true", "session_date=2026-12-17", "is_open=false", "session_date=2026-12-17",
             ])
 
@@ -1951,6 +1984,27 @@ class OfflineFinancialSyncTests(TestCase):
                           current['statistics']['priceToBook']), (5.0,20.0,2.0))
         self.assertEqual(current['field_status']['statistics_refresh'],'failed')
         self.assertEqual(store.documents[prefix + '/sync.json']['info_refresh_status'],'failed_using_cache')
+
+    def test_profile_404_requires_confirmed_chart_absence_to_warn(self):
+        for reason, expected in [("HTTP Error 404", sync.YahooSymbolUnavailable),
+                                 ("HTTP Error 429", RuntimeError)]:
+            store = self.Store()
+            ticker = self.ticker()
+            ticker.get_info.side_effect = RuntimeError("HTTP Error 404")
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(sync.yf, "Ticker", return_value=ticker))
+                stack.enter_context(patch.object(sync, "read_json", side_effect=store.read))
+                stack.enter_context(patch.object(sync, "put_json_if_changed", side_effect=store.write))
+                stack.enter_context(patch.object(sync, "legacy_document", return_value={}))
+                stack.enter_context(patch.object(sync, "fetch_session_history", side_effect=RuntimeError(reason)))
+                with self.assertRaises(RuntimeError) as caught:
+                    sync.collect_symbol(store, "b", "7203", "7203.T", date(2026, 10, 19),
+                                        prior_sync_document={}, force_refresh_info=True)
+                self.assertIs(type(caught.exception), expected)
+                sync.save_failure(store, "b", "7203", "7203.T", date(2026, 10, 19), caught.exception,
+                                  attempt_count=1)
+                saved = store.read(store, "b", sync.object_key("securities", "7203.T", "sync.json"))
+                self.assertEqual(saved["confirmed_yahoo_no_data"], expected is sync.YahooSymbolUnavailable)
 
     def test_profile_404_does_not_discard_an_available_daily_chart(self):
         store = self.Store()

@@ -1,5 +1,7 @@
 # Trouble
 
+- 2026-12-19 JST. 株価同期の定期実行49514421044〜50352330849は実行作成時点で翌日。同期開始までは作成後約1分。実行時の最新確定取引日とR2公開日を複数回照合する。50415990661では前回404の158件を再取得せず公開後に終了コード1。今後はYahooの企業情報とチャートがともに取得不能と確認できた場合だけ公開後に警告とし、その他の例外は失敗として保持する。
+
 - 2026-12-18. Watchlist の前日比を表示用に一覧全体へコピーすると、月別試算・並び替えが元一覧との参照比較で破棄される。カード内で前日比を決定するよう修正し、Pixel 6/API 35 でオフライン候補、並び替え、300件の検索・復元テストが成功。
 
 - 2026-12-17. GitHub run 49904152932 published a 12/16 catalog despite 4,358 missing-close messages. The 158 top-level HTTP 404s are a separate counter. Check quote_date against market_data_date. The production notification-prices POST returned 405 both on Pixel 6 API 35 and by direct request. The Android compatibility path succeeded with live-quotes. The upstream reason for the historical Yahoo omissions remains unconfirmed.
