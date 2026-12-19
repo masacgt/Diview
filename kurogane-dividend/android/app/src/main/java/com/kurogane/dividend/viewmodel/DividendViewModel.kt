@@ -174,6 +174,8 @@ class DividendViewModel @JvmOverloads constructor(
     private val parsedYfinanceYields = com.kurogane.dividend.data.ParsedPreferenceCache<Map<String, Double>>()
     private val parsedNoDividendCodes = com.kurogane.dividend.data.ParsedPreferenceCache<Set<String>>()
     private val parsedDividendStatusCodes = com.kurogane.dividend.data.ParsedPreferenceCache<Set<String>>()
+    private val _publishedJapaneseQuotes = MutableStateFlow<Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote>>(emptyMap())
+    internal val publishedJapaneseQuotes = _publishedJapaneseQuotes.asStateFlow()
     private val marketCatalogRefreshGate = MarketCatalogRefreshGate()
     private val incomeAdviceMutex = Mutex()
     private val _incomeAdviceCatalog = MutableStateFlow(loadCachedIncomeAdviceCatalog())
@@ -2426,6 +2428,7 @@ class DividendViewModel @JvmOverloads constructor(
             marketPriceChange = json.doubleOrNull("market_price_change"),
             marketPriceChangePercent = json.doubleOrNull("market_price_change_percent"),
             marketPriceDate = json.stringOrNull("market_price_date"),
+            marketPriceCurrency = json.stringOrNull("market_price_currency"),
             industry = json.stringOrNull("industry"),
             marketYieldRate = json.doubleOrNull("market_yield_rate"),
             isNoDividendConfirmed = json.optBoolean("is_no_dividend_confirmed"),
@@ -2486,6 +2489,7 @@ class DividendViewModel @JvmOverloads constructor(
             put("market_price_change", security.marketPriceChange ?: JSONObject.NULL)
             put("market_price_change_percent", security.marketPriceChangePercent ?: JSONObject.NULL)
             put("market_price_date", security.marketPriceDate ?: JSONObject.NULL)
+            put("market_price_currency", security.marketPriceCurrency ?: JSONObject.NULL)
             put("is_no_dividend_confirmed", security.isNoDividendConfirmed)
             put("has_dividend_status", security.hasDividendStatus)
             put("data_retrieval", retrieval ?: JSONObject.NULL)
@@ -2572,7 +2576,9 @@ class DividendViewModel @JvmOverloads constructor(
                 it.category == Category.JAPAN && it.shares > 0 && normalizeJapaneseSecurityCode(it.code) == normalized &&
                     (!it.price.isFinite() || it.price <= 0.0)
             } && readCachedPrices()[normalized] == null
-            val shouldRefresh = if (missingHoldingPrice) MarketFetchPolicy.shouldFetch(now,
+            val runChanged = marketPreferences.getString("applied_price_run_id", null) !=
+                marketPreferences.getString("security_run_id_$normalized", null)
+            val shouldRefresh = if (runChanged && !fetchFailed(attemptKey)) true else if (missingHoldingPrice) MarketFetchPolicy.shouldFetch(now,
                 marketPreferences.getLong(attemptKey, 0L), marketPreferences.getString(attemptDateKey, null), true)
             else shouldFetchMarketData(now, attemptKey, attemptDateKey,
                 marketPreferences.getString("cloudflare_security_fetched_jst_$normalized", null))
@@ -2587,6 +2593,7 @@ class DividendViewModel @JvmOverloads constructor(
             }
         }
         if (!shouldFetch) return cached
+        val requestedRun = marketPreferences.getString("applied_price_run_id", null)
         try {
             val fetched = runCatchingCancellable {
                 cloudflareSecuritySlots.withPermit {
@@ -2611,6 +2618,7 @@ class DividendViewModel @JvmOverloads constructor(
                 )
             }
             cacheCloudflareSecuritySnapshot(enriched)
+            marketPreferences.edit().putString("security_run_id_$normalized", requestedRun).apply()
             return enriched
         } finally {
             cloudflareSecurityMutex.withLock { cloudflareSecurityLoading.remove(normalized) }
@@ -2635,7 +2643,9 @@ class DividendViewModel @JvmOverloads constructor(
             "cloudflare_security_quote_change_contract_version_$normalized",
             0
         ) < QUOTE_CHANGE_CONTRACT_VERSION
-        val security = if (cached?.dataRetrieval?.companyInfo == null || needsIrbankDividendMigration || needsQuoteChangeMigration) {
+        val runChanged = marketPreferences.getString("applied_price_run_id", null) !=
+            marketPreferences.getString("security_run_id_$normalized", null)
+        val security = if (runChanged || cached?.dataRetrieval?.companyInfo == null || needsIrbankDividendMigration || needsQuoteChangeMigration) {
             fetchCloudflareSecurityIfDue(normalized) ?: cached
         } else {
             cached
@@ -2832,11 +2842,10 @@ class DividendViewModel @JvmOverloads constructor(
         marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString()).apply()
     }
 
-    private suspend fun refreshMarketPricesIfDue() = marketCatalogRefreshGate.withLock {
-        refreshMarketPricesWhileLocked()
-    }
+    private suspend fun refreshMarketPricesIfDue(onStartup: Boolean = false, pricesOnly: Boolean = false) =
+        marketCatalogRefreshGate.withLock { refreshMarketPricesWhileLocked(onStartup, pricesOnly) }
 
-    private suspend fun refreshMarketPricesWhileLocked() {
+    private suspend fun refreshMarketPricesWhileLocked(onStartup: Boolean, pricesOnly: Boolean) {
         val generation = dataGeneration.get()
         val now = System.currentTimeMillis()
         val lastFetchAt = marketPreferences.getLong(
@@ -2849,11 +2858,26 @@ class DividendViewModel @JvmOverloads constructor(
             marketPreferences.getString("last_price_fetch_status", null)
         )
         val priceRetryAfterAt = marketPreferences.getLong("last_price_fetch_retry_after_at", 0L)
-        val regularPriceRefreshDue = MarketFetchPolicy.shouldFetch(
-            now, lastFetchAt, lastFetchJstDate, priceFetchFailed, priceRetryAfterAt
-        )
+        val regularPriceRefreshDue = if (pricesOnly) MarketFetchPolicy.shouldFetchOnStartup(
+            now, lastFetchAt, lastFetchJstDate, marketPreferences.getString("last_price_fetch_status", null),
+            priceRetryAfterAt
+        ) else MarketFetchPolicy.shouldFetch(now, lastFetchAt, lastFetchJstDate, priceFetchFailed, priceRetryAfterAt)
         val needsIrbankYieldRefresh = marketPreferences.getInt("irbank_yield_contract_version", 0) < IRBANK_YIELD_CONTRACT_VERSION
-        val shouldFetchPrices = regularPriceRefreshDue
+        val notificationPriceCodes = NotificationPriceTargets.japaneseCodes(_holdings.value, _watchlist.value).toSet()
+        val checkedRun = marketPreferences.getString("checked_price_run_id",
+            marketPreferences.getString("applied_price_run_id", null))
+        // A same-day publication can supersede the cached run inside the normal cooldown.
+        val probe = if (onStartup && !regularPriceRefreshDue && !priceFetchFailed && notificationPriceCodes.isNotEmpty()) {
+            runCatchingCancellable {
+                marketRepository.fetchTargetedPriceSnapshot(listOf(notificationPriceCodes.first()))
+            }.getOrNull()
+        } else null
+        if (generation != dataGeneration.get()) return
+        val changedRun = probe?.generation?.let {
+            it != checkedRun && (checkedRun == null || it.take(10) >= checkedRun.take(10))
+        } == true
+        val shouldFetchPrices = regularPriceRefreshDue || changedRun
+        if (pricesOnly && !shouldFetchPrices) return
         val needsAnnualDpsRefresh = marketPreferences.getInt("annual_dps_contract_version", 0) < ANNUAL_DPS_CONTRACT_VERSION
         val dpsAttemptKey = "annual_dps_contract_refresh_attempt_at"
         val dpsAttemptDateKey = "annual_dps_contract_refresh_attempt_jst"
@@ -2870,7 +2894,6 @@ class DividendViewModel @JvmOverloads constructor(
             .filter { it.category == Category.JAPAN && it.shares > 0 }
             .map { normalizedSecurityCode(it.code) }
             .distinct()
-        val notificationPriceCodes = NotificationPriceTargets.japaneseCodes(_holdings.value, _watchlist.value).toSet()
         val refreshFullCatalogForContract = needsIrbankYieldRefresh
         val shouldFetchDailyPriceSnapshot = shouldFetchPrices && notificationPriceCodes.isNotEmpty()
         if (shouldFetchDailyPriceSnapshot) {
@@ -2881,7 +2904,14 @@ class DividendViewModel @JvmOverloads constructor(
                 .apply()
         }
         val targetedPriceSnapshot = if (shouldFetchDailyPriceSnapshot) {
-            runCatchingCancellable { marketRepository.fetchTargetedPriceSnapshot(notificationPriceCodes) }
+            runCatchingCancellable {
+                val snapshot = if (probe != null && notificationPriceCodes.size == 1) probe
+                    else marketRepository.fetchTargetedPriceSnapshot(notificationPriceCodes, expectedRunId = probe?.generation)
+                if (checkedRun != null && snapshot.generation.orEmpty().take(10) < checkedRun.take(10)) {
+                    throw java.io.IOException("価格データの公開日が保存済みのデータより古くなっています")
+                }
+                snapshot
+            }
         } else null
         val heldCodeSet = heldCodes.toSet()
         val reusedHeldQuotes = targetedPriceSnapshot?.getOrNull()?.quotes
@@ -2918,6 +2948,7 @@ class DividendViewModel @JvmOverloads constructor(
             android.util.Log.w("CloudflareMarket", "保有銘柄の年間配当データ取得に失敗しました", error)
             emptyMap()
         }
+        if (generation != dataGeneration.get()) return
         val heldQuotes = reusedHeldQuotes + additionalHeldQuotes
         val heldDpsCoverageComplete = heldCodes.all { code ->
             heldQuotes[code]?.let { it.annualDividendPerShare != null || it.isNoDividendConfirmed } == true
@@ -3013,7 +3044,8 @@ class DividendViewModel @JvmOverloads constructor(
                     ).takeIf { it > 0L }
                 }
                 val fetchedQuotes = snapshot.quotes
-                val fetchedPrices = fetchedQuotes.mapValues { it.value.price }
+                val fetchedPrices = fetchedQuotes.filterValues { snapshot.marketDataDate != null && it.quoteDate == snapshot.marketDataDate }
+                    .mapValues { (_, quote) -> quote.price }
                 val cachedDividendsPerShare = readCachedDividendsPerShare().toMutableMap()
                 val cachedNoDividendCodes = readCachedNoDividendCodes().toMutableSet()
                 val cachedDividendStatusCodes = readCachedDividendStatusCodes().toMutableSet()
@@ -3048,6 +3080,26 @@ class DividendViewModel @JvmOverloads constructor(
                         else cachedYieldRates.remove(code)
                     }
                 }
+                val quoteCache = _publishedJapaneseQuotes.value.toMutableMap()
+                val sameRunTargeted = targetedPriceSnapshot?.getOrNull()
+                    ?.takeIf { it.generation != null && it.generation == snapshot.generation && it.marketDataDate == snapshot.marketDataDate }
+                val checkedQuoteCodes = if (notificationFetchError == null && snapshot.isComplete && sameRunTargeted != null)
+                    notificationPriceCodes else notificationPriceCodes.intersect(fetchedPrices.keys)
+                checkedQuoteCodes.forEach { code ->
+                    val quote = sameRunTargeted?.quotes?.get(code)
+                        ?.takeIf { it.quoteDate == snapshot.marketDataDate && it.price == fetchedPrices[code] }
+                    val observation = com.kurogane.dividend.model.PublishedJapaneseQuote.from(
+                        code, snapshot.marketDataDate, fetchedPrices[code], quote?.previousClose, quote?.currency
+                    )
+                    if (observation == null) quoteCache.remove(code) else quoteCache[code] = observation
+                }
+                val encodedQuoteCache = JSONObject().apply {
+                    quoteCache.forEach { (code, quote) ->
+                        put(code, JSONObject().put("date", quote.date.toString()).put("close", quote.close)
+                            .put("previous_close", quote.previousClose ?: JSONObject.NULL)
+                            .put("currency", if (quote.previousClose != null) "JPY" else JSONObject.NULL))
+                    }
+                }
                 val mergedPrices = readCachedPrices() + fetchedPrices
                 val json = JSONObject().apply { mergedPrices.forEach { (code, price) -> put(code, price) } }
                 val dividendJson = JSONObject().apply { cachedDividendsPerShare.forEach { (code, dps) -> put(code, dps) } }
@@ -3059,6 +3111,7 @@ class DividendViewModel @JvmOverloads constructor(
                 val completedAt = System.currentTimeMillis()
                 marketPreferences.edit()
                     .putString("prices", json.toString())
+                    .putString("published_jp_quotes_v1", encodedQuoteCache.toString())
                     .putString("dividend_per_share", dividendJson.toString())
                     .putString("confirmed_no_dividend_codes", noDividendJson.toString())
                     .putString("known_dividend_status_codes", dividendStatusJson.toString())
@@ -3068,6 +3121,15 @@ class DividendViewModel @JvmOverloads constructor(
                     .putString("yfinance_yield_rates", JSONObject().apply {
                         cachedYfinanceYieldRates.forEach { (code, rate) -> put(code, rate) }
                     }.toString())
+                    .apply {
+                        if (notificationFetchError == null && snapshot.isComplete && snapshot.generation != null &&
+                            snapshot.generation == targetedPriceSnapshot?.getOrNull()?.generation) {
+                            putString("checked_price_run_id", snapshot.generation)
+                            if (notificationPriceCodes.all { it in fetchedPrices }) {
+                                putString("applied_price_run_id", snapshot.generation)
+                            }
+                        }
+                    }
                     .putLong("last_price_fetch_at", completedAt)
                     .putLong("last_price_fetch_attempt_at", completedAt)
                     .putString("last_price_fetch_jst_date", PriceRefreshPolicy.japanDate(completedAt))
@@ -3085,6 +3147,7 @@ class DividendViewModel @JvmOverloads constructor(
                 if (refreshFullCatalogForContract) {
                     marketPreferences.edit().putInt("irbank_yield_contract_version", IRBANK_YIELD_CONTRACT_VERSION).apply()
                 }
+                _publishedJapaneseQuotes.value = quoteCache.toMap()
                 applyPrices(mergedPrices, cachedDividendsPerShare, cachedNoDividendCodes,
                     cachedDividendStatusCodes, cachedYieldRates, cachedYfinanceYieldRates)
                 if (notificationFetchError != null) {
@@ -3110,6 +3173,17 @@ class DividendViewModel @JvmOverloads constructor(
                 android.util.Log.w("CloudflareMarket", "価格一覧の取得に失敗しました", error)
             }
     }
+
+    private fun readPublishedJapaneseQuotes(): Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote> = runCatching {
+        val json = JSONObject(marketPreferences.getString("published_jp_quotes_v1", "{}") ?: "{}")
+        json.keys().asSequence().mapNotNull { code ->
+            val row = json.optJSONObject(code) ?: return@mapNotNull null
+            com.kurogane.dividend.model.PublishedJapaneseQuote.from(
+                code, row.optString("date"), row.optDouble("close"), row.optDouble("previous_close"),
+                row.optString("currency")
+            )?.let { it.code to it }
+        }.toMap()
+    }.getOrDefault(emptyMap())
 
     private fun readCachedPrices(): Map<String, Double> = parsedPrices.read(marketPreferences.getString("prices", null)) { raw ->
         val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
@@ -3583,6 +3657,7 @@ class DividendViewModel @JvmOverloads constructor(
             _usTaxDeduction.value = true
             _biometricEnabled.value = false
             _financialData.value = emptyMap()
+            _publishedJapaneseQuotes.value = emptyMap()
             _exchangeRate.value = null
             _exchangeRateError.value = null
             _saveError.value = null
@@ -3600,6 +3675,7 @@ class DividendViewModel @JvmOverloads constructor(
                 _yieldExcludedCodes.value = runCatching { localImportStore.loadYieldExcludedCodes() }.getOrDefault(emptySet())
                 _dividendHistoryOverrides.value = runCatching { localImportStore.loadDividendHistoryOverrides() }.getOrDefault(emptyMap())
                 _cloudflareSecurityData.value = loadCachedCloudflareSecurityData()
+                _publishedJapaneseQuotes.value = readPublishedJapaneseQuotes()
                 runCatching { localImportStore.loadHoldings() } to runCatching { localImportStore.loadWatchlist() }
             }
             heldResult.onSuccess { restored ->
@@ -3662,19 +3738,7 @@ class DividendViewModel @JvmOverloads constructor(
                     marketPreferences.getLong("startup_fetch_attempt_at", 0L),
                     marketPreferences.getString("startup_fetch_attempt_jst", null))
                 if (!startupRefreshDue) {
-                    val lastPriceAttemptAt = marketPreferences.getLong(
-                        "last_price_fetch_attempt_at",
-                        marketPreferences.getLong("last_price_fetch_at", 0L)
-                    )
-                    val lastPriceAttemptJstDate = marketPreferences.getString("last_price_fetch_attempt_jst_date", null)
-                        ?: marketPreferences.getString("last_price_fetch_jst_date", null)
-                    val priceFetchStatus = marketPreferences.getString("last_price_fetch_status", null)
-                    if (MarketFetchPolicy.shouldFetchOnStartup(
-                            now, lastPriceAttemptAt, lastPriceAttemptJstDate, priceFetchStatus,
-                            marketPreferences.getLong("last_price_fetch_retry_after_at", 0L)
-                        )) {
-                        launch { refreshMarketPricesIfDue() }
-                    }
+                    launch { refreshMarketPricesIfDue(onStartup = true, pricesOnly = true) }
                     return@launch
                 }
                 // Persist before launching children so another startup cannot repeat this batch.
@@ -3688,7 +3752,7 @@ class DividendViewModel @JvmOverloads constructor(
                 if (_notificationSettings.value.dividendEnabled) {
                     NotificationScheduler.enqueueDividendRightsRefresh(getApplication())
                 }
-                launch { refreshMarketPricesIfDue() }
+                launch { refreshMarketPricesIfDue(onStartup = true) }
                 launch { refreshFinancialDataIfDue() }
             }
         }

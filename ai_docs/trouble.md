@@ -1,5 +1,9 @@
 # Trouble
 
+- 2026-12-18. Watchlist の前日比を表示用に一覧全体へコピーすると、月別試算・並び替えが元一覧との参照比較で破棄される。カード内で前日比を決定するよう修正し、Pixel 6/API 35 でオフライン候補、並び替え、300件の検索・復元テストが成功。
+
+- 2026-12-17. GitHub run 49904152932 published a 12/16 catalog despite 4,358 missing-close messages. The 158 top-level HTTP 404s are a separate counter. Check quote_date against market_data_date. The production notification-prices POST returned 405 both on Pixel 6 API 35 and by direct request. The Android compatibility path succeeded with live-quotes. The upstream reason for the historical Yahoo omissions remains unconfirmed.
+
 ## Cloudflare D1 quota reset versus local timezone (2026-11-04)
 
 - The workstation is in JST, so local 2026-11-04 04:22 was still 2026-11-03 19:22 UTC, before the alert's 2026-11-04 00:00 UTC reset. A pre-reset `wrangler d1 info` briefly returned zero, then returned 6,916,954 rows read in 24 hours. One `LIMIT 10` SELECT succeeded with `meta.rows_read=10` despite the over-limit metadata. Treat these signals as inconsistent, not as proof that the quota reset or that bulk reads are available. Check UTC explicitly and verify usage after the stated reset before further row queries.

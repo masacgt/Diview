@@ -105,6 +105,32 @@ test('notification price refresh uses the published generation and existing YFin
   assert.equal(fixture.d1Calls(), 0);
 });
 
+test('same published JPY close carries a finite raw previous close, not independently supplied changes', async () => {
+  for (const [currency, previous, expected] of [['JPY', 3450, 3450], ['USD', 3450, undefined],
+    ['JPY', 0, undefined], ['JPY', 'bad', undefined]]) {
+    const fixture = envFor({ documents: new Map([[currentKey, {
+      updated_at: '2026-11-18T20:52:36.629240Z',
+      price: { close: 3429, date, currency, previous_close: previous, change: 35, change_percent: 1.36 },
+    }]]) });
+    const response = await worker.fetch(post(), fixture.env);
+    assert.equal(response.status, 200);
+    const { items: [item] } = await response.json();
+    assert.equal(item.previous_close, expected);
+    assert.equal(item.currency, expected ? 'JPY' : undefined);
+    assert.equal(item.change, undefined);
+    assert.equal(item.change_percent, undefined);
+  }
+});
+
+test('a prior close cannot be attributed to a newly published run', async () => {
+  const fixture = envFor({ documents: new Map([
+    [currentKey, { updated_at: '2026-11-18T20:52:36.629240Z', price: { close: 3391, date: '2026-11-17' } }],
+  ]) });
+  const response = await worker.fetch(post(['7203']), fixture.env);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items, []);
+});
+
 test('missing, invalid, and future-dated v2 prices are omitted for local stale-price handling', async () => {
   const fixture = envFor({ documents: new Map([
     [currentKey, { updated_at: '2026-11-18T20:52:36.629240Z', price: { close: 3391, date: '2026-11-19' } }],

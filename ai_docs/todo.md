@@ -1,5 +1,8 @@
 # Todo
 
+- [x] 2026-12-17 株価同期・起動時更新のローカル検証。同期185件、API154件、JVM289件。Pixel 6/API35で対象7件と、Watchlist・銘柄詳細の前日比一致を合成データで確認。
+- [ ] 本番反映は未実施。同じ日・翌日の取得漏れ、R2公開IDと株価基準日を照合し、95%の公開判定と回復時刻、旧版互換性を本番で評価する。
+
 - [x] 2026-11-05 JST（2026-11-04 UTC）にKV Read反映後の定義dry-runと回帰検証を実施した。根拠: `definitions` dry-runはKV定義6件を読み、R2オブジェクト12件を計画し、D1クエリ/行読取0・R2書込0（レポートSHA-256 `f9202d7c355650bb7afb2a2da34f91ccbec73bc58541984ade3a91c873000008`）。19:51 UTCのAccount Analyticsは431,362/5,000,000行、残り4,568,638行。Worker 120/120、移行/使用量/Workflow Python 82/82、JDK 17 Androidユニットテスト274/274が成功し、Debug APKとAndroidTest APKもビルド成功。`node --check` と `git diff --check` 成功。
 - [ ] 本番切替前の運用ゲートを解消する。根拠: 2026-11-04 17:38 UTCの本番読み取りではWorkerにD1 bindingが残りRate Limiter DO bindingがなく、定義API 3経路が503。定義R2オブジェクト12件は未作成。GitHub mainは保護されず、`d1-r2-migration` Environmentも未設定。Queue Read tokenがなく未処理キュー確認も未完了。R2書込・Actions実行・Worker deployは未実施。
 

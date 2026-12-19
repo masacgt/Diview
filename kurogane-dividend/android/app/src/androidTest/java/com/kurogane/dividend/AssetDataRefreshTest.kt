@@ -45,6 +45,7 @@ class AssetDataRefreshTest {
     @Volatile private var quoteUnknown = false
     @Volatile private var eventForecast = false
     @Volatile private var liveQuoteFixture = false
+    @Volatile private var carriedQuoteFixture = false
     @Volatile private var omit7203FromMultiCodeSnapshot = false
     @Volatile private var failSecondNotificationPriceBatch = false
     private val prefs get() = app.getSharedPreferences("cloudflare_market_cache", Context.MODE_PRIVATE)
@@ -104,8 +105,10 @@ class AssetDataRefreshTest {
                             } else {
                                 codes
                             }
+                            val asOf = if (carriedQuoteFixture) java.time.LocalDate.parse(marketDate).minusDays(1).toString()
+                                else marketDate
                             val items = returnedCodes.joinToString(",") { code ->
-                                """{"code":"$code","price":3000,"quote_date":"$marketDate","attribution":{"source_label":"Yahoo Finance via yfinance"}}"""
+                                """{"code":"$code","price":3000,"quote_date":"$asOf","previous_close":3021,"currency":"JPY","change":35,"change_percent":1.36,"attribution":{"source_label":"Yahoo Finance via yfinance"}}"""
                             }
                             """{"items":[$items],"market_data_date":"$marketDate","run_id":"$marketDate","complete":true}"""
                         }
@@ -273,9 +276,12 @@ class AssetDataRefreshTest {
         val now = System.currentTimeMillis()
         prefs.edit().putLong("startup_fetch_attempt_at", now - 13 * 3_600_000L)
             .putString("startup_fetch_attempt_jst", PriceRefreshPolicy.japanDate(now)).commit()
+        liveQuoteFixture = true
+        prefs.edit().putString("applied_price_run_id", notificationQuoteDate).commit()
         model(refreshOnStart = true)
+        compose.waitUntil(10_000) { requests.isNotEmpty() }
         compose.waitForIdle()
-        assertTrue(requests.isEmpty())
+        assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
     }
 
     @Test fun failedPriceRefreshRetriesAfterCooldownWhenStartupRefreshIsSuppressed() {
@@ -312,6 +318,69 @@ class AssetDataRefreshTest {
         compose.waitUntil(10_000) { requests.contains("/api/v1/notification-prices") }
     }
 
+    @Test fun startupAppliesRepublishedPricesInsideDailyCooldown() {
+        val now = System.currentTimeMillis()
+        val today = PriceRefreshPolicy.japanDate(now)
+        prefs.edit().putLong("startup_fetch_attempt_at", now)
+            .putString("startup_fetch_attempt_jst", today)
+            .putLong("last_price_fetch_attempt_at", now)
+            .putString("last_price_fetch_attempt_jst_date", today)
+            .putString("last_price_fetch_status", "ok")
+            .putInt("annual_dps_contract_version", 3)
+            .putInt("irbank_yield_contract_version", 1)
+            .putString("applied_price_run_id", notificationQuoteDate + "-" + "a".repeat(32)).commit()
+        liveQuoteFixture = true
+        val vm = model(refreshOnStart = true, notificationWatchlistCodes = listOf("8306"))
+        compose.waitUntil(15_000) {
+            prefs.getString("applied_price_run_id", null) == notificationQuoteDate &&
+                vm.holdings.value.any { it.code == "7203" && it.price == 3000.0 } &&
+                vm.watchlist.value.any { it.code == "8306" && it.price == 3000.0 }
+        }
+        assertEquals(2, requests.count { it == "/api/v1/notification-prices" })
+        assertEquals(notificationQuoteDate, prefs.getString("checked_price_run_id", null))
+        assertEquals("−21 (-0.70%)", vm.publishedJapaneseQuotes.value["8306"]?.movement())
+        val detail = mutableStateOf(false)
+        compose.setContent {
+            KuroganeDividendTheme {
+                if (detail.value) StockDetailScreen("8306", vm)
+                else com.kurogane.dividend.ui.screens.WatchlistScreen(vm)
+            }
+        }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("−21 (-0.70%)").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("−21 (-0.70%)").assertIsDisplayed()
+        compose.runOnIdle { detail.value = true }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("−21 (-0.70%)").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("−21 (-0.70%)").assertIsDisplayed()
+    }
+
+    @Test fun startupDoesNotAdvanceAppliedGenerationForCarriedQuoteAndDoesNotRefetchItsGroup() {
+        val now = System.currentTimeMillis()
+        val today = PriceRefreshPolicy.japanDate(now)
+        val oldRun = notificationQuoteDate + "-" + "a".repeat(32)
+        prefs.edit().putLong("startup_fetch_attempt_at", now)
+            .putString("startup_fetch_attempt_jst", today)
+            .putLong("last_price_fetch_attempt_at", now)
+            .putString("last_price_fetch_attempt_jst_date", today)
+            .putString("last_price_fetch_status", "ok")
+            .putInt("annual_dps_contract_version", 3)
+            .putInt("irbank_yield_contract_version", 1)
+            .putString("applied_price_run_id", oldRun).commit()
+        liveQuoteFixture = true
+        carriedQuoteFixture = true
+        val vm = model(refreshOnStart = true, notificationWatchlistCodes = listOf("8306"))
+        compose.waitUntil(15_000) { prefs.getString("checked_price_run_id", null) == notificationQuoteDate }
+        assertEquals(oldRun, prefs.getString("applied_price_run_id", null))
+        assertEquals(1000.0, vm.watchlist.value.first { it.code == "8306" }.price, 0.0)
+        assertNull(vm.publishedJapaneseQuotes.value["8306"])
+        assertEquals(2, requests.count { it == "/api/v1/notification-prices" })
+        val beforeRestart = requests.size
+        model(refreshOnStart = true, notificationWatchlistCodes = listOf("8306"))
+        compose.waitUntil(10_000) { requests.size > beforeRestart }
+        compose.waitForIdle()
+        assertEquals(listOf("/api/v1/notification-prices"), requests.drop(beforeRestart))
+        assertEquals(oldRun, prefs.getString("applied_price_run_id", null))
+    }
+
     @Test fun annualDpsContractRefreshDoesNotReplaceFreshNotificationPriceSnapshot() {
         val now = System.currentTimeMillis()
         val today = PriceRefreshPolicy.japanDate(now)
@@ -323,11 +392,12 @@ class AssetDataRefreshTest {
             .putString("last_price_fetch_status", "ok")
             .commit()
         liveQuoteFixture = true
+        prefs.edit().putString("applied_price_run_id", notificationQuoteDate).commit()
 
         model(refreshOnStart = true)
 
         compose.waitUntil(10_000) { prefs.getInt("annual_dps_contract_version", 0) == 3 }
-        assertEquals(0, requests.count { it == "/api/v1/notification-prices" })
+        assertEquals(1, requests.count { it == "/api/v1/notification-prices" })
         assertEquals(1, requests.count { it == "/api/v1/live-quotes" })
         assertTrue(requests.none { "search-catalog" in it })
         assertEquals(now, prefs.getLong("last_price_fetch_attempt_at", 0L))
@@ -440,9 +510,12 @@ class AssetDataRefreshTest {
         val now = System.currentTimeMillis()
         prefs.edit().putLong("startup_fetch_attempt_at", now - 3_600_000L)
             .putString("startup_fetch_attempt_jst", PriceRefreshPolicy.japanDate(now - 86_400_000L)).commit()
+        liveQuoteFixture = true
+        prefs.edit().putString("applied_price_run_id", notificationQuoteDate).commit()
         model(refreshOnStart = true)
+        compose.waitUntil(10_000) { requests.isNotEmpty() }
         compose.waitForIdle()
-        assertTrue(requests.isEmpty())
+        assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
     }
 
     @Test fun dueStartupFetchesHoldingsWithoutCatalogOrSpeculativeHistory() {

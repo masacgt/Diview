@@ -16,6 +16,8 @@ on:
   schedule:
     # 12:17 UTC is 21:17 JST, after the Tokyo market close and away from the hourly boundary.
     - cron: "17 12 * * 1-5"
+    # 07:47 JST the following morning. Skip if the latest close was published.
+    - cron: "47 22 * * 1-5"
   workflow_dispatch:
     inputs:
       run_mode:
@@ -84,6 +86,7 @@ jobs:
         id: check
         run: python scripts/yfinance_r2/check_market_day.py
         env:
+          RECOVER_UNPUBLISHED_ONLY: ${{ github.event.schedule == '47 22 * * 1-5' }}
           ALLOW_CLOSED_MARKET: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_mode == 'sync' || inputs.run_mode == 'refresh-company-info') }}
           CLOUDFLARE_ACCOUNT_ID: 8d8f4f1f3c53232aaf7c7d6dd7b33944
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

@@ -419,6 +419,22 @@ class CloudflareMarketRepositoryTest {
         assertTrue(snapshot.quotes.isEmpty())
     }
 
+    @Test fun legacyPriceServerUsesPinnedLiveQuotesOnlyAfterMethodRejection() = runBlocking {
+        val day = "2026-11-04"
+        val run = "$day-daa434e899b0493a9fdf346067419041"
+        fun payload(code: String) = """{"run_id":"$run","market_data_date":"$day","complete":true,"items":[{"code":"$code","price":1200,"quote_date":"$day"}]}"""
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(405, ""), Connection(200, payload("1000")),
+            Connection(200, payload("1010"))), urls)
+        val snapshot = repo.fetchTargetedPriceSnapshot((1000..1010).map(Int::toString), java.time.LocalDate.parse(day))
+        assertEquals(setOf("1000", "1010"), snapshot.quotes.keys)
+        assertEquals(run, snapshot.generation)
+        assertEquals(3, urls.size)
+        assertTrue(urls[0].endsWith("/notification-prices"))
+        assertTrue(urls[1].contains("/live-quotes?codes=1000"))
+        assertTrue(urls[2].endsWith("/live-quotes?codes=1010&run_id=$run"))
+    }
+
     @Test fun targetedPriceSnapshotUsesTenCodeBatchesAndPinsPublishedGeneration() = runBlocking {
         val requestedDate = "2026-11-04"
         val marketDate = "2026-11-03"

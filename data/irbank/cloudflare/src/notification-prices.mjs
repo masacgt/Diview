@@ -39,7 +39,7 @@ async function readV2Price(env, code, publication, requestedDate, helpers) {
   const price = positivePrice(current?.price?.close);
   const quoteDate = String(current?.price?.date || '');
   if (price === null || !validDate(quoteDate)
-    || quoteDate > publication.market_data_date || quoteDate > requestedDate) return null;
+    || quoteDate !== publication.market_data_date || quoteDate > requestedDate) return null;
   const currentUpdatedAt = Date.parse(String(current?.updated_at || ''));
   const publicationCompletedAt = Date.parse(String(publication.last_completed_at || ''));
   if (!Number.isFinite(currentUpdatedAt) || !Number.isFinite(publicationCompletedAt)
@@ -47,10 +47,12 @@ async function readV2Price(env, code, publication, requestedDate, helpers) {
     throw new CatalogGenerationMismatchError('security current record is newer than the published catalog generation');
   }
   const sourceLabel = typeof current.source === 'string' ? current.source.trim() : '';
+  const previousClose = current.price?.currency === 'JPY' ? positivePrice(current.price?.previous_close) : null;
   return {
     code,
     price,
     quote_date: quoteDate,
+    ...(previousClose === null ? {} : { previous_close: previousClose, currency: 'JPY' }),
     ...(sourceLabel ? { attribution: { source_label: sourceLabel } } : {}),
   };
 }
