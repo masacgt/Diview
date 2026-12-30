@@ -3257,6 +3257,10 @@ class DividendViewModel @JvmOverloads constructor(
         knownStatusCodes: Set<String>
     ): Boolean = when {
         quoteDps?.let { it > 0.0 } == true -> false
+        // An unknown quote does not cancel an explicit zero from an active issuer forecast.
+        com.kurogane.dividend.model.AnnualDividendResolver.issuerForecast(
+            _financialData.value[normalizedSecurityCode(code)], LocalDate.now(ZoneId.of("Asia/Tokyo"))
+        ) == 0.0 -> true
         code in knownStatusCodes -> code in noDividendCodes
         else -> existingStatus || code in noDividendCodes
     }
