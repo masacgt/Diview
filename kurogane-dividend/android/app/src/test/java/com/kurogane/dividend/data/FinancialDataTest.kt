@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FinancialDataTest {
+    @Test fun unverifiedCalendarAmountsAreNotUsedWithPresentShares() {
+        val root = JSONObject("""{"dividends":{"history_basis":"calendar_year_observed_distributions",
+            "share_basis_status":"unverified_incomplete_corporate_action_history",
+            "records":[{"calendar_year":2023,"calendar_year_distribution_per_share":240000000,
+            "field_units":{"calendar_year_distribution_per_share":"jpy_per_share"}}]}}""")
+        root.put("security", JSONObject().put("code", "8303"))
+        assertTrue(FinancialData.parse(root, "8303").dividends.isEmpty())
+        root.getJSONObject("dividends").remove("share_basis_status")
+        assertEquals(1, FinancialData.parse(root, "8303").dividends.size)
+    }
+
     @Test fun confirmedNoDividendWithEmptySuccessfulHistoriesUsesOnlyKnownCompletedPeriods() {
         fun fixture(status: String = "empty", current: String = "no_dividend", issuerStatus: String = "empty") = JSONObject("""{
           "security":{"code":"6721"},

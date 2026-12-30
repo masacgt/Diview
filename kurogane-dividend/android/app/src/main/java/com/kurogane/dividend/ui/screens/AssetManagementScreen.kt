@@ -937,8 +937,8 @@ fun AssetManagementScreen(
                     val annualDividendChange = latestDividendChange?.let {
                         holding.shares * it / holding.priceUnit * holding.currencyFactor
                     }
-                    val payoutMonthSummary = remember(holding.dividendMonths) {
-                        holding.dividendMonths.sorted()
+                    val payoutMonthSummary = remember(holding.dividendMonths, holding.isNoDividendConfirmed) {
+                        if (holding.isNoDividendConfirmed) "無配" else holding.dividendMonths.sorted()
                             .joinToString("・") { "${it}月" }
                             .ifEmpty { "配当月未取得" }
                     }

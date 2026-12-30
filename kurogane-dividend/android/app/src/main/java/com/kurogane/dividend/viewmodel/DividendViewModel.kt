@@ -563,6 +563,7 @@ class DividendViewModel @JvmOverloads constructor(
             holding,
             com.kurogane.dividend.model.AnnualDividendResolver.forecast(
                 holding.category, _financialData.value[code], dividendEventsFor(code), upcomingDividendEventFor(code),
+                hasPublishedDividend = holding.hasKnownAnnualDividend,
                 isJreit = !holding.isNoDividendConfirmed && com.kurogane.dividend.model.isJreitProduct(holding.category,
                     _securityCategoryCache.value.entries[normalizeJapaneseSecurityCode(code)]?.category,
                     com.kurogane.dividend.data.JpxFundMarketMaster.market(getApplication(), code))
@@ -907,7 +908,7 @@ class DividendViewModel @JvmOverloads constructor(
             list.map { stock ->
                 if (yahooSymbol(stock) == symbol) stock.copy(
                     payoutMonths = months,
-                    payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
+                    payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
                 ) else stock
             }
         }
@@ -926,7 +927,7 @@ class DividendViewModel @JvmOverloads constructor(
                 effectiveDividendMonths(symbol)
             } ?: emptyList()
             stock.copy(payoutMonths = months,
-                payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
+                payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
         } }
     }
 
@@ -3687,7 +3688,7 @@ class DividendViewModel @JvmOverloads constructor(
             }
             watchedResult.onSuccess { restored ->
                 _watchlist.value = (restored ?: _watchlist.value).map {
-                    it.copy(payoutMonths = emptyList(), payoutTiming = "配当月未取得")
+                    it.copy(payoutMonths = emptyList(), payoutTiming = if (it.isNoDividendConfirmed) "無配" else "配当月未取得")
                 }
             }.onFailure {
                 watchlistLoadFailed = true
@@ -3738,6 +3739,16 @@ class DividendViewModel @JvmOverloads constructor(
                     marketPreferences.getLong("startup_fetch_attempt_at", 0L),
                     marketPreferences.getString("startup_fetch_attempt_jst", null))
                 if (!startupRefreshDue) {
+                    // A same-day app update can invalidate the payload without changing price freshness.
+                    launch {
+                        val codes = (_holdings.value.filter { it.category == Category.JAPAN && it.shares > 0 }.map { it.code } +
+                            _watchlist.value.filter { it.category == "jp" }.map { it.code })
+                            .map { normalizeJapaneseSecurityCode(it) }.distinct()
+                            .filter { marketPreferences.getInt("financial_contract_version_$it", 0) < FINANCIAL_PAYLOAD_VERSION }
+                        for (batch in codes.chunked(4)) coroutineScope {
+                            batch.map { code -> async { runCatchingCancellable { fetchFinancialData(code) } } }.awaitAll()
+                        }
+                    }
                     launch { refreshMarketPricesIfDue(onStartup = true, pricesOnly = true) }
                     return@launch
                 }
@@ -3763,7 +3774,7 @@ class DividendViewModel @JvmOverloads constructor(
         val CACHED_SECURITY_CODE = Regex("[A-Z0-9.\\-]{1,16}")
         const val IRBANK_DIVIDEND_CACHE_VERSION = 3
         const val QUOTE_CHANGE_CONTRACT_VERSION = 1
-        const val FINANCIAL_PAYLOAD_VERSION = 7
+        const val FINANCIAL_PAYLOAD_VERSION = 8
         const val FINANCIAL_REVISION_CACHE_MILLIS = 60_000L
         const val STOCK_ANALYSIS_PAYLOAD_VERSION = 3
         val WATCHLIST_SORT_CRITERIA = setOf("ach", "yield", "price", "code")

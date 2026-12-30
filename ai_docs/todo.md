@@ -2471,3 +2471,9 @@ Reports（Git外、`C:\Codex\r2-d1-ownership-audit-20261106`）:
 - [x] Hosted API 26 connected tests passed on commit `f81e4181`. Hosted API 35 initially had one failure in `AssetManagementPerformanceTest.searchSurvivesRestorationAndMonthFilteringStillShowsTheEmptyState`; the same test passed locally on API 35. Its hosted retry stopped before tests because Maven Central returned HTTP 429 for Gradle dependencies.
 - [x] Made that UI test wait for and assert the restored search query before scrolling to its keyed row. The targeted test passed locally on the API 35 AVD (1/1) with Microsoft OpenJDK 17.0.20.1. This changes test synchronization only.
 - [x] Pushed the UI-test synchronization update in commit `139e24da`. Hosted Android run `44666884783`, attempt 2, passed on this HEAD: build, unit tests, lint, and unsigned release artifacts succeeded; API 26 reported 151 tests, 0 failures, 0 errors, 10 skipped; API 35 reported 151 tests, 0 failures, 0 errors, 9 skipped. Worker CI and YFinance tests also passed; YFinance publication/sync jobs were skipped. No production D1/R2 write, migration dispatch, or Worker deploy occurred.
+
+- [x] 2026-12-30 日本たばこ産業の配当グラフ。Worker 884333f7とStockDetailScreen更新後、S20で2024期194円、2025期234円、2026期予想272円を確認。
+- [x] S20資産管理の全13銘柄を照合。唯一未取得の8953を再取得し、5口30,000円、アプリ再起動後の合計1,854,600円が個別合算と一致。
+
+- [x] 2026-12-31 S20 配当履歴・無配・再取得。Worker bc99dacf、契約7→8自動更新、JDK 17の75テスト成功、APK 35c2b615一致。保有13件の詳細と資産管理、分析の年額1,854,600円、監視6件を確認。8095の2026期は権利日計、8303は過去年の合算対象外。
+- [ ] 8303の分割・併合の全履歴が揃ったら過去分の換算と再集計を検証する。

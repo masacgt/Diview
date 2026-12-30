@@ -75,6 +75,24 @@ object AnnualDividendResolver {
         return actual.takeIf { it.isNotEmpty() }?.sumOf { it.amountPerShare }
     }
 
+    /** Chart-only reference from two recorded rights dates, never a reported DPS. */
+    fun completedFiscalEventReference(
+        financial: FinancialData?, year: Int, events: List<CloudflareDividendEvent>, today: LocalDate
+    ): Double? {
+        if (financial?.issuerIsKnownEquity != true || financial.issuerIsInvestmentFund ||
+            financial.period.substringBefore('/').toIntOrNull() != year - 1 ||
+            financial.issuerDividends.none { it.fiscalYear == year - 1 && (it.displayDps ?: 0.0) > 0.0 } ||
+            financial.issuerDividends.any { it.fiscalYear == year }) return null
+        val month = financial.period.substringAfter('/').toIntOrNull()?.takeIf { it in 1..12 } ?: return null
+        val end = java.time.YearMonth.of(year, month).atEndOfMonth()
+        if (!end.isBefore(today)) return null
+        val records = events.filter { e -> e.recordDate?.let { it > end.minusYears(1) && it <= end } == true }
+        if (records.size != 2 || records.any { !it.amountPerShare.isFinite() || it.amountPerShare <= 0.0 }) return null
+        val closing = java.time.YearMonth.from(end)
+        if (records.map { java.time.YearMonth.from(it.recordDate!!) }.toSet() != setOf(closing.minusMonths(6), closing)) return null
+        return records.sumOf { it.amountPerShare }
+    }
+
     /** Annual fiscal-period chart values must not incorporate calendar-year events. */
     fun issuerFiscalHistory(financial: FinancialData?): Map<Int, Double> =
         financial?.noDividendFiscalYears.orEmpty().associateWith { 0.0 } + financial?.issuerDividends.orEmpty().groupBy { it.fiscalYear }.mapNotNull { (year, periods) ->
@@ -87,7 +105,7 @@ object AnnualDividendResolver {
     fun issuerForecast(financial: FinancialData?, today: LocalDate): Double? =
         financial?.forecastAnnualDividend?.takeIf {
             it.isFinite() && it >= 0.0 && financial.forecastFiscalYear?.let { year -> year >= today.year } == true &&
-                (financial.forecastPeriodEnd == null || financial.forecastPeriodEnd.isAfter(today)) &&
+                (financial.forecastPeriodEnd == null || !financial.forecastPeriodEnd.isBefore(today)) &&
                 (!financial.issuerIsInvestmentFund || financial.forecastFirstPeriodEnd?.isAfter(today) == true)
         }
 
@@ -111,12 +129,15 @@ object AnnualDividendResolver {
         category: Category, financial: FinancialData?, events: List<CloudflareDividendEvent>,
         upcoming: CloudflareUpcomingDividendEvent?,
         today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo")),
-        isJreit: Boolean = false
+        isJreit: Boolean = false,
+        hasPublishedDividend: Boolean = false
     ): Double? {
         if (category == Category.FUND) return null
         val knownEquity = category == Category.US || financial?.issuerIsKnownEquity == true
-        return issuerForecast(financial, today)
-            ?: eventForecast(events, upcoming, today)?.takeIf { knownEquity && it.isFinite() && it >= 0.0 }
+        issuerForecast(financial, today)?.let { return it }
+        // A secondary estimate must not displace the published annual amount or confirmed zero.
+        if (category == Category.JAPAN && hasPublishedDividend && !isJreit) return null
+        return eventForecast(events, upcoming, today)?.takeIf { knownEquity && it.isFinite() && it >= 0.0 }
             ?: financial?.yahooForwardAnnualDividendRate?.takeIf {
                 (knownEquity || (category == Category.JAPAN && isJreit && financial.yahooDividendRateStatus != "failed" &&
                     financial.yahooDividendCurrentStatus != "no_dividend")) && it.isFinite() && it > 0.0 &&

@@ -83,7 +83,10 @@ data class FinancialData(
             val rows = (0 until (history?.length() ?: 0)).mapNotNull { history?.optJSONObject(it) }
                 .filter { it.optInt("calendar_year") in 1900..2100 }
                 .sortedBy { it.optInt("calendar_year") }
-            val dividends = rows.mapNotNull { row ->
+            // A pre-split amount cannot be multiplied by present-day shares.
+            // Retain the separate issuer series for inspection at its reported basis.
+            val dividends = if (dividendShareBasisStatus == "unverified_incomplete_corporate_action_history")
+                emptyList() else rows.mapNotNull { row ->
                 row.numberWithUnit("calendar_year_distribution_per_share", "jpy_per_share")
                     ?.takeIf { it >= 0 }
                 ?.let { CalendarYearDividend(row.getInt("calendar_year"), it) } }

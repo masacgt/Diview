@@ -2683,6 +2683,15 @@ private fun CompoundingSimulationSection(
                         Text(stringResource(R.string.annual_dividend_text_40), color = OnSurface, fontSize = AppTextSize.dense)
                     }
                 }
+                val excludedCodes = holdings.filter { holding ->
+                    holding.shares > 0 && holding.category == com.kurogane.dividend.model.Category.JAPAN &&
+                        financialData[holding.code]?.dividendShareBasisStatus == "unverified_incomplete_corporate_action_history"
+                }.map { it.code }.distinct()
+                if (excludedCodes.isNotEmpty()) {
+                    val excluded = if (isPrivacyActive) "一部銘柄" else excludedCodes.joinToString("、")
+                    Text("${excluded}は株式分割・併合の調整を確認できないため、過去年の集計から除外しています。",
+                        color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                }
                 val chartColor = PrimaryEmerald
                 val chartGridColor = BorderColor
                 val barAreaBottomFraction = .94f
