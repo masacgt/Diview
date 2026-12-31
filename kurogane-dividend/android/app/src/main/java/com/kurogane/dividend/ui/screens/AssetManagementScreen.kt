@@ -5,8 +5,6 @@ import com.kurogane.dividend.ui.components.MarketFreshnessStrip
 import com.kurogane.dividend.model.MarketFreshness
 import com.kurogane.dividend.model.FreshnessPosition
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
-import com.kurogane.dividend.ui.components.DiviewSnackbarTone
-import com.kurogane.dividend.ui.components.showDiviewSnackbar
 import androidx.compose.ui.res.stringResource
 import com.kurogane.dividend.R
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -81,8 +79,6 @@ fun AssetManagementScreen(
     onNavigateToDetail: (String) -> Unit = {},
     onOpenAddHolding: (String) -> Unit = {},
     onOpenHoldingRegistration: (String) -> Unit = onOpenAddHolding,
-    pendingRestoreHolding: Holding? = null,
-    onPendingRestoreHoldingConsumed: () -> Unit = {},
     sharedSnackbarHostState: SnackbarHostState? = null
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
@@ -151,12 +147,14 @@ fun AssetManagementScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var quickEditHolding by remember { mutableStateOf<Holding?>(null) }
     var revealedHoldingId by remember { mutableStateOf<String?>(null) }
+    var holdingToConfirmDeletion by remember { mutableStateOf<Holding?>(null) }
     var exitingHoldings by remember { mutableStateOf<List<Holding>>(emptyList()) }
     var exitingNextHoldingIds by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
     var restoringHoldingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingRestoreScrollHoldingId by remember { mutableStateOf<String?>(null) }
     val localSnackbarHostState = remember { SnackbarHostState() }
     val snackbarHostState = sharedSnackbarHostState ?: localSnackbarHostState
+    if (sharedSnackbarHostState == null) com.kurogane.dividend.ui.components.DeletionUndoPresenter(viewModel, snackbarHostState)
     val screenScope = rememberCoroutineScope()
     val deleteActionWidth = 112.dp
     val deleteActionVisibleWidth = 80.dp
@@ -214,53 +212,46 @@ fun AssetManagementScreen(
         }
     }
 
-    fun restoreHoldingWithAnimation(holding: Holding): Boolean {
-        restoringHoldingIds = restoringHoldingIds + holding.id
-        if (viewModel.restoreHolding(holding)) {
-            pendingRestoreScrollHoldingId = holding.id
-            screenScope.launch {
-                kotlinx.coroutines.delay(600)
-                restoringHoldingIds = restoringHoldingIds - holding.id
+    LaunchedEffect(viewModel) {
+        viewModel.deletionUndoRestorations.collect { item ->
+            if (item is com.kurogane.dividend.viewmodel.DeletedPortfolioItem.Held) {
+                val holding = item.holding
+                restoringHoldingIds = restoringHoldingIds + holding.id
+                pendingRestoreScrollHoldingId = holding.id
+                screenScope.launch {
+                    kotlinx.coroutines.delay(600)
+                    restoringHoldingIds = restoringHoldingIds - holding.id
+                }
             }
-            return true
         }
-        restoringHoldingIds = restoringHoldingIds - holding.id
-        return false
-    }
-
-    suspend fun showDeletionSnackbar(holding: Holding) {
-        val result = snackbarHostState.showDiviewSnackbar(
-            message = "${viewModel.japaneseDisplayName(holding.code, holding.name)}を保有銘柄から削除しました",
-            actionLabel = "元に戻す",
-            withDismissAction = true,
-            duration = SnackbarDuration.Short,
-            tone = DiviewSnackbarTone.Success
-        )
-        if (result == SnackbarResult.ActionPerformed) restoreHoldingWithAnimation(holding)
     }
 
     fun deleteHolding(holding: Holding) {
         revealedHoldingId = null
         val indexBeforeDeletion = displayedHoldings.indexOfFirst { it.id == holding.id }
         val nextHoldingId = displayedHoldings.getOrNull(indexBeforeDeletion + 1)?.id
-        if (!viewModel.removeHolding(holding.id)) return
-        exitingNextHoldingIds = exitingNextHoldingIds + (holding.id to nextHoldingId)
-        exitingHoldings = exitingHoldings + holding
+        val deleted = viewModel.deleteHoldingWithUndo(holding) ?: return
+        exitingNextHoldingIds = exitingNextHoldingIds + (deleted.id to nextHoldingId)
+        exitingHoldings = exitingHoldings + deleted
         screenScope.launch {
             kotlinx.coroutines.delay(420)
-            exitingHoldings = exitingHoldings.filterNot { it.id == holding.id }
-            exitingNextHoldingIds = exitingNextHoldingIds - holding.id
-        }
-        screenScope.launch {
-            kotlinx.coroutines.delay(900)
-            showDeletionSnackbar(holding)
+            exitingHoldings = exitingHoldings.filterNot { it.id == deleted.id }
+            exitingNextHoldingIds = exitingNextHoldingIds - deleted.id
         }
     }
 
-    LaunchedEffect(pendingRestoreHolding) {
-        val holding = pendingRestoreHolding ?: return@LaunchedEffect
-        restoreHoldingWithAnimation(holding)
-        onPendingRestoreHoldingConsumed()
+    holdingToConfirmDeletion?.let { expected ->
+        AlertDialog(
+            onDismissRequest = { holdingToConfirmDeletion = null; revealedHoldingId = null },
+            title = { Text("保有銘柄を削除しますか？", color = OnSurface, fontWeight = FontWeight.Bold) },
+            text = { Text("${expected.name}（${expected.code}）を保有銘柄から削除します。", color = OnSurfaceVariant) },
+            confirmButton = { TextButton(onClick = {
+                holdingToConfirmDeletion = null
+                deleteHolding(expected)
+            }) { Text("削除", color = ErrorRed, fontWeight = FontWeight.Bold) } },
+            dismissButton = { TextButton(onClick = { holdingToConfirmDeletion = null; revealedHoldingId = null }) { Text(stringResource(R.string.cancel), color = OnSurfaceVariant) } },
+            containerColor = SurfaceContainer
+        )
     }
 
     fun getSortLabel(): String {
@@ -849,6 +840,7 @@ fun AssetManagementScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .testTag("holding_card_${holding.id}")
                             .animateItemPlacement(animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing))
                     ) {
                         Box(
@@ -867,7 +859,7 @@ fun AssetManagementScreen(
                                 contentAlignment = Alignment.CenterEnd
                             ) {
                                 Surface(
-                                    onClick = { deleteHolding(holding) },
+                                    onClick = { holdingToConfirmDeletion = holding },
                                     modifier = Modifier.width(deleteActionWidth).fillMaxHeight(),
                                     shape = RoundedCornerShape(0.dp),
                                     color = ErrorRed

@@ -78,7 +78,8 @@ fun StockDetailScreen(
     onOpenAddHolding: (String) -> Unit = {},
     onHoldingRemoved: (Holding) -> Unit = { onBack() },
     sharedSnackbarHostState: SnackbarHostState? = null,
-    calendarNow: () -> LocalDate = { LocalDate.now(ZoneId.of("Asia/Tokyo")) }
+    calendarNow: () -> LocalDate = { LocalDate.now(ZoneId.of("Asia/Tokyo")) },
+    rootHandlesDeletionUndo: Boolean = false
 ) {
     val context = LocalContext.current
     val resources = context.resources
@@ -99,11 +100,12 @@ fun StockDetailScreen(
     val usTaxDeduction by viewModel.usTaxDeduction.collectAsStateWithLifecycle()
     val localSnackbarHostState = remember { SnackbarHostState() }
     val snackbarHostState = sharedSnackbarHostState ?: localSnackbarHostState
+    if (!rootHandlesDeletionUndo) com.kurogane.dividend.ui.components.DeletionUndoPresenter(viewModel, snackbarHostState)
     val snackbarScope = rememberCoroutineScope()
     var watchlistSnackbarJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     fun showWatchlistSnackbar(message: String) {
         watchlistSnackbarJob?.cancel()
-        snackbarHostState.currentSnackbarData?.dismiss()
+        if (snackbarHostState.currentSnackbarData?.visuals?.actionLabel != "元に戻す") snackbarHostState.currentSnackbarData?.dismiss()
         watchlistSnackbarJob = snackbarScope.launch {
             snackbarHostState.showDiviewSnackbar(
                 message = message,
@@ -221,7 +223,7 @@ fun StockDetailScreen(
         ((Tse33IndustryMaster.defaultClimate(currentHolding.sector) == null && productCategory == null) ||
             (productCategory == "013" && fundMarket == null))
 
-    var showDeleteHoldingConfirmation by remember(currentHolding.id) { mutableStateOf(false) }
+    var holdingToConfirmDeletion by remember(currentHolding.id) { mutableStateOf<Holding?>(null) }
     val isOwnedHolding = holdings.any { it.id == currentHolding.id }
     val isBookmarked = watchlist.any { it.code.equals(currentHolding.code, true) }
     val stockBenefits = shareholderBenefits[currentHolding.code].orEmpty()
@@ -862,9 +864,11 @@ fun StockDetailScreen(
                     topCardYoc = topCardYoc,
                     onOpenAddHolding = onOpenAddHolding,
                     onToggleBookmark = {
-                        if (isBookmarked) viewModel.removeWatchlistStock(currentHolding.code)
-                        else viewModel.addHoldingToWatchlist(currentHolding)
-                        showWatchlistSnackbar(if (isBookmarked) "Watchlistから解除しました" else "Watchlistに登録しました")
+                        if (isBookmarked) viewModel.deleteWatchlistWithUndo(currentHolding.code)
+                        else {
+                            viewModel.addHoldingToWatchlist(currentHolding)
+                            showWatchlistSnackbar("Watchlistに登録しました")
+                        }
                     }
                 )
             }
@@ -2692,7 +2696,7 @@ fun StockDetailScreen(
                         )
                     }
                     Button(
-                        onClick = { showDeleteHoldingConfirmation = true },
+                        onClick = { holdingToConfirmDeletion = currentHolding },
                         enabled = isOwnedHolding,
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceContainerHigh),
@@ -2781,27 +2785,27 @@ fun StockDetailScreen(
         )
     }
 
-    if (showDeleteHoldingConfirmation) {
+    holdingToConfirmDeletion?.let { expected ->
         AlertDialog(
-            onDismissRequest = { showDeleteHoldingConfirmation = false },
+            onDismissRequest = { holdingToConfirmDeletion = null },
             title = {
                 Text("保有銘柄を削除しますか？", color = OnSurface, fontWeight = FontWeight.Bold)
             },
             text = {
-                Text("${currentHolding.name}（${currentHolding.code}）を保有銘柄から削除します。", color = OnSurfaceVariant)
+                Text("${expected.name}（${expected.code}）を保有銘柄から削除します。", color = OnSurfaceVariant)
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showDeleteHoldingConfirmation = false
-                        if (viewModel.removeHolding(currentHolding.id)) onHoldingRemoved(currentHolding)
+                        holdingToConfirmDeletion = null
+                        viewModel.deleteHoldingWithUndo(expected)?.let(onHoldingRemoved)
                     }
                 ) {
                     Text("削除", color = ErrorRed, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteHoldingConfirmation = false }) {
+                TextButton(onClick = { holdingToConfirmDeletion = null }) {
                     Text(stringResource(R.string.cancel), color = OnSurfaceVariant)
                 }
             },

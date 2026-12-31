@@ -289,7 +289,8 @@ fun WatchlistScreen(
     viewModel: DividendViewModel,
     onNavigateToDetail: (String) -> Unit = {},
     onOpenAddHolding: (String) -> Unit = {},
-    scrollToTopRequest: Int = 0
+    scrollToTopRequest: Int = 0,
+    rootHandlesDeletionUndo: Boolean = false
 ) {
     val feedbackView = LocalView.current
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
@@ -324,11 +325,12 @@ fun WatchlistScreen(
         ?.metrics
         ?: EmptyWatchlistDerivedMetrics
     val snackbarHostState = remember { SnackbarHostState() }
+    if (!rootHandlesDeletionUndo) com.kurogane.dividend.ui.components.DeletionUndoPresenter(viewModel, snackbarHostState)
     val screenScope = rememberCoroutineScope()
     var alertSnackbarJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     fun showAlertSnackbar(message: String) {
         alertSnackbarJob?.cancel()
-        snackbarHostState.currentSnackbarData?.dismiss()
+        if (snackbarHostState.currentSnackbarData?.visuals?.actionLabel != "元に戻す") snackbarHostState.currentSnackbarData?.dismiss()
         alertSnackbarJob = screenScope.launch {
             snackbarHostState.showDiviewSnackbar(message, tone = DiviewSnackbarTone.Success)
         }
@@ -525,7 +527,7 @@ fun WatchlistScreen(
         revealedWatchlistCode = null
         val indexBeforeDeletion = sortedList.indexOfFirst { it.code == stock.code }
         val nextStockCode = sortedList.getOrNull(indexBeforeDeletion + 1)?.code
-        val removed = viewModel.removeWatchlistStock(stock.code) ?: return
+        val removed = viewModel.deleteWatchlistWithUndo(stock.code, nextStockCode) ?: return
         exitingNextWatchlistCodes = exitingNextWatchlistCodes + (removed.code to nextStockCode)
         exitingWatchlistStocks = exitingWatchlistStocks + removed
         screenScope.launch {
@@ -533,23 +535,15 @@ fun WatchlistScreen(
             exitingWatchlistStocks = exitingWatchlistStocks.filterNot { it.code == removed.code }
             exitingNextWatchlistCodes = exitingNextWatchlistCodes - removed.code
         }
-        screenScope.launch {
-            kotlinx.coroutines.delay(900)
-            val result = snackbarHostState.showDiviewSnackbar(
-                message = "${removed.name}をWatchlistから削除しました",
-                actionLabel = "元に戻す",
-                withDismissAction = true,
-                duration = SnackbarDuration.Short,
-                tone = DiviewSnackbarTone.Success
-            )
-            if (result == SnackbarResult.ActionPerformed && viewModel.restoreWatchlistStock(removed)) {
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.deletionUndoRestorations.collect { item ->
+            if (item is com.kurogane.dividend.viewmodel.DeletedPortfolioItem.Watched) {
                 appliedOrderCodes?.let { currentOrder ->
-                    val restoredOrder = currentOrder.filterNot { it == removed.code }.toMutableList()
-                    val insertionIndex = nextStockCode
-                        ?.let(restoredOrder::indexOf)
-                        ?.takeIf { it >= 0 }
-                        ?: restoredOrder.size
-                    restoredOrder.add(insertionIndex, removed.code)
+                    val restoredOrder = currentOrder.filterNot { it.equals(item.stock.code, true) }.toMutableList()
+                    val insertionIndex = item.visibleNextCode?.let(restoredOrder::indexOf)?.takeIf { it >= 0 } ?: restoredOrder.size
+                    restoredOrder.add(insertionIndex, item.stock.code)
                     appliedOrderCodes = restoredOrder
                 }
             }

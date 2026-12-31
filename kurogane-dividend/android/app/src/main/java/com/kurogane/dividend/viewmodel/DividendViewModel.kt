@@ -75,6 +75,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -1506,6 +1507,7 @@ class DividendViewModel @JvmOverloads constructor(
                 // and merge preparation are off Main; the single small-in-normal-use atomic write is explicit.
                 if (!preview.isActive() || restoreState() != preview.before || !localImportStore.commitPortfolioRestore(prepared)) throw StaleRestorePreviewException()
                 val previousCodes = preview.before.holdings.filter { it.shares > 0 }.map { normalizedSecurityCode(it.code) }.toSet()
+                invalidateDeletionUndo()
                 publishRestoredState(persistedNext)
                 persistedNext.holdings.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previousCodes }
             }
@@ -1544,6 +1546,7 @@ class DividendViewModel @JvmOverloads constructor(
                 // A pending UI edit might not have reached disk yet. Do not roll it back.
                 if (!restoreState().sameEditableFields(readRestoredState())) return@recover false
                 if (!localImportStore.recoverPreRestorePortfolio()) return@recover false
+                invalidateDeletionUndo()
                 publishRestoredState(readRestoredState())
                 true
             }
@@ -2717,6 +2720,68 @@ class DividendViewModel @JvmOverloads constructor(
         return true
     }
 
+    private val deletionUndoQueue = DeletionUndoQueue(nowMillis = { android.os.SystemClock.elapsedRealtime() })
+    val pendingDeletionUndo = deletionUndoQueue.entries
+    private val _deletionUndoRestorations = kotlinx.coroutines.flow.MutableSharedFlow<DeletedPortfolioItem>(extraBufferCapacity = 8)
+    val deletionUndoRestorations = _deletionUndoRestorations.asSharedFlow()
+    private var undoExpiryJob: Job? = null
+    @Volatile private var deletionUndoResetting = false
+
+    private fun enqueueDeletionUndo(item: DeletedPortfolioItem) {
+        deletionUndoQueue.offer(item)
+        if (undoExpiryJob?.isActive != true) undoExpiryJob = viewModelScope.launch {
+            while (true) {
+                val wait = deletionUndoQueue.nextExpiryMillis() ?: break
+                delay(wait.coerceAtLeast(1L))
+                deletionUndoQueue.expire()
+            }
+        }
+    }
+
+    private fun invalidateDeletionUndo() {
+        deletionUndoQueue.clear()
+        undoExpiryJob?.cancel()
+        undoExpiryJob = null
+    }
+
+    fun deletionUndoRemainingMillis(token: Long): Long = deletionUndoQueue.remainingMillis(token)
+    fun dismissDeletionUndo(token: Long) = deletionUndoQueue.dismiss(token)
+    fun expireDeletionUndo() = deletionUndoQueue.expire()
+
+    /** The confirmation captured the user-controlled fields. Use the latest exact record as the undo snapshot. */
+    fun deleteHoldingWithUndo(expected: Holding): Holding? {
+        if (deletionUndoResetting || !restoration.isCompleted || holdingsLoadFailed) return null
+        val before = _holdings.value
+        val index = before.indexOfFirst { it.id == expected.id }
+        val actual = before.getOrNull(index) ?: return null
+        if (!actual.matchesDeletionConfirmation(expected)) {
+            _saveError.value = "保有情報が変更されました。削除する銘柄をもう一度確認してください。"
+            return null
+        }
+        if (!removeHolding(actual.id)) return null
+        enqueueDeletionUndo(DeletedPortfolioItem.Held(actual, index))
+        return actual
+    }
+
+    fun deleteWatchlistWithUndo(code: String, visibleNextCode: String? = null): WatchlistStock? {
+        if (deletionUndoResetting || !restoration.isCompleted || watchlistLoadFailed) return null
+        val index = _watchlist.value.indexOfFirst { it.code.equals(code, true) }
+        val removed = removeWatchlistStock(code) ?: return null
+        enqueueDeletionUndo(DeletedPortfolioItem.Watched(removed, index.coerceAtLeast(0), visibleNextCode))
+        return removed
+    }
+
+    fun undoDeletion(token: Long): Boolean {
+        val item = deletionUndoQueue.consume(token) ?: return false
+        val restored = !deletionUndoResetting && when (item) {
+            is DeletedPortfolioItem.Held -> restoreHoldingAt(item.holding, item.originalIndex)
+            is DeletedPortfolioItem.Watched -> watchlistEditor.restoreWatchlistStock(item.stock, item.originalIndex)
+        }
+        if (restored) _deletionUndoRestorations.tryEmit(item)
+        else _saveError.value = "銘柄の状態が変更されたため、元に戻せませんでした。既存のデータは変更していません。"
+        return restored
+    }
+
     fun removeHolding(id: String): Boolean {
         if (!restoration.isCompleted || holdingsLoadFailed) return false
         val current = _holdings.value
@@ -2725,12 +2790,16 @@ class DividendViewModel @JvmOverloads constructor(
         return true
     }
 
-    fun restoreHolding(holding: Holding): Boolean {
-        if (!restoration.isCompleted || holdingsLoadFailed) return false
+    fun restoreHolding(holding: Holding): Boolean = restoreHoldingAt(holding, null)
+
+    private fun restoreHoldingAt(holding: Holding, originalIndex: Int?): Boolean {
+        if (!restoration.isCompleted || holdingsLoadFailed || deletionUndoResetting) return false
         if (!PortfolioMath.hasValidMoneyBasis(holding.category, holding.currency) ||
             !listOf(holding.price, holding.acqPrice, holding.dps).all(PortfolioMath::validMoney)) return false
-        if (_holdings.value.any { it.id == holding.id || it.code.equals(holding.code, true) }) return false
-        updatePortfolio(_holdings.value + holding)
+        if (_holdings.value.any { it.id == holding.id || it.code.equals(holding.code, true) ||
+                (it.category == Category.JAPAN && holding.category == Category.JAPAN && normalizedSecurityCode(it.code) == normalizedSecurityCode(holding.code)) }) return false
+        val current = _holdings.value
+        updatePortfolio(current.toMutableList().apply { add(originalIndex?.coerceIn(0, size) ?: size, holding) })
         return true
     }
 
@@ -2810,6 +2879,9 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun resetLocalData() {
         restoration.await()
+        deletionUndoResetting = true
+        invalidateDeletionUndo()
+        try {
         yieldExcludedSaveJob?.cancel()
         synchronized(financialGenerationLock) { dataGeneration.incrementAndGet() }
         notificationMutex.withLock {
@@ -2854,6 +2926,10 @@ class DividendViewModel @JvmOverloads constructor(
             _exchangeRateError.value = null
             _saveError.value = null
         }
+        }
+        } finally {
+            invalidateDeletionUndo()
+            deletionUndoResetting = false
         }
     }
 
