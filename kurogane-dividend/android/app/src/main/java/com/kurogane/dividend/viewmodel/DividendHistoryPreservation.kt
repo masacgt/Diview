@@ -28,3 +28,8 @@ internal fun mergeFetchedDividendEvents(
     return (retained + incoming.filter { it.date.year !in conflictingYears && (replaceable(it.date) || it.date !in retainedDates) })
         .distinctBy { it.date to it.amountPerShare }.sortedBy { it.date }
 }
+
+/** Annual chart retries must be bounded without delaying current-year forecast
+ * refreshes on explicit asset refresh or a newly available upstream result. */
+internal fun dividendHistoryRetryDelayMillis(year: Int, currentYear: Int): Long =
+    if (year == currentYear) 30_000L else 15 * 60_000L

@@ -39,4 +39,10 @@ class DividendHistoryPreservationTest {
         assertEquals(listOf(old.first()), mergeFetchedDividendEvents(
             old, emptyList(), setOf(2025, 2026), LocalDate.of(2025, 12, 31)))
     }
+    @Test fun currentYearRetriesStayResponsiveWithoutRefetchingPriorYearsRepeatedly() {
+        assertEquals(30_000L, dividendHistoryRetryDelayMillis(2026, 2026))
+        assertEquals(900_000L, dividendHistoryRetryDelayMillis(2025, 2026))
+        assertEquals(900_000L, dividendHistoryRetryDelayMillis(2026, 2027))
+        assertEquals(30_000L, dividendHistoryRetryDelayMillis(2027, 2027))
+    }
 }

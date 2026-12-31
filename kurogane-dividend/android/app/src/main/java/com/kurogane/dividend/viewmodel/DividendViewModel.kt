@@ -1086,11 +1086,12 @@ class DividendViewModel @JvmOverloads constructor(
                 marketPreferences.getLong(recentAttemptKey, 0L),
                 marketPreferences.getString(recentAttemptDateKey, null) ?: recentEventsDate ?: recentMonthDate
             ) && (recentMonthDate != today || recentEventsDate != today)
+            val currentYear = LocalDate.parse(today).year
             val dueYears = years.filter { year ->
                 val fetchedKey = "dividend_year_events_fetched_jst_${normalized}_$year"
                 val attemptKey = "dividend_year_events_attempt_at_${normalized}_$year"
                 marketPreferences.getString(fetchedKey, null) != today &&
-                    now - marketPreferences.getLong(attemptKey, 0L) >= 15 * 60_000L
+                    now - marketPreferences.getLong(attemptKey, 0L) >= dividendHistoryRetryDelayMillis(year, currentYear)
             }
             val allYearsFetched = years.all { year ->
                 marketPreferences.getString("dividend_year_events_fetched_jst_${normalized}_$year", null) == today
