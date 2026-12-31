@@ -2102,22 +2102,38 @@ class DividendViewModel @JvmOverloads constructor(
             val now = financialClock()
             val codes = _holdings.value.filter { it.category == Category.JAPAN && it.shares > 0 }
                 .map { normalizeJapaneseSecurityCode(it.code) }.distinct()
-            val due = codes.filter { code ->
-                val key = "financial_fetch_attempt_at_$code"
-                val attemptDate = marketPreferences.getString("financial_fetch_attempt_jst_$code", null)
-                val failed = fetchFailed(key) || marketPreferences.contains("financial_fetch_failure_$code")
-                com.kurogane.dividend.data.FinancialRolloverPolicy.needsNewYearCheck(
-                    now, marketPreferences.getString("financial_date_$code", null), attemptDate
-                ) && (!failed || MarketFetchPolicy.shouldFetch(
-                    now, marketPreferences.getLong(key, 0L), attemptDate, true
-                ))
-            }
+            val due = codes.filter { shouldCheckHeldFinancialYear(it, now) }
             for (batch in due.chunked(4)) coroutineScope {
                 if (foregroundPriceActive) batch.map { code ->
-                    async { runCatchingCancellable { fetchFinancialData(code) } }
+                    async {
+                        runCatchingCancellable {
+                            val generation = dataGeneration.get()
+                            financialFetches.run(code) {
+                                // A competing normal refresh may finish while this task is
+                                // queued behind its per-code lock. Recheck before any HTTP.
+                                if (foregroundPriceActive && shouldCheckHeldFinancialYear(code, financialClock()))
+                                    fetchOwnedFinancialData(code, false, generation)
+                                else null
+                            }
+                        }
+                    }
                 }.awaitAll()
             }
         }.also { foregroundFinancialJob = it }
+    }
+
+    private fun shouldCheckHeldFinancialYear(code: String, now: Long): Boolean {
+        if (!code.matches(Regex("[A-Z0-9]{4,5}")) ||
+            _holdings.value.none { it.category == Category.JAPAN && it.shares > 0 &&
+                normalizeJapaneseSecurityCode(it.code) == code }) return false
+        val key = "financial_fetch_attempt_at_$code"
+        val attemptDate = marketPreferences.getString("financial_fetch_attempt_jst_$code", null)
+        val failed = fetchFailed(key) || marketPreferences.contains("financial_fetch_failure_$code")
+        return com.kurogane.dividend.data.FinancialRolloverPolicy.needsNewYearCheck(
+            now, marketPreferences.getString("financial_date_$code", null), attemptDate
+        ) && (!failed || MarketFetchPolicy.shouldFetch(
+            now, marketPreferences.getLong(key, 0L), attemptDate, true
+        ))
     }
 
     internal fun nextForegroundPriceCheckAt(): Long {
