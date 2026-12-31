@@ -353,7 +353,14 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                           *, as_of: date | None = None,
                           budget: RequestBudget | None = None,
                           audit: dict[str, Any] | None = None,
-                          cached_forecast: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                          cached_forecast: dict[str, Any] | None = None,
+                          expected_edinet_code: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    def check_explicit_issuer(obj: dict[str, Any]) -> None:
+        if not expected_edinet_code:
+            return
+        if obj.get("edinet_code") is not None and obj["edinet_code"] != expected_edinet_code:
+            raise ValueError("IRBANK forecast response issuer mismatch")
+
     as_of = as_of or datetime.now(timezone(timedelta(hours=9))).date()
     cached_doc_id = None
     cached_period_end = None
@@ -428,6 +435,7 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                 return finish(None, None, "not_supported_by_disclosure_api", "disclosure_list_404")
             raise
         pages_read += 1
+        check_explicit_issuer(listing)
         disclosures = listing.get("disclosures")
         if not isinstance(disclosures, list):
             raise ValueError("IRBANK disclosure list does not contain disclosures[]")
@@ -438,6 +446,7 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
         candidate_count += len(candidates)
 
         for row in candidates:
+            check_explicit_issuer(row)
             doc_id = str(row.get("doc_id") or "")
             if not doc_id:
                 continue
@@ -472,6 +481,9 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                     continue
                 raise
 
+            check_explicit_issuer(document)
+            if isinstance(document.get("meta"), dict):
+                check_explicit_issuer(document["meta"])
             facts = document.get("xbrl_facts")
             if isinstance(facts, list):
                 xbrl_docs += 1
@@ -547,6 +559,10 @@ def fetch_dividend_record(security: dict[str, Any], token: str, from_fiscal_year
     code = str(security["code"]).upper()
     query = urlencode({"edinet_code": security["edinet_code"], "from_fiscal_year": from_fiscal_year})
     document = request_json(f"{API_BASE}/dividends?{query}", token, budget=budget)
+    # The endpoint is requested by EDINET; reject any explicit contradictory identity.
+    returned_issuer = document.get("edinet_code")
+    if returned_issuer is not None and returned_issuer != security["edinet_code"]:
+        raise ValueError("IRBANK dividend response issuer mismatch")
     actual = latest_actual(document.get("records"))
     result = {
         "code": code,

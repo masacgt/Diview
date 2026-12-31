@@ -14,6 +14,7 @@ import sys
 from typing import Any
 
 import refresh_v2_dividends as refresh
+from irbank_universe import dividend_cohort
 
 
 DEFAULT_R2_KEY = "market/yfinance/v2/issuer_dividends/current.json"
@@ -323,9 +324,38 @@ def publish_index(client: Any, bucket: str, key: str, document: dict[str, Any]) 
             refresh.bump_financial_revision(client, bucket)
 
 
+def reconcile_shared_issuer_cohort(
+    securities: list[dict[str, Any]], items: dict[str, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Do not rebind historic financials when today's issuer cannot be matched."""
+    safe = []
+    conflicts = []
+    for security in securities:
+        code = str(security["code"]).upper()
+        item = items.get(code)
+        expected = security["edinet_code"]
+        if item:
+            prior = str(item.get("edinet_code") or "")
+            has_history = any(isinstance(item.get(field), dict)
+                              for field in ("actual", "forecast", "previous_forecast"))
+            if (prior and prior != expected) or (has_history and not prior):
+                item["universe_identity_status"] = "conflict" if prior else "unverified"
+                item["universe_edinet_code"] = expected
+                conflicts.append(code)
+                continue
+            item["universe_identity_status"] = "confirmed"
+            item["universe_edinet_code"] = expected
+            item["edinet_code"] = expected
+            if security.get("name"):
+                item["name"] = security["name"]
+        safe.append(security)
+    return safe, conflicts
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog-url", default=refresh.DEFAULT_CATALOG_URL)
+    parser.add_argument("--shared-universe-json", type=Path, help="Validated weekly Yahoo/IRBANK source snapshot")
     parser.add_argument("--universe-json", type=Path,
                         help="Local snapshot from fetch_irbank_security_catalog.py")
     parser.add_argument("--allow-partial-universe", action="store_true",
@@ -352,10 +382,22 @@ def main() -> int:
     if not args.publish and not args.input:
         parser.error("--input is required unless --publish is set")
 
-    token = refresh.required_env("IRBANK_API_KEY")
+    if args.shared_universe_json and args.universe_json:
+        parser.error("--shared-universe-json and --universe-json are mutually exclusive")
+    shared_excluded = 0
+    shared_checked_at = None
+    issuer_conflicts = []
     universe_complete = True
     universe_next_cursor_present = False
-    if args.universe_json:
+    if args.shared_universe_json:
+        universe = json.loads(args.shared_universe_json.read_text(encoding="utf-8"))
+        try:
+            securities, shared_excluded = dividend_cohort(universe)
+        except ValueError as exc:
+            print(f"::warning::Shared universe unavailable for dividend processing; index preserved: {exc}")
+            return 0
+        shared_checked_at = universe.get("fetched_at")
+    elif args.universe_json:
         universe = json.loads(args.universe_json.read_text(encoding="utf-8"))
         if not isinstance(universe, dict) or not isinstance(universe.get("securities"), list):
             raise ValueError("Universe JSON does not contain securities[]")
@@ -383,6 +425,19 @@ def main() -> int:
     if not isinstance(existing, dict) or not isinstance(existing.get("items"), dict):
         raise ValueError("Issuer dividend index does not contain items{}")
 
+    items = {
+        str(code).upper(): dict(item)
+        for code, item in existing["items"].items()
+        if isinstance(item, dict)
+    }
+    if args.shared_universe_json:
+        securities, issuer_conflicts = reconcile_shared_issuer_cohort(securities, items)
+        codes = [str(row["code"]).upper() for row in securities]
+        if not codes:
+            print("::warning::No verified issuer identities can be processed; index preserved.")
+            return 0
+    token = refresh.required_env("IRBANK_API_KEY")
+
     # The usage lookup is counted as one of the daily requests to keep the cap
     # safe even if IRBANK includes this endpoint in its quota.
     usage_budget = refresh.RequestBudget(args.max_api_requests)
@@ -395,11 +450,6 @@ def main() -> int:
     budget_limit = min(args.max_api_requests, quota_remaining)
     budget = refresh.RequestBudget(budget_limit, used=max(1, usage_budget.used))
 
-    items = {
-        str(code).upper(): dict(item)
-        for code, item in existing["items"].items()
-        if isinstance(item, dict)
-    }
     generated_at = existing.get("generated_at")
     for security in securities:
         code = str(security["code"]).upper()
@@ -407,6 +457,10 @@ def main() -> int:
         item.setdefault("code", code)
         item.setdefault("name", str(security.get("name") or code))
         item.setdefault("edinet_code", security.get("edinet_code"))
+        if args.shared_universe_json:
+            item["universe_identity_status"] = "confirmed"
+            item["universe_edinet_code"] = security["edinet_code"]
+            item["universe_checked_at"] = shared_checked_at
         if "market" in security:
             item["market"] = security.get("market")
         if "industry" in security:
@@ -460,6 +514,8 @@ def main() -> int:
             _, fetched = refresh.fetch_dividend_record(
                 security, token, args.from_fiscal_year, budget=request_budget
             )
+            if args.shared_universe_json and fetched.get("edinet_code") != security["edinet_code"]:
+                raise ValueError("Fetched dividend identity does not match verified universe")
         except refresh.RequestBudgetExceeded:
             return False
         except Exception as error:
@@ -486,6 +542,7 @@ def main() -> int:
             forecast, attribution = refresh.fetch_latest_forecast(
                 code, item.get("actual"), token, budget=forecast_budget, audit=forecast_audit,
                 cached_forecast=item.get("forecast"),
+                **({"expected_edinet_code": security_by_code[code]["edinet_code"]} if args.shared_universe_json else {}),
             )
             forecast_cache_reuses += int(bool(
                 (forecast_audit.get("evidence") or {}).get("cached_document_reused")
@@ -599,7 +656,7 @@ def main() -> int:
     elapsed_days = max(0, (now.date() - backfill_started.date()).days)
     days_remaining_in_target = max(0, args.target_days - elapsed_days)
     target_date = (backfill_started + timedelta(days=args.target_days)).date().isoformat()
-    coverage_complete = (universe_complete and pending_forecast == 0
+    coverage_complete = (universe_complete and not issuer_conflicts and pending_forecast == 0
                          and (args.forecasts_only or pending_actual == 0))
     # A complete scheduled check can still yield no confirmed forecast.
     def confirmed_forecast(item: dict[str, Any]) -> bool:
@@ -615,7 +672,7 @@ def main() -> int:
 
     confirmed_forecasts = sum(confirmed_forecast(items[code]) for code in codes)
     unconfirmed_forecasts = len(codes) - confirmed_forecasts
-    forecast_resolution_complete = universe_complete and pending_forecast == 0 and unconfirmed_forecasts == 0
+    forecast_resolution_complete = universe_complete and not issuer_conflicts and pending_forecast == 0 and unconfirmed_forecasts == 0
     initial_completion_at = parse_time(sync.get("initial_backfill_complete_at"))
     if coverage_complete and initial_completion_at is None:
         initial_completion_at = now
@@ -649,6 +706,10 @@ def main() -> int:
         ),
         "initial_backfill_completed_within_target": initial_completion_within_target,
         "catalog_count": len(codes),
+        "shared_universe_checked_at": shared_checked_at,
+        "shared_universe_missing_edinet_count": shared_excluded,
+        "shared_universe_identity_conflict_count": len(issuer_conflicts),
+        "shared_universe_identity_conflict_codes": issuer_conflicts,
         "universe_complete": universe_complete,
         "universe_next_cursor_present": universe_next_cursor_present,
         "next_code": next_code,
@@ -675,7 +736,7 @@ def main() -> int:
         "forecast_resolution_complete": forecast_resolution_complete,
         "confirmed_forecast_count": confirmed_forecasts,
         "unconfirmed_forecast_count": unconfirmed_forecasts,
-        "universe_source": (
+        "universe_source": "shared_irbank_jpx_snapshot" if args.shared_universe_json else (
             "irbank_securities_api_snapshot" if universe_complete
             else "irbank_securities_api_partial_snapshot"
         ) if args.universe_json else "irbank_worker_catalog",
@@ -698,6 +759,10 @@ def main() -> int:
 
     report = {
         "catalog_count": len(codes),
+        "shared_universe_checked_at": shared_checked_at,
+        "shared_universe_missing_edinet_count": shared_excluded,
+        "shared_universe_identity_conflict_count": len(issuer_conflicts),
+        "shared_universe_identity_conflict_codes": issuer_conflicts,
         "universe_complete": universe_complete,
         "universe_next_cursor_present": universe_next_cursor_present,
         "actual_complete": completed_actual,

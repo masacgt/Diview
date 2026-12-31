@@ -7,7 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from irbank_universe import IRBANK_UNIVERSE_R2_KEY, JPX_ETF_SOURCE, JPX_REIT_SOURCE, validate_snapshot
+from irbank_universe import IRBANK_UNIVERSE_R2_KEY, ISSUER_METADATA_VERSION, JPX_ETF_SOURCE, JPX_REIT_SOURCE, validate_snapshot
 from jpx_reit_universe import MIN_JPX_REIT_COUNT
 
 IRBANK_SCRIPT_DIR = Path(__file__).resolve().parents[1] / "irbank_r2"
@@ -39,6 +39,7 @@ class RefreshYfinanceUniverseTests(unittest.TestCase):
         }))
         self.assertTrue(refresh.has_current_sources({
             "schema_version": 2,
+            "issuer_metadata_version": ISSUER_METADATA_VERSION,
             "supplemental_sources": [
                 {"source": "JPX Listed Issues - ETFs", "url": "https://www.jpx.co.jp/english/equities/products/etfs/issues/01.html"},
                 {"source": JPX_REIT_SOURCE, "url": "https://www.jpx.co.jp/english/equities/products/reits/issues/"},
@@ -48,7 +49,7 @@ class RefreshYfinanceUniverseTests(unittest.TestCase):
     def test_refresh_publishes_integrated_snapshot_and_verifies_readback(self):
         client = _R2Client()
         irbank_rows = [
-            {"security_code_display": f"{code:04d}", "irbank_source_code": f"{code:04d}0", "sources": ["IRBANK Connect API v1 /securities"]}
+            {"security_code_display": f"{code:04d}", "irbank_source_code": f"{code:04d}0", "edinet_code": f"E{code:05d}", "name": f"Issuer {code}", "sources": ["IRBANK Connect API v1 /securities"]}
             for code in range(1000, 4500)
         ]
         jpx_rows = [
@@ -76,6 +77,8 @@ class RefreshYfinanceUniverseTests(unittest.TestCase):
             snapshot = json.loads(client.objects[IRBANK_UNIVERSE_R2_KEY])
             validated = validate_snapshot(snapshot)
             self.assertEqual(len(validated), 3850)
+            self.assertEqual(snapshot["irbank_issuer_count"], 3500)
+            self.assertEqual(validated[0]["edinet_code"], "E01000")
             self.assertEqual(snapshot["supplemental_sources"][0]["source"], JPX_ETF_SOURCE)
             self.assertEqual(snapshot["supplemental_sources"][0]["listed_etf_count"], 350)
             self.assertEqual(snapshot["supplemental_sources"][1]["source"], JPX_REIT_SOURCE)

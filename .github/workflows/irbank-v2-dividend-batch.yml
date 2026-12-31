@@ -61,8 +61,12 @@ jobs:
             echo "IRBANK daily request cap was used by the universe refresh; skipping the dividend batch this run."
             exit 0
           fi
+          if [[ ! -f irbank-yfinance-universe.json ]]; then
+            echo "::warning::No validated shared universe file from the refresh; preserving dividend index this run."
+            exit 0
+          fi
           set -o pipefail
-          python scripts/irbank_r2/refresh_v2_dividend_batch.py --publish --max-api-requests "$remaining_requests" --refresh-days 60 --target-days 60 --forecast-codes "$FORECAST_CODES" 2>&1 | tee irbank-v2-dividend-batch.log
+          python scripts/irbank_r2/refresh_v2_dividend_batch.py --shared-universe-json irbank-yfinance-universe.json --publish --max-api-requests "$remaining_requests" --refresh-days 60 --target-days 60 --forecast-codes "$FORECAST_CODES" 2>&1 | tee irbank-v2-dividend-batch.log
         shell: bash
         env:
           IRBANK_API_KEY: ${{ secrets.IRBANK_API_KEY }}

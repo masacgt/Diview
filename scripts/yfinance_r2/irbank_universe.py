@@ -15,6 +15,27 @@ JPX_ETF_SOURCE = "JPX Listed Issues - ETFs"
 JPX_ETF_SOURCE_URL = "https://www.jpx.co.jp/english/equities/products/etfs/issues/01.html"
 SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
 MIN_SECURITY_COUNT = 3500
+ISSUER_METADATA_VERSION = 1
+EDINET_CODE_RE = re.compile(r"^[EG]\d{5}$")
+ISSUER_FIELDS = ("edinet_code", "name", "market", "industry")
+
+
+def issuer_metadata(row: dict[str, Any]) -> dict[str, str]:
+    """Retain only source-provided, validated issuer evidence."""
+    result = {}
+    for field in ISSUER_FIELDS:
+        value = row.get(field)
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if not value or len(value) > 512 or any(ord(ch) < 32 for ch in value):
+            continue
+        if field == "edinet_code":
+            value = value.upper()
+            if not EDINET_CODE_RE.fullmatch(value):
+                continue
+        result[field] = value
+    return result
 
 
 def display_code(raw_code: Any) -> str | None:
@@ -36,7 +57,7 @@ def code_sha256(codes: list[str]) -> str:
 def normalize_securities(rows: Any, *, minimum_security_count: int = MIN_SECURITY_COUNT) -> list[dict[str, Any]]:
     if not isinstance(rows, list):
         raise ValueError("IRBANK securities response does not contain securities[]")
-    normalized: dict[str, str] = {}
+    normalized: dict[str, dict[str, Any]] = {}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("IRBANK securities response contains a non-object security row")
@@ -48,13 +69,13 @@ def normalize_securities(rows: Any, *, minimum_security_count: int = MIN_SECURIT
             raise ValueError(f"IRBANK securities response contains an invalid code: {raw_code}")
         if code in normalized:
             raise ValueError(f"Duplicate IRBANK code after display normalization: {code}")
-        normalized[code] = raw_code
+        normalized[code] = {"irbank_source_code": raw_code, **issuer_metadata(row)}
     if len(normalized) < minimum_security_count:
         raise ValueError(f"IRBANK securities list returned only {len(normalized)} valid issues")
     return [
         {
             "security_code_display": code,
-            "irbank_source_code": normalized[code],
+            **normalized[code],
             "sources": [IRBANK_UNIVERSE_SOURCE],
         }
         for code in sorted(normalized)
@@ -105,6 +126,7 @@ def build_snapshot(
     *,
     jpx_etf_count: int = 0,
     jpx_reit_count: int | None = None,
+    issuer_metadata_version: int | None = None,
 ) -> dict[str, Any]:
     codes = [row["security_code_display"] for row in securities]
     snapshot = {
@@ -129,6 +151,12 @@ def build_snapshot(
             "fetched_at": fetched_at,
             "listed_reit_count": jpx_reit_count,
         })
+    if issuer_metadata_version is not None:
+        snapshot["issuer_metadata_version"] = issuer_metadata_version
+        snapshot["irbank_issuer_count"] = sum(
+            IRBANK_UNIVERSE_SOURCE in row.get("sources", []) and bool(row.get("edinet_code"))
+            for row in securities
+        )
     return snapshot
 
 
@@ -199,6 +227,15 @@ def validate_snapshot(
             if not isinstance(sources, list) or not all(isinstance(source, str) and source for source in sources):
                 raise ValueError(f"Universe snapshot contains invalid source metadata: {code}")
             normalized["sources"] = sorted(set(sources))
+        if IRBANK_UNIVERSE_SOURCE in normalized.get("sources", []):
+            metadata = issuer_metadata(row)
+            if any(row.get(key) != value for key, value in metadata.items()):
+                raise ValueError(f"Universe snapshot has noncanonical issuer metadata: {code}")
+            if any(key in row and key not in metadata for key in ISSUER_FIELDS):
+                raise ValueError(f"Universe snapshot has invalid issuer metadata: {code}")
+            normalized.update(metadata)
+        elif any(key in row for key in ISSUER_FIELDS):
+            raise ValueError(f"Universe snapshot has issuer metadata without IRBANK source: {code}")
         listing_date = row.get("jpx_listing_date")
         if listing_date is not None:
             if not isinstance(listing_date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", listing_date):
@@ -261,4 +298,26 @@ def validate_snapshot(
     fetched_at = str(snapshot.get("fetched_at") or "").strip()
     if not fetched_at:
         raise ValueError("IRBANK universe snapshot has no fetched_at timestamp")
+    if snapshot.get("issuer_metadata_version") is not None:
+        if snapshot["issuer_metadata_version"] != ISSUER_METADATA_VERSION:
+            raise ValueError("Unsupported issuer metadata version")
+        issuer_count = sum(bool(row.get("edinet_code")) for row in normalized_rows)
+        if not issuer_count or snapshot.get("irbank_issuer_count") != issuer_count:
+            raise ValueError("IRBANK issuer count missing or inconsistent")
     return normalized_rows
+
+
+def dividend_cohort(snapshot: dict[str, Any]) -> tuple[list[dict[str, str]], int]:
+    """Only authoritative, EDINET-associated securities may join the daily batch."""
+    rows = validate_snapshot(snapshot)
+    if snapshot.get("issuer_metadata_version") != ISSUER_METADATA_VERSION:
+        raise ValueError("Shared snapshot has no validated issuer metadata")
+    if not any(source.get("source") == JPX_REIT_SOURCE
+               for source in snapshot.get("supplemental_sources", [])):
+        raise ValueError("Shared snapshot lacks validated JPX REIT coverage")
+    eligible = [
+        {"code": row["security_code_display"], **issuer_metadata(row)}
+        for row in rows
+        if IRBANK_UNIVERSE_SOURCE in row.get("sources", []) and row.get("edinet_code")
+    ]
+    return eligible, len(rows) - len(eligible)

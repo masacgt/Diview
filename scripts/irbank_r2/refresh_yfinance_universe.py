@@ -20,6 +20,7 @@ sys.path.insert(0, str(YFINANCE_DIR))
 import refresh_v2_dividends as irbank_api  # noqa: E402
 from irbank_universe import (  # noqa: E402
     IRBANK_UNIVERSE_R2_KEY,
+    ISSUER_METADATA_VERSION,
     JPX_ETF_SOURCE,
     JPX_ETF_SOURCE_URL,
     build_snapshot,
@@ -50,7 +51,7 @@ def parse_timestamp(value: object) -> datetime | None:
 
 
 def has_current_sources(snapshot: object) -> bool:
-    if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 2:
+    if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 2 or snapshot.get("issuer_metadata_version") != ISSUER_METADATA_VERSION:
         return False
     supplemental = snapshot.get("supplemental_sources")
     if not isinstance(supplemental, list):
@@ -114,7 +115,7 @@ def fetch_complete_universe(token: str, max_api_requests: int) -> tuple[list[dic
             securities = page.get("securities")
             if not isinstance(securities, list):
                 raise ValueError("IRBANK securities response does not contain securities[]")
-            rows.extend(row for row in securities if isinstance(row, dict))
+            rows.extend(securities)
             next_cursor = str(page.get("next_cursor") or "") or None
             if not next_cursor:
                 return normalize_securities(rows), budget, "updated"
@@ -188,9 +189,13 @@ def main() -> int:
         jpx_reits = fetch_jpx_reits(as_of=as_of)
         combined_securities = merge_jpx_reits(merge_jpx_etfs(snapshot_securities, jpx_etfs), jpx_reits)
         snapshot = build_snapshot(
-            combined_securities, fetched_at, jpx_etf_count=len(jpx_etfs), jpx_reit_count=len(jpx_reits)
+            combined_securities, fetched_at, jpx_etf_count=len(jpx_etfs), jpx_reit_count=len(jpx_reits),
+            issuer_metadata_version=ISSUER_METADATA_VERSION
         )
         validate_snapshot(snapshot)
+        prior_issuer_count = (existing or {}).get("irbank_issuer_count")
+        if isinstance(prior_issuer_count, int) and snapshot["irbank_issuer_count"] * 100 < prior_issuer_count * 90:
+            raise ValueError("IRBANK issuer metadata coverage fell below 90%; previous R2 snapshot retained")
         previous_codes = {
             str(row["security_code_display"])
             for row in (existing or {}).get("securities", [])
@@ -217,6 +222,7 @@ def main() -> int:
             "fetched_at": snapshot["fetched_at"],
             "security_count": snapshot["security_count"],
             "irbank_security_count": len(snapshot_securities),
+            "irbank_issuer_count": snapshot["irbank_issuer_count"],
             "jpx_listed_etf_count": len(jpx_etfs),
             "jpx_listed_reit_count": len(jpx_reits),
             "jpx_etfs_added_to_irbank": len(set(row["security_code_display"] for row in jpx_etfs) - set(row["security_code_display"] for row in snapshot_securities)),
