@@ -216,6 +216,9 @@ fun AssetManagementScreen(
         viewModel.deletionUndoRestorations.collect { item ->
             if (item is com.kurogane.dividend.viewmodel.DeletedPortfolioItem.Held) {
                 val holding = item.holding
+                // Undo is now available immediately, including before the 420ms exit animation completes.
+                exitingHoldings = exitingHoldings.filterNot { it.id == holding.id }
+                exitingNextHoldingIds = exitingNextHoldingIds - holding.id
                 restoringHoldingIds = restoringHoldingIds + holding.id
                 pendingRestoreScrollHoldingId = holding.id
                 screenScope.launch {

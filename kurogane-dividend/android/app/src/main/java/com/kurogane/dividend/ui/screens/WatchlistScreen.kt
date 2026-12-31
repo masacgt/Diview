@@ -540,6 +540,8 @@ fun WatchlistScreen(
     LaunchedEffect(viewModel) {
         viewModel.deletionUndoRestorations.collect { item ->
             if (item is com.kurogane.dividend.viewmodel.DeletedPortfolioItem.Watched) {
+                exitingWatchlistStocks = exitingWatchlistStocks.filterNot { it.code.equals(item.stock.code, true) }
+                exitingNextWatchlistCodes = exitingNextWatchlistCodes - item.stock.code
                 appliedOrderCodes?.let { currentOrder ->
                     val restoredOrder = currentOrder.filterNot { it.equals(item.stock.code, true) }.toMutableList()
                     val insertionIndex = item.visibleNextCode?.let(restoredOrder::indexOf)?.takeIf { it >= 0 } ?: restoredOrder.size
