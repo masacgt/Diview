@@ -67,6 +67,21 @@ The Worker exposes `/api/v1/irbank/catalog`, `/api/v1/irbank/manifest`, `/api/v1
 
 ## v2 current dividend index
 
+The manual full refresh and scheduled batch use the same provider request and
+forecast parsing code, and the same index publisher. Disclosure normalization
+lives in `dividend_forecast_parser.py`; verified index and shard publication
+lives in `dividend_index_publication.py`. The entry points retain distinct
+forecast update policies: the batch tracks audit and review state, while the
+manual refresh retains its legacy policy for codes selected with
+`--forecast-codes`. The shared publisher does not decide how to merge those
+records or change either workflow's quota.
+
+For the canonical key, the publisher verifies all inactive shards, then the
+index, and only then activates the new shard manifest. It advances the financial
+revision if the canonical index write was attempted, including when the request
+may have succeeded without a response. An alternate `--key` writes and verifies
+only that index, without switching the active manifest or advancing the revision.
+
 ### Issuer-confirmed share actions and normalized dividend events
 
 `refresh_corporate_actions.py` reads the issuer's annual-report disclosure list and section text from IRBANK Connect, extracts dated split/consolidation ratios, and requires an explicit verified amount basis before normalizing cash-dividend events to the latest share basis. Yahoo `repair=False` by itself is not evidence of an unadjusted input. If a later share action could affect an amount and the input basis is unknown, the run stops before publication, retaining the previous published documents. It is generic by security code; it contains no per-issuer ratio or dividend overrides. The derived action catalog is stored at `market/irbank/v1/events/share-splits/{code}.json`, and normalized events at `market/yfinance/v2/securities/{symbol}/dividend_basis/current.json`. Each event keeps the Yahoo raw amount, applied factor, and issuer filing references. Conflicts and incomplete disclosure retrieval stop publication; R2 writes are read back and SHA-256 checked, then one shared financial revision token is bumped to refresh app-side caches.

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import AbstractContextManager
 from datetime import date, datetime, timedelta, timezone
-import calendar
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.utils import parsedate_to_datetime
 import math
 import hashlib
@@ -23,19 +22,37 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from dividend_forecast_parser import (
+    _has_distribution_element,
+    _has_forecast_distribution_fact,
+    decimal_value,
+    json_number,
+    parse_forecast,
+    round_yen,
+)
+from dividend_index_publication import (
+    DEFAULT_R2_KEY,
+    DIVIDEND_SHARD_MANIFEST_KEY,
+    DIVIDEND_SHARD_PREFIX_LENGTH,
+    DIVIDEND_SHARD_ROOT,
+    DividendIndexPublication,
+    SECURITY_CODE_RE,
+    activate_dividend_index_shards,
+    build_dividend_index_shards,
+    json_bytes,
+    prepare_dividend_index_shards,
+    publish_verified_index,
+    read_r2_document,
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "yfinance_r2"))
 from financial_revision import bump_financial_revision
 
 
 API_BASE = "https://api.irbank.net/v1"
 DEFAULT_CATALOG_URL = "https://diview-irbank.omasa.workers.dev/api/v1/irbank/catalog"
-DEFAULT_R2_KEY = "market/yfinance/v2/issuer_dividends/current.json"
-DIVIDEND_SHARD_MANIFEST_KEY = "market/yfinance/v2/issuer_dividends/shards/current.json"
-DIVIDEND_SHARD_ROOT = "market/yfinance/v2/issuer_dividends/shards"
-DIVIDEND_SHARD_PREFIX_LENGTH = 2
 DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "diview-irbank-v2-dividends-current.json"
 EDINET_CODE_RE = re.compile(r"^[EG]\d{5}$")
-SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
 FORECAST_TITLE_RE = re.compile(r"配当|分配|決算|業績|運用状況|dividend|distribution|earnings|results|forecast", re.IGNORECASE)
 DIVIDEND_TITLE_RE = re.compile(r"配当|分配|dividend|distribution", re.IGNORECASE)
 FORECAST_WORD_RE = re.compile(r"予想|予測|forecast|outlook|guidance", re.IGNORECASE)
@@ -193,231 +210,10 @@ def request_json(url: str, token: str | None = None, *, attempts: int = 5,
     raise RuntimeError(f"IRBANK API failed after retries: {url.split('?')[0]}")
 
 
-def decimal_value(value: Any) -> Decimal | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        result = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    return result if result.is_finite() else None
-
-
-def json_number(value: Decimal) -> int | float:
-    return int(value) if value == value.to_integral_value() else float(value)
-
-
-def round_yen(value: Decimal) -> Decimal:
-    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
 def latest_actual(records: Any) -> dict[str, Any] | None:
     rows = [row for row in records if isinstance(row, dict)] if isinstance(records, list) else []
     rows.sort(key=lambda row: int(row.get("fiscal_year") or 0))
     return dict(rows[-1]) if rows else None
-
-
-def _fact_text(facts: list[dict[str, Any]], *element_names: str) -> str:
-    accepted = set(element_names)
-    return " ".join(str(row.get("value") or "") for row in facts if row.get("element_name") in accepted)
-
-
-def _forecast_dps_facts(document: dict[str, Any]) -> list[dict[str, Any]]:
-    facts = document.get("xbrl_facts")
-    if not isinstance(facts, list):
-        return []
-    result = []
-    for row in facts:
-        if not isinstance(row, dict) or row.get("element_name") != "DividendPerShare":
-            continue
-        context = str(row.get("context") or "")
-        # Both forms are emitted by IRBANK: ordinary earnings reports omit
-        # CurrentMember, while forecast revisions may include it explicitly.
-        # Match complete tokens so previous, next-year or unrelated dimensions
-        # cannot be mistaken for the current annual forecast.
-        tokens = context.split("_")
-        allowed = {"CurrentYearDuration", "AnnualMember", "SecondQuarterMember", "YearEndMember",
-                   "NonConsolidatedMember", "CurrentMember", "ForecastMember"}
-        if (not tokens or tokens[0] != "CurrentYearDuration" or set(tokens) - allowed
-                or "NonConsolidatedMember" not in tokens or "ForecastMember" not in tokens
-                or sum(token in {"AnnualMember", "SecondQuarterMember", "YearEndMember"} for token in tokens) != 1
-                or len(tokens) != len(set(tokens)) or row.get("unit") not in {None, "JPYPerShares"}):
-            continue
-        value = decimal_value(row.get("value"))
-        if value is not None and value >= 0:
-            result.append({"context": context, "value": value})
-    return result
-
-
-def _has_forecast_distribution_fact(document: dict[str, Any]) -> bool:
-    facts = document.get("xbrl_facts")
-    if not isinstance(facts, list):
-        return False
-    for row in facts:
-        if not isinstance(row, dict):
-            continue
-        element = str(row.get("element_name") or "")
-        context = str(row.get("context") or "")
-        if (element == "DividendPerShare" or element.startswith("DistributionsPerUnit")) and (
-            "ForecastMember" in context and "PreviousMember" not in context
-        ):
-            return True
-    return False
-
-
-def _has_distribution_element(document: dict[str, Any]) -> bool:
-    facts = document.get("xbrl_facts")
-    return isinstance(facts, list) and any(
-        isinstance(row, dict)
-        and (row.get("element_name") == "DividendPerShare"
-             or str(row.get("element_name") or "").startswith("DistributionsPerUnit"))
-        for row in facts
-    )
-
-
-def _reit_forecast(facts: list[dict[str, Any]], meta: dict[str, Any], as_of: date) -> dict[str, Any] | None:
-    """Combine two explicitly reported six-month REIT distributions on a 12-month basis."""
-    def fact_date(name: str) -> date | None:
-        for row in facts:
-            if row.get("element_name") == name:
-                try:
-                    return date.fromisoformat(str(row.get("value"))[:10])
-                except ValueError:
-                    return None
-        return None
-
-    start = fact_date("CurrentFiscalYearStartDateDEI")
-    end = fact_date("CurrentFiscalYearEndDateDEI")
-    if start is None or end is None or (end.year - start.year) * 12 + end.month - start.month != 5:
-        return None
-    if start.day != 1 or end.day != calendar.monthrange(end.year, end.month)[1]:
-        return None
-
-    def advance_six_months(value: date) -> date:
-        month_index = value.year * 12 + value.month - 1 + 6
-        year, month_zero = divmod(month_index, 12)
-        return date(year, month_zero + 1, calendar.monthrange(year, month_zero + 1)[1])
-
-    first_end = advance_six_months(end)
-    second_end = advance_six_months(first_end)
-    # Never keep including a completed distribution in a forward 12-month estimate.
-    if first_end <= as_of:
-        return None
-    components = []
-    for context_prefix, period_end in (("NextYearDuration", first_end), ("Next2YearDuration", second_end)):
-        matches = []
-        for row in facts:
-            context = str(row.get("context") or "")
-            if (row.get("element_name") != "DistributionsPerUnitIncludingDistributionsInExcessOfProfitREIT"
-                    or not context.startswith(context_prefix + "_") or "ForecastMember" not in context
-                    or "PreviousMember" in context or row.get("unit") != "JPYPerUnits"):
-                continue
-            value = decimal_value(row.get("value"))
-            if value is not None and value >= 0:
-                matches.append(value)
-        if not matches or len(set(matches)) != 1:
-            return None
-        components.append({"period_end": period_end.isoformat(), "reported_dps": json_number(matches[0]),
-                           "current_share_basis_dps": json_number(matches[0])})
-    doc_id = str(meta.get("doc_id") or "")
-    return {
-        "status": "available", "fiscal_year": second_end.year, "period_end": second_end.isoformat(),
-        "first_period_end": first_end.isoformat(),
-        "annual_dps_current_share_basis": json_number(sum(Decimal(str(c["reported_dps"])) for c in components)),
-        "amount_basis": "reit_two_period_forecast_including_excess_distributions",
-        "disclosed_at": meta.get("disclosed_at"),
-        "source_refs": ([{"doc_id": doc_id, "source": meta.get("source") or "tdnet"}] if doc_id else []),
-        "components": components,
-        "normalization": {"method": "sum_two_reported_six_month_distributions"},
-    }
-
-
-def parse_forecast(document: dict[str, Any], latest_actual_row: dict[str, Any] | None,
-                   *, as_of: date | None = None) -> dict[str, Any] | None:
-    """Normalize explicit current-year DividendPerShare XBRL facts to one annual DPS."""
-    facts = document.get("xbrl_facts")
-    if not isinstance(facts, list):
-        return None
-    facts = [row for row in facts if isinstance(row, dict)]
-    reit_forecast = _reit_forecast(facts, document.get("meta") or {},
-                                   as_of or datetime.now(timezone(timedelta(hours=9))).date())
-    if reit_forecast is not None:
-        return reit_forecast
-    dps_facts = _forecast_dps_facts({"xbrl_facts": facts})
-    if not dps_facts:
-        return None
-
-    # Do not select an arbitrary value when equivalent reported contexts differ.
-    for member in ("AnnualMember", "SecondQuarterMember", "YearEndMember"):
-        if len({row["value"] for row in dps_facts if member in row["context"].split("_")}) > 1:
-            return None
-
-    fiscal_end_raw = next((str(row.get("value")) for row in facts
-                           if row.get("element_name") == "FiscalYearEnd" and row.get("value")), "")
-    period_end = fiscal_end_raw[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", fiscal_end_raw) else None
-    try:
-        end_date = date.fromisoformat(period_end) if period_end else None
-    except ValueError:
-        return None
-    if end_date is None or (as_of is not None and end_date <= as_of):
-        return None
-    fiscal_year = int(period_end[:4]) if period_end else None
-
-    annual = next((row for row in dps_facts if "AnnualMember" in row["context"]), None)
-    components: list[dict[str, Any]] = []
-    normalization: dict[str, Any] = {"method": "reported_current_forecast"}
-    if annual:
-        annual_dps = annual["value"]
-        components.append({"period": "annual", "reported_dps": json_number(annual["value"]), "current_share_basis_dps": json_number(annual["value"])})
-    else:
-        second_quarter = next((row for row in dps_facts if "SecondQuarterMember" in row["context"]), None)
-        year_end = next((row for row in dps_facts if "YearEndMember" in row["context"]), None)
-        if second_quarter is None or year_end is None:
-            return None
-        first_half = second_quarter["value"]
-        split_notice = "株式分割" in str(document.get("meta", {}).get("title") or "")
-        split_notice = split_notice or "株式分割" in _fact_text(facts, "NoticeOfForecastCorrection", "ReasonForDividendForecastCorrection")
-        actual_reported = decimal_value((latest_actual_row or {}).get("annual_dps"))
-        actual_adjusted = decimal_value((latest_actual_row or {}).get("annual_dps_adjusted"))
-        adjustment_factor = actual_reported / actual_adjusted if actual_reported and actual_adjusted and actual_adjusted > 0 else None
-        adjusted_first_half = first_half
-        if split_notice and adjustment_factor is not None and adjustment_factor > Decimal("1.001"):
-            candidate = first_half / adjustment_factor
-            # Require the post-split half-year forecasts to agree within one sen.
-            # Otherwise the document does not provide enough basis information.
-            if abs(round_yen(candidate) - round_yen(year_end["value"])) > Decimal("0.01"):
-                return None
-            adjusted_first_half = candidate
-            normalization = {
-                "method": "interim_dps_divided_by_irbank_adjustment_factor",
-                "factor": json_number(adjustment_factor),
-                "reason": "split announcement and matching post-adjustment half-year DPS",
-            }
-        annual_dps = adjusted_first_half + year_end["value"]
-        components.extend([
-            {"period": "second_quarter", "reported_dps": json_number(first_half),
-             "current_share_basis_dps": json_number(round_yen(adjusted_first_half))},
-            {"period": "year_end", "reported_dps": json_number(year_end["value"]),
-             "current_share_basis_dps": json_number(year_end["value"])},
-        ])
-
-    if annual_dps < 0:
-        return None
-    annual_dps = round_yen(annual_dps)
-    meta = document.get("meta") if isinstance(document.get("meta"), dict) else {}
-    doc_id = str(meta.get("doc_id") or "")
-    source = str(meta.get("source") or "tdnet")
-    return {
-        "status": "available",
-        "fiscal_year": fiscal_year,
-        "period_end": period_end,
-        "annual_dps_current_share_basis": json_number(annual_dps),
-        "amount_basis": "irbank_forecast_current_share_basis",
-        "disclosed_at": meta.get("disclosed_at"),
-        "source_refs": ([{"doc_id": doc_id, "source": source}] if doc_id else []),
-        "components": components,
-        "normalization": normalization,
-    }
 
 
 def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
@@ -683,96 +479,15 @@ def make_r2_client(workers: int):
     )
 
 
-def read_r2_document(client: Any, bucket: str, key: str) -> dict[str, Any] | None:
-    try:
-        raw = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    except Exception as error:
-        code = str(getattr(error, "response", {}).get("Error", {}).get("Code", ""))
-        if code in {"NoSuchKey", "404", "NotFound"}:
-            return None
-        raise
-    document = json.loads(raw)
-    return document if isinstance(document, dict) else None
-
-
-def json_bytes(document: dict[str, Any]) -> bytes:
-    return json.dumps(document, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def build_dividend_index_shards(document: dict[str, Any], slot: str) -> tuple[dict[str, bytes], dict[str, Any]]:
-    if slot not in {"a", "b"}:
-        raise ValueError(f"Invalid issuer-dividend shard slot: {slot}")
-    items = document.get("items")
-    if not isinstance(items, dict) or not items:
-        raise ValueError("Issuer dividend index does not contain a non-empty items{}")
-
-    grouped: dict[str, dict[str, Any]] = {}
-    for code, item in items.items():
-        normalized = str(code).strip().upper()
-        if not SECURITY_CODE_RE.fullmatch(normalized) or not isinstance(item, dict):
-            raise ValueError(f"Invalid issuer-dividend index item: {code}")
-        prefix = normalized[:DIVIDEND_SHARD_PREFIX_LENGTH]
-        if normalized in grouped.get(prefix, {}):
-            raise ValueError(f"Duplicate normalized issuer-dividend code: {normalized}")
-        grouped.setdefault(prefix, {})[normalized] = item
-
-    shard_payloads = {
-        f"{DIVIDEND_SHARD_ROOT}/{slot}/{prefix}.json": json_bytes({
-            "schema_version": 1,
-            "prefix": prefix,
-            "items": {code: prefix_items[code] for code in sorted(prefix_items)},
-        })
-        for prefix, prefix_items in sorted(grouped.items())
-    }
-    manifest = {
-        "schema_version": 1,
-        "slot": slot,
-        "prefix_length": DIVIDEND_SHARD_PREFIX_LENGTH,
-        "prefixes": sorted(grouped),
-        "item_count": sum(len(prefix_items) for prefix_items in grouped.values()),
-        "generated_at": document.get("generated_at"),
-        "source": document.get("source"),
-        "attribution": document.get("attribution"),
-    }
-    return shard_payloads, manifest
-
-
-def _put_verified_r2_object(client: Any, bucket: str, key: str, payload: bytes) -> str:
-    digest = hashlib.sha256(payload).hexdigest()
-    client.put_object(
-        Bucket=bucket,
-        Key=key,
-        Body=payload,
-        ContentType="application/json; charset=utf-8",
-        CacheControl="public, max-age=300",
+def publish_dividend_index(client: Any, bucket: str, key: str, document: dict[str, Any],
+                           payload: bytes, digest: str) -> AbstractContextManager[DividendIndexPublication]:
+    """Supply the common R2 publisher with this entry point's storage hooks."""
+    return publish_verified_index(
+        client, bucket, key, document, payload, digest,
+        prepare_shards=prepare_dividend_index_shards,
+        activate_shards=activate_dividend_index_shards,
+        bump_revision=bump_financial_revision,
     )
-    saved = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-    if hashlib.sha256(saved).hexdigest() != digest:
-        raise RuntimeError(f"IRBANK v2 dividend shard read-back mismatch: {key}")
-    return digest
-
-
-def prepare_dividend_index_shards(client: Any, bucket: str, document: dict[str, Any]) -> dict[str, Any]:
-    current = read_r2_document(client, bucket, DIVIDEND_SHARD_MANIFEST_KEY)
-    active_slot = current.get("slot") if isinstance(current, dict) else None
-    next_slot = "b" if active_slot == "a" else "a"
-    payloads, manifest = build_dividend_index_shards(document, next_slot)
-    digests = {
-        key: _put_verified_r2_object(client, bucket, key, payload)
-        for key, payload in payloads.items()
-    }
-    manifest["shard_count"] = len(payloads)
-    manifest["shards_sha256"] = hashlib.sha256(
-        "\n".join(f"{key}:{digests[key]}" for key in sorted(digests)).encode("utf-8")
-    ).hexdigest()
-    return manifest
-
-
-def activate_dividend_index_shards(client: Any, bucket: str, manifest: dict[str, Any]) -> str:
-    if manifest.get("schema_version") != 1 or manifest.get("slot") not in {"a", "b"}:
-        raise ValueError("Invalid issuer-dividend shard manifest")
-    payload = json_bytes(manifest)
-    return _put_verified_r2_object(client, bucket, DIVIDEND_SHARD_MANIFEST_KEY, payload)
 
 
 def main() -> int:
@@ -875,31 +590,14 @@ def main() -> int:
                       "sha256": digest, "bytes": len(payload), "api_remaining_before_fetch": remaining}, ensure_ascii=False))
 
     if args.publish:
-        index_write_attempted = False
-        try:
-            shard_manifest = (
-                prepare_dividend_index_shards(r2_client, args.bucket, document)
-                if args.key == DEFAULT_R2_KEY else None
-            )
-            # A timed-out PUT may have succeeded remotely even without a response.
-            index_write_attempted = True
-            response = r2_client.put_object(Bucket=args.bucket, Key=args.key, Body=payload,
-                                            ContentType="application/json; charset=utf-8",
-                                            CacheControl="public, max-age=300")
-            saved = r2_client.get_object(Bucket=args.bucket, Key=args.key)["Body"].read()
-            if hashlib.sha256(saved).hexdigest() != digest:
-                raise RuntimeError(f"IRBANK v2 dividend read-back mismatch: {args.key}")
-            if shard_manifest is not None:
-                activate_dividend_index_shards(r2_client, args.bucket, shard_manifest)
-            print(json.dumps({"published_key": args.key, "etag": str(response.get("ETag") or "").strip('"'),
+        with publish_dividend_index(r2_client, args.bucket, args.key, document, payload, digest) as publication:
+            shard_manifest = publication.shard_manifest
+            print(json.dumps({"published_key": args.key, "etag": publication.etag,
                               "read_back_sha256": digest,
                               "shard_count": shard_manifest.get("shard_count") if shard_manifest else None,
                               "shard_manifest_sha256": (
                                   hashlib.sha256(json_bytes(shard_manifest)).hexdigest() if shard_manifest else None
                               )}, ensure_ascii=False))
-        finally:
-            if index_write_attempted and args.key == DEFAULT_R2_KEY:
-                bump_financial_revision(r2_client, args.bucket)
     return 0
 
 

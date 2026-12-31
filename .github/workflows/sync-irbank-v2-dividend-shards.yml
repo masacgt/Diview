@@ -20,6 +20,8 @@ jobs:
           sparse-checkout: |
             scripts/irbank_r2/requirements.txt
             scripts/irbank_r2/refresh_v2_dividends.py
+            scripts/irbank_r2/dividend_forecast_parser.py
+            scripts/irbank_r2/dividend_index_publication.py
             scripts/irbank_r2/sync_v2_dividend_index_shards.py
             scripts/yfinance_r2/financial_revision.py
           sparse-checkout-cone-mode: false
