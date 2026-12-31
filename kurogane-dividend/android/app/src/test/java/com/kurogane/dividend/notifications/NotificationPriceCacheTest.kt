@@ -49,6 +49,15 @@ class NotificationPriceCacheTest {
         )
     }
 
+    @Test fun lateOlderRequestCannotReplaceSameSessionQuoteFromNewerRequest() {
+        val newer = CachedNotificationPrice(2_600.0, "2026-12-30", 2_000L, "2026-12-30", null)
+        val existing = mapOf("7203" to newer)
+        val fetched = mapOf("7203" to CloudflareMarketQuote(2_500.0, null, quoteDate = "2026-12-30"))
+        assertEquals(existing, NotificationPriceCache.mergeQuotes(existing, fetched, fetchedAtMillis = 1_000L))
+        assertEquals(2_500.0, NotificationPriceCache.mergeQuotes(existing, fetched, fetchedAtMillis = 3_000L)
+            .getValue("7203").price, 0.0)
+    }
+
     @Test fun normalizesPaddedStandardCodesAndPreservesClassShareCodes() {
         val existing = mapOf("72030" to CachedNotificationPrice(2_500.0, "2026-11-02"))
         val fetched = mapOf("25935" to CloudflareMarketQuote(3_500.0, null, quoteDate = "2026-11-03"))

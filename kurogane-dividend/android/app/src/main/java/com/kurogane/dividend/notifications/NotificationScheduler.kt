@@ -1,6 +1,7 @@
 package com.kurogane.dividend.notifications
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -10,12 +11,16 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import java.time.ZonedDateTime
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /** Android persists these jobs across process death and reboot; delivery times are inexact. */
 object NotificationScheduler {
-    const val PRICE_MORNING = "diview.notifications.price.morning"
-    const val PRICE_EVENING = "diview.notifications.price.evening"
+    internal const val LEGACY_PRICE_MORNING = "diview.notifications.price.morning"
+    internal const val LEGACY_PRICE_EVENING = "diview.notifications.price.evening"
+    const val PRICE_MORNING = "diview.notifications.price.morning.v2"
+    const val PRICE_EVENING = "diview.notifications.price.evening.v2"
+    internal const val ANCHORED_PRICE_WORK = "anchoredPriceWork"
     const val DIVIDEND_MORNING = "diview.notifications.dividend.morning"
     const val DIVIDEND_EVENING = "diview.notifications.dividend.evening"
     const val DIVIDEND_CHANGE_MORNING = "diview.notifications.dividend-change.morning"
@@ -29,8 +34,11 @@ object NotificationScheduler {
 
     fun sync(context: Context, settings: NotificationSettings) {
         val work = WorkManager.getInstance(context)
-        schedule(work, PRICE_MORNING, NotificationKind.PRICE, true, settings.priceEnabled)
-        schedule(work, PRICE_EVENING, NotificationKind.PRICE, false, settings.priceEnabled)
+        // UPDATE alone preserves the old 17:30 periodic schedule. Retire the old job names.
+        work.cancelUniqueWork(LEGACY_PRICE_MORNING)
+        work.cancelUniqueWork(LEGACY_PRICE_EVENING)
+        schedulePrice(work, PRICE_MORNING, true, settings.priceEnabled)
+        schedulePrice(work, PRICE_EVENING, false, settings.priceEnabled)
         schedule(work, DIVIDEND_MORNING, NotificationKind.DIVIDEND, true, settings.dividendEnabled)
         schedule(work, DIVIDEND_EVENING, NotificationKind.DIVIDEND, false, settings.dividendEnabled)
         schedule(work, DIVIDEND_CHANGE_MORNING, NotificationKind.DIVIDEND_CHANGE, true, settings.dividendChangeEnabled)
@@ -81,6 +89,27 @@ object NotificationScheduler {
         work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, request)
     }
 
+    private fun schedulePrice(work: WorkManager, name: String, morning: Boolean, enabled: Boolean) {
+        if (!enabled) { work.cancelUniqueWork(name); return }
+        work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, priceRequest(morning, ZonedDateTime.now()))
+    }
+
+    private fun priceRequest(morning: Boolean, now: ZonedDateTime, id: UUID? = null) =
+        PeriodicWorkRequestBuilder<DividendNotificationWorker>(24, TimeUnit.HOURS)
+            .apply { if (id != null) setId(id) }
+            .setNextScheduleTimeOverride(PriceNotificationTiming.nextRun(now, morning).toInstant().toEpochMilli())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, PriceNotificationTiming.backoffMinutes(morning), TimeUnit.MINUTES)
+            // An already cached current quote should work offline.
+            .setInputData(workDataOf("kind" to NotificationKind.PRICE.name, "morning" to morning,
+                ANCHORED_PRICE_WORK to true))
+            .addTag("diview.notifications")
+            .build()
+
+    internal fun anchorNextPriceRun(context: Context, id: UUID, morning: Boolean, now: ZonedDateTime) {
+        // Update the current spec only; do not recreate it after the user disables notifications.
+        WorkManager.getInstance(context).updateWork(priceRequest(morning, now, id)).get(10, TimeUnit.SECONDS)
+    }
+
     private fun schedule(work: WorkManager, name: String, kind: NotificationKind, morning: Boolean, enabled: Boolean) {
         if (!enabled) { work.cancelUniqueWork(name); return }
         val delay = NotificationPolicy.nextDelay(ZonedDateTime.now(), if (morning) NotificationPolicy.morning else NotificationPolicy.evening)
@@ -90,11 +119,6 @@ object NotificationScheduler {
             .setInputData(workDataOf("kind" to kind.name, "morning" to morning))
             .addTag("diview.notifications")
             .build()
-        val existingWorkPolicy = if (kind == NotificationKind.PRICE) {
-            ExistingPeriodicWorkPolicy.UPDATE
-        } else {
-            ExistingPeriodicWorkPolicy.KEEP
-        }
-        work.enqueueUniquePeriodicWork(name, existingWorkPolicy, request)
+        work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, request)
     }
 }

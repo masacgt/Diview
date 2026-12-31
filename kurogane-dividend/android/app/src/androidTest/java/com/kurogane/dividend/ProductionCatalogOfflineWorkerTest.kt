@@ -26,6 +26,7 @@ import com.kurogane.dividend.notifications.NotificationKind
 import com.kurogane.dividend.notifications.NotificationPriceCache
 import com.kurogane.dividend.notifications.NotificationScheduler
 import com.kurogane.dividend.notifications.NotificationStore
+import com.kurogane.dividend.notifications.PriceNotificationTiming
 import com.kurogane.dividend.notifications.TseTradingCalendar
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -119,188 +120,156 @@ class ProductionCatalogOfflineWorkerTest {
         assertTrue("Notification permission and channel must allow posting", notifications.canPost(DiviewNotifications.PRICE_CHANNEL))
     }
 
-    @Test fun morningWorkerAppliesProductionQuoteFreshnessWithoutNetwork() {
+    @Test fun morningWorkerAppliesProductionQuoteFreshnessWithoutNetwork() =
+        assertProductionQuoteAtCheckpoint(morning = true)
+
+    @Test fun eveningWorkerHonorsProductionQuoteFreshnessWithoutNetwork() =
+        assertProductionQuoteAtCheckpoint(morning = false)
+
+    private fun assertProductionQuoteAtCheckpoint(morning: Boolean) {
         requireExplicitDisposableAvdRun()
         assertOffline()
-        assertTrue("Run this phase inside the 08:30 notification window", com.kurogane.dividend.notifications.NotificationPolicy.withinWindow(ZonedDateTime.now(), true))
-
+        val now = ZonedDateTime.now()
+        assertTrue("Run this phase inside the selected price notification window",
+            PriceNotificationTiming.withinWindow(now, morning))
         val quote = NotificationPriceCache(context).read()["7203"]
             ?: throw AssertionError("Production quote must remain in the device cache")
-        val isFresh = TseTradingCalendar.isFreshQuote(quote.quoteDate, TseTradingCalendar.latestCompletedSessionDate(ZonedDateTime.now()))
+        val expected = TseTradingCalendar.latestCompletedSessionDate(now)
+        val isCurrent = quote.quoteDate == expected.toString()
+        context.getSharedPreferences("notification_delivery", Context.MODE_PRIVATE).edit().clear().commit()
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.cancel(DiviewNotifications.PRICE_ID)
-        val info = enqueuePriceWorker(morning = true)
-        assertEquals(WorkInfo.State.SUCCEEDED, info.state)
-        if (isFresh) {
-            assertEquals(1, NotificationStore(context).pendingPriceAlerts().size)
+        val info = enqueuePriceWorker(morning)
+        if (isCurrent) {
+            assertEquals(WorkInfo.State.SUCCEEDED, info.state)
+            assertAlertNotification(requireNotNull(awaitPriceNotification(manager)).notification)
             assertTrue(NotificationStore(context).priceStates().getValue("7203").ready)
         } else {
-            assertTrue("Stale production prices must not queue notifications", NotificationStore(context).pendingPriceAlerts().isEmpty())
+            assertTrue("A stale production quote must not post", awaitPriceNotification(manager) == null)
             assertFalse(NotificationStore(context).priceStates()["7203"]?.ready == true)
         }
-        assertTrue(manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID })
+        assertTrue(NotificationStore(context).pendingPriceAlerts().isEmpty())
     }
 
-    @Test fun eveningWorkerHonorsProductionQuoteFreshnessWithoutNetwork() {
+    @Test fun seedFreshLocalQuoteForOfflineWorkerDelivery() {
+        requireExplicitDisposableAvdRun()
+        clearAcceptancePreferences()
+        seedFreshLocalQuote()
+    }
+
+    @Test fun morningWorkerPostsFreshLocalFixtureWithoutNetwork() =
+        assertFreshFixturePostsAtCheckpoint(morning = true)
+
+    @Test fun eveningWorkerPostsFreshLocalFixtureWithoutNetwork() =
+        assertFreshFixturePostsAtCheckpoint(morning = false)
+
+    private fun assertFreshFixturePostsAtCheckpoint(morning: Boolean) {
         requireExplicitDisposableAvdRun()
         assertOffline()
-        assertTrue("Run this phase inside the 17:30 notification window", com.kurogane.dividend.notifications.NotificationPolicy.withinWindow(ZonedDateTime.now(), false))
-
-        val cached = NotificationPriceCache(context).read()["7203"]
-            ?: throw AssertionError("Production quote must remain in the device cache")
-        val isFresh = TseTradingCalendar.isFreshQuote(cached.quoteDate, TseTradingCalendar.latestCompletedSessionDate(ZonedDateTime.now()))
+        assertTrue(PriceNotificationTiming.withinWindow(ZonedDateTime.now(), morning))
+        clearAcceptancePreferences()
+        seedFreshLocalQuote()
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.cancel(DiviewNotifications.PRICE_ID)
-        val info = enqueuePriceWorker(morning = false)
-        assertEquals(WorkInfo.State.SUCCEEDED, info.state)
-        val active = awaitPriceNotification(manager)
-        if (isFresh) {
-            assertNotNull("Actual WorkManager worker must post an Android notification for a fresh quote", active)
-            assertAlertNotification(active!!.notification)
-            assertTrue(NotificationStore(context).pendingPriceAlerts().isEmpty())
+        try {
+            assertEquals(WorkInfo.State.SUCCEEDED, enqueuePriceWorker(morning).state)
+            assertAlertNotification(requireNotNull(awaitPriceNotification(manager)).notification)
+            val store = NotificationStore(context)
+            assertTrue(store.pendingPriceAlerts().isEmpty())
             assertEquals(
                 LocalDate.now(com.kurogane.dividend.notifications.NotificationPolicy.japanZone).toString(),
-                NotificationStore(context).priceStates().getValue("7203").notifiedDate
+                store.priceStates().getValue("7203").notifiedDate,
             )
-        } else {
-            assertTrue("A stale production quote must not post an Android notification", active == null)
-            assertTrue(NotificationStore(context).pendingPriceAlerts().isEmpty())
+            manager.cancel(DiviewNotifications.PRICE_ID)
+            assertEquals(WorkInfo.State.SUCCEEDED, enqueuePriceWorker(morning).state)
+            assertTrue("A second job must not duplicate the same alert", awaitPriceNotification(manager) == null)
+        } finally {
+            clearAcceptancePreferences()
+            manager.cancel(DiviewNotifications.PRICE_ID)
         }
     }
 
-    @Test fun seedFreshLocalQuoteForOfflineWorkerDelivery() = runBlocking {
-        requireExplicitDisposableAvdRun()
-        context.getSystemService(NotificationManager::class.java).cancel(DiviewNotifications.PRICE_ID)
-        listOf("local_import_store", "notification_preferences", "notification_delivery", "notification_price_cache")
-            .forEach { name -> context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit() }
-        val marketDate = TseTradingCalendar.latestCompletedSessionDate(ZonedDateTime.now())
-        seedWatchlistAndCache(price = 2_500.0, quoteDate = marketDate.toString())
-    }
+    @Test fun scheduledMorningWorkPostsFreshLocalFixtureWithoutNetwork() =
+        assertScheduledFixturePostsAndReanchors(morning = true)
 
-    @Test fun morningWorkerQueuesFreshLocalFixtureWithoutNetwork() {
+    @Test fun scheduledEveningWorkPostsFreshLocalFixtureWithoutNetwork() =
+        assertScheduledFixturePostsAndReanchors(morning = false)
+
+    private fun assertScheduledFixturePostsAndReanchors(morning: Boolean) {
         requireExplicitDisposableAvdRun()
         assertOffline()
-        assertTrue("Run this phase inside the 08:30 notification window", com.kurogane.dividend.notifications.NotificationPolicy.withinWindow(ZonedDateTime.now(), true))
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.cancel(DiviewNotifications.PRICE_ID)
-        val info = enqueuePriceWorker(morning = true)
-        assertEquals(WorkInfo.State.SUCCEEDED, info.state)
-        assertEquals(1, NotificationStore(context).pendingPriceAlerts().size)
-        assertFalse(NotificationStore(context).priceStates()["7203"]?.ready == true)
-        assertTrue(manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID })
-    }
-
-    @Test fun eveningWorkerPostsFreshLocalFixtureWithoutNetwork() {
-        requireExplicitDisposableAvdRun()
-        assertOffline()
-        assertTrue("Run this phase inside the 17:30 notification window", com.kurogane.dividend.notifications.NotificationPolicy.withinWindow(ZonedDateTime.now(), false))
-        val manager = context.getSystemService(NotificationManager::class.java)
-        manager.cancel(DiviewNotifications.PRICE_ID)
-        val info = enqueuePriceWorker(morning = false)
-        assertEquals(WorkInfo.State.SUCCEEDED, info.state)
-        assertTrue(DiviewNotifications(context).canPost(DiviewNotifications.PRICE_CHANNEL))
-        val active = awaitPriceNotification(manager)
-        assertNotNull("Actual WorkManager worker must post an Android notification from the local cache", active)
-        assertAlertNotification(active!!.notification)
-        assertTrue(NotificationStore(context).pendingPriceAlerts().isEmpty())
-        assertEquals(
-            LocalDate.now(com.kurogane.dividend.notifications.NotificationPolicy.japanZone).toString(),
-            NotificationStore(context).priceStates().getValue("7203").notifiedDate
-        )
-    }
-
-    @Test fun scheduledMorningWorkQueuesFreshLocalFixtureWithoutNetwork() {
-        requireExplicitDisposableAvdRun()
-        assertOffline()
-        assertBeforeCheckpoint(com.kurogane.dividend.notifications.NotificationPolicy.morning)
+        assertBeforeCheckpoint(if (morning) com.kurogane.dividend.notifications.NotificationPolicy.morning
+            else PriceNotificationTiming.evening)
 
         val manager = context.getSystemService(NotificationManager::class.java)
         val work = WorkManager.getInstance(context)
         val store = NotificationStore(context)
         val originalSettings = store.settings()
-        val originalPreferences = snapshotAcceptancePreferences()
-        assertTrue("Use an empty disposable AVD app store for this acceptance test", originalPreferences.values.all { it.isEmpty() })
-        assertTrue(
-            "Do not replace an existing price notification on the QA AVD",
-            manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID }
-        )
-        listOf(NotificationScheduler.PRICE_MORNING, NotificationScheduler.PRICE_EVENING).forEach { name ->
-            assertTrue(
-                "Do not replace existing scheduled work on the QA AVD",
-                work.getWorkInfosForUniqueWork(name).get(15, TimeUnit.SECONDS).none { !it.state.isFinished }
-            )
-        }
+        assertTrue("Use an empty disposable AVD app store", snapshotAcceptancePreferences().values.all { it.isEmpty() })
+        assertTrue(manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID })
+        val name = if (morning) NotificationScheduler.PRICE_MORNING else NotificationScheduler.PRICE_EVENING
 
-        var fixturePrepared = false
         try {
             seedFreshLocalQuote()
-            context.getSharedPreferences("notification_delivery", Context.MODE_PRIVATE)
-                .edit().putBoolean("offline_acceptance_fixture", true).commit()
-            // Register both app checkpoints. The morning run queues the alert for 17:30 JST.
             NotificationScheduler.sync(context, store.settings())
-            val scheduled = work.getWorkInfosForUniqueWork(NotificationScheduler.PRICE_MORNING)
-                .get(15, TimeUnit.SECONDS)
-                .filterNot { it.state.isFinished }
-            assertEquals(1, scheduled.size)
-
-            awaitPendingPriceAlert(TimeUnit.MINUTES.toMillis(3))
-            val pending = store.pendingPriceAlerts()
-            assertEquals(1, pending.size)
-            val deliverAt = java.time.Instant.ofEpochMilli(pending.single().deliverAtMillis)
-                .atZone(com.kurogane.dividend.notifications.NotificationPolicy.japanZone)
-            assertEquals(LocalDate.now(com.kurogane.dividend.notifications.NotificationPolicy.japanZone), deliverAt.toLocalDate())
-            assertEquals(com.kurogane.dividend.notifications.NotificationPolicy.evening, deliverAt.toLocalTime())
-            assertTrue("Morning schedule queues the notification for the evening checkpoint", manager.activeNotifications.none {
-                it.id == DiviewNotifications.PRICE_ID
-            })
-            fixturePrepared = true
-        } finally {
-            if (!fixturePrepared) {
-                work.cancelUniqueWork(NotificationScheduler.PRICE_MORNING).result.get(30, TimeUnit.SECONDS)
-                work.cancelUniqueWork(NotificationScheduler.PRICE_EVENING).result.get(30, TimeUnit.SECONDS)
-                clearAcceptancePreferences()
-                NotificationScheduler.sync(context, originalSettings)
-                manager.cancel(DiviewNotifications.PRICE_ID)
-            }
-        }
-    }
-
-    @Test fun scheduledEveningWorkPostsQueuedFixtureWithoutNetwork() {
-        requireExplicitDisposableAvdRun()
-        assertOffline()
-        assertBeforeCheckpoint(com.kurogane.dividend.notifications.NotificationPolicy.evening)
-
-        val manager = context.getSystemService(NotificationManager::class.java)
-        val work = WorkManager.getInstance(context)
-        val store = NotificationStore(context)
-        val fixtureMarker = context.getSharedPreferences("notification_delivery", Context.MODE_PRIVATE)
-            .getBoolean("offline_acceptance_fixture", false)
-        assertTrue("Run the morning acceptance phase first", fixtureMarker)
-
-        try {
-            assertEquals(1, store.pendingPriceAlerts().size)
-            assertTrue(manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID })
-            work.cancelUniqueWork(NotificationScheduler.PRICE_EVENING).result.get(30, TimeUnit.SECONDS)
-            // Recompute the app's periodic schedule after the host advances the disposable AVD clock.
-            NotificationScheduler.sync(context, store.settings())
-            val scheduled = work.getWorkInfosForUniqueWork(NotificationScheduler.PRICE_EVENING)
-                .get(15, TimeUnit.SECONDS)
-                .filterNot { it.state.isFinished }
-            assertEquals(1, scheduled.size)
-
             val active = awaitPriceNotification(manager, TimeUnit.MINUTES.toMillis(3))
-            assertNotNull("Scheduled offline WorkManager job must post the queued price alert", active)
-            assertAlertNotification(active!!.notification)
+            assertAlertNotification(requireNotNull(active).notification)
             assertTrue(store.pendingPriceAlerts().isEmpty())
-            assertEquals(
-                LocalDate.now(com.kurogane.dividend.notifications.NotificationPolicy.japanZone).toString(),
-                store.priceStates().getValue("7203").notifiedDate
-            )
+            val expectedNext = PriceNotificationTiming.nextRun(ZonedDateTime.now(), morning).toInstant().toEpochMilli()
+            val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(15)
+            var info: WorkInfo? = null
+            while (SystemClock.elapsedRealtime() < deadline) {
+                info = work.getWorkInfosForUniqueWork(name).get(5, TimeUnit.SECONDS).single { !it.state.isFinished }
+                if (info.state == WorkInfo.State.ENQUEUED) break
+                SystemClock.sleep(100)
+            }
+            assertEquals("The next run should be reanchored after delivery", expectedNext, info?.nextScheduleTimeMillis)
         } finally {
             work.cancelUniqueWork(NotificationScheduler.PRICE_MORNING).result.get(30, TimeUnit.SECONDS)
             work.cancelUniqueWork(NotificationScheduler.PRICE_EVENING).result.get(30, TimeUnit.SECONDS)
             clearAcceptancePreferences()
+            NotificationScheduler.sync(context, originalSettings)
+            manager.cancel(DiviewNotifications.PRICE_ID)
+        }
+    }
+
+    @Test fun scheduledEveningRetriesOfflineWithoutSendingThePreviousClose() = runBlocking {
+        requireExplicitDisposableAvdRun()
+        assertOffline()
+        assertBeforeCheckpoint(PriceNotificationTiming.evening)
+        val work = WorkManager.getInstance(context)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val store = NotificationStore(context)
+        assertTrue("Use an empty disposable AVD app store", snapshotAcceptancePreferences().values.all { it.isEmpty() })
+        val now = ZonedDateTime.now(com.kurogane.dividend.notifications.NotificationPolicy.japanZone)
+        val start = PriceNotificationTiming.nextRun(now, morning = false)
+        val previousSession = TseTradingCalendar.latestCompletedSessionDate(start.minusDays(1))
+        try {
+            seedWatchlistAndCache(price = 2_500.0, quoteDate = previousSession.toString())
             NotificationScheduler.sync(context, store.settings())
+            val deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(3)
+            var info: WorkInfo? = null
+            while (SystemClock.elapsedRealtime() < deadline) {
+                info = work.getWorkInfosForUniqueWork(NotificationScheduler.PRICE_EVENING)
+                    .get(5, TimeUnit.SECONDS).single { !it.state.isFinished }
+                if (info.state == WorkInfo.State.ENQUEUED && info.runAttemptCount == 1) break
+                SystemClock.sleep(100)
+            }
+            val retry = requireNotNull(info)
+            assertEquals(WorkInfo.State.ENQUEUED, retry.state)
+            assertEquals(1, retry.runAttemptCount)
+            val retryTime = java.time.Instant.ofEpochMilli(retry.nextScheduleTimeMillis)
+            val earliest = start.plusMinutes(PriceNotificationTiming.backoffMinutes(morning = false)).toInstant()
+            assertFalse("The retry must honor the configured backoff", retryTime.isBefore(earliest))
+            assertTrue("The retry must be scheduled before the evening window closes",
+                PriceNotificationTiming.withinWindow(retryTime.atZone(start.zone), morning = false))
+            assertTrue(store.pendingPriceAlerts().isEmpty())
+            assertTrue(manager.activeNotifications.none { it.id == DiviewNotifications.PRICE_ID })
+            assertEquals(previousSession.toString(), NotificationPriceCache(context).read()["7203"]?.quoteDate)
+        } finally {
+            work.cancelUniqueWork(NotificationScheduler.PRICE_MORNING).result.get(30, TimeUnit.SECONDS)
+            work.cancelUniqueWork(NotificationScheduler.PRICE_EVENING).result.get(30, TimeUnit.SECONDS)
+            clearAcceptancePreferences()
             manager.cancel(DiviewNotifications.PRICE_ID)
         }
     }
@@ -375,13 +344,6 @@ class ProductionCatalogOfflineWorkerTest {
         )
     }
 
-    private fun awaitPendingPriceAlert(timeoutMillis: Long) {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMillis
-        while (NotificationStore(context).pendingPriceAlerts().isEmpty() && SystemClock.elapsedRealtime() < deadline) {
-            SystemClock.sleep(100)
-        }
-    }
-
     private fun assertAlertNotification(notification: Notification) {
         val title = notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString()
         val body = (notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
@@ -418,10 +380,12 @@ class ProductionCatalogOfflineWorkerTest {
         work.enqueue(request).result.get(15, TimeUnit.SECONDS)
         val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(60)
         var info = work.getWorkInfoById(request.id).get(10, TimeUnit.SECONDS)
-        while (!info.state.isFinished && SystemClock.elapsedRealtime() < deadline) {
+        while (!info.state.isFinished && !(info.state == WorkInfo.State.ENQUEUED && info.runAttemptCount > 0) &&
+            SystemClock.elapsedRealtime() < deadline) {
             SystemClock.sleep(200)
             info = work.getWorkInfoById(request.id).get(10, TimeUnit.SECONDS)
         }
+        if (!info.state.isFinished) work.cancelWorkById(request.id).result.get(15, TimeUnit.SECONDS)
         return info
     }
 }

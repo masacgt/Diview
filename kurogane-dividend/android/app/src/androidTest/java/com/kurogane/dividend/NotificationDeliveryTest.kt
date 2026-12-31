@@ -105,6 +105,30 @@ class NotificationDeliveryTest {
         assertEquals("2026-10-05", NotificationStore(app).priceStates().getValue("7203").notifiedDate)
     }
 
+    @Test fun freshPriceAtAnAuthorizedCheckpointPostsNowAndDoesNotDuplicate() = runBlocking {
+        store.setEnabled(NotificationKind.PRICE, true)
+        currentTime = ZonedDateTime.parse("2026-10-05T19:45:00+09:00[Asia/Tokyo]")
+        val fresh = mapOf("7203" to CachedNotificationPrice(2500.0, "2026-10-05"))
+        repeat(2) { engine(load = { fresh }).run(NotificationKind.PRICE, deliverPriceHitsNow = true) }
+        assertEquals(1, posted)
+        assertEquals("2026-10-05", store.priceStates().getValue("7203").notifiedDate)
+        assertTrue(store.pendingPriceAlerts().isEmpty())
+    }
+
+    @Test fun checkpointCannotDeliverAnOldQueuedPriceEvenWhenTheNewCloseIsEligible() = runBlocking {
+        store.setEnabled(NotificationKind.PRICE, true)
+        currentTime = ZonedDateTime.parse("2026-10-05T19:45:00+09:00[Asia/Tokyo]")
+        store.savePriceStates(mapOf("7203" to PriceAlertState("4.0:100.0", ready = true)))
+        store.queuePendingPriceAlerts(listOf(PendingPriceAlert(
+            "7203", "Legacy", "JPY", 1_000.0, 10.0, 4.0, held = false,
+            deliverAtMillis = currentTime.minusHours(1).toInstant().toEpochMilli(),
+        )))
+        val fresh = mapOf("7203" to CachedNotificationPrice(2500.0, "2026-10-05"))
+        engine(load = { fresh }).run(NotificationKind.PRICE, deliverPriceHitsNow = true)
+        assertEquals(0, posted)
+        assertTrue(store.pendingPriceAlerts().isEmpty())
+    }
+
     @Test fun blockedPublicationDoesNotConsumeTheArrival() = runBlocking {
         store.setEnabled(NotificationKind.PRICE, true)
         engine(publish = false).run(NotificationKind.PRICE)

@@ -171,22 +171,9 @@ object NotificationPolicy {
         val normalizedPrevious = previous.entries
             .sortedBy { it.key == normalizeJapaneseSecurityCode(it.key) }
             .associate { normalizeJapaneseSecurityCode(it.key) to it.value }
-        val heldByCode = holdings.asSequence().filter { it.shares > 0 }
-            .associateBy { normalizeJapaneseSecurityCode(it.code) }
         val eligibleCodes = mutableSetOf<String>()
         val currentDate = notificationDate.toString()
-        stocks.distinctBy { normalizeJapaneseSecurityCode(it.code) }.forEach { configuredStock ->
-            val code = normalizeJapaneseSecurityCode(configuredStock.code)
-            if (!configuredStock.category.equals("jp", ignoreCase = true)) return@forEach
-            val holding = heldByCode[code]?.takeIf { holding ->
-                holding.category == Category.JAPAN
-            }
-            if (!configuredStock.alertEnabled) return@forEach
-            val stock = if (holding != null && PortfolioMath.validMoney(holding.dps) && holding.dps > 0.0) {
-                configuredStock.copy(dps = holding.dps, name = holding.name, currency = holding.currency)
-            } else configuredStock
-            if (!PortfolioMath.validCode(code) || !PortfolioMath.validMoney(stock.dps) || stock.dps <= 0 ||
-                !stock.targetYield.isFinite() || stock.targetYield !in 0.1..100.0) return@forEach
+        priceAlertCandidates(stocks, holdings).forEach { (code, stock, holding) ->
             val old = normalizedPrevious[code]
             val freshQuote = normalizedQuotes[code]
                 ?.takeIf { TseTradingCalendar.isFreshQuote(it.quoteDate, completedSessionDate) }
@@ -215,6 +202,26 @@ object NotificationPolicy {
             next[code] = PriceAlertState(signature, ready, old?.notifiedDate)
         }
         return PriceAlertPlan(hits, next, eligibleCodes)
+    }
+
+    internal fun priceAlertCodes(stocks: List<WatchlistStock>, holdings: List<Holding>): List<String> =
+        priceAlertCandidates(stocks, holdings).map { it.first }
+
+    private fun priceAlertCandidates(stocks: List<WatchlistStock>, holdings: List<Holding>):
+        List<Triple<String, WatchlistStock, Holding?>> {
+        val heldByCode = holdings.asSequence().filter { it.shares > 0 }
+            .associateBy { normalizeJapaneseSecurityCode(it.code) }
+        return stocks.distinctBy { normalizeJapaneseSecurityCode(it.code) }.mapNotNull { configuredStock ->
+            val code = normalizeJapaneseSecurityCode(configuredStock.code)
+            if (!configuredStock.category.equals("jp", ignoreCase = true) || !configuredStock.alertEnabled) return@mapNotNull null
+            val holding = heldByCode[code]?.takeIf { it.category == Category.JAPAN }
+            val stock = if (holding != null && PortfolioMath.validMoney(holding.dps) && holding.dps > 0.0) {
+                configuredStock.copy(dps = holding.dps, name = holding.name, currency = holding.currency)
+            } else configuredStock
+            if (!PortfolioMath.validCode(code) || !PortfolioMath.validMoney(stock.dps) || stock.dps <= 0 ||
+                !stock.targetYield.isFinite() || stock.targetYield !in 0.1..100.0) return@mapNotNull null
+            Triple(code, stock, holding)
+        }
     }
 
     fun dividendHoldings(holdings: List<Holding>, date: LocalDate): List<Holding> = holdings.filter {
