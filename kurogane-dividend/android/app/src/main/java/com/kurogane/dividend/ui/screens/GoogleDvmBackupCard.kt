@@ -230,11 +230,22 @@ fun GoogleDvmBackupCard(
                     files = emptyList() // ownership transfers to the password prompt
                 } else {
                     val previews = withContext(Dispatchers.IO) {
-                        files.map { file -> DvmBackupImporter.parse(file.name, file.bytes) }.also { parsed ->
+                        val parsed = mutableListOf<DvmBackupPreview>()
+                        try {
+                            files.forEach { file -> parsed += DvmBackupImporter.parse(file.name, file.bytes) }
                             validateLegacyBackupKinds(parsed.map { it.kind })
+                            parsed
+                        } catch (failure: Throwable) {
+                            parsed.forEach { it.payload.fill(0) }
+                            throw failure
                         }
                     }
-                    restorePreview = latestPreview(previews, RestoreSource("旧形式：${files.joinToString(" / ") { it.name.displayBackupFileName() }}"))
+                    try {
+                        restorePreview = latestPreview(previews, RestoreSource("旧形式：${files.joinToString(" / ") { it.name.displayBackupFileName() }}"))
+                    } finally {
+                        // The VM owns its independent plan copy; erase the original raw plaintext bytes.
+                        previews.forEach { it.payload.fill(0) }
+                    }
                 }
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
@@ -252,8 +263,10 @@ fun GoogleDvmBackupCard(
             try {
                 val bundle = withContext(Dispatchers.IO) { DvmSecureBundleCodec.parseBundle(selected.bytes, passphrase) }
                 passphrase.fill('\u0000')
-                restorePreview = latestPreview(bundle.previews, RestoreSource("暗号化：${selected.name.displayBackupFileName()}",
-                    backupDateText(bundle.createdAt), bundle.generationId))
+                try {
+                    restorePreview = latestPreview(bundle.previews, RestoreSource("暗号化：${selected.name.displayBackupFileName()}",
+                        backupDateText(bundle.createdAt), bundle.generationId))
+                } finally { bundle.previews.forEach { it.payload.fill(0) } }
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 error = "復号・内容確認ができませんでした。パスフレーズと選択ファイルを確認してください。データは変更していません。"
