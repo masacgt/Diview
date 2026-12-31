@@ -42,6 +42,10 @@ import kotlin.math.roundToInt
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.kurogane.dividend.data.PortfolioExporter
+import com.kurogane.dividend.data.LocalAutoBackupStatus
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import com.kurogane.dividend.ui.screens.GoogleDvmBackupAction
 import com.kurogane.dividend.ui.screens.GoogleDvmBackupCard
 import com.kurogane.dividend.data.runCatchingCancellable
@@ -56,6 +60,56 @@ private val SettingsInset: Color @Composable get() = BackgroundDark
 private val SettingsBorder: Color @Composable get() = BorderColor
 private val SettingsMint: Color @Composable get() = PrimaryEmerald
 private val SettingsMuted: Color @Composable get() = OnSurfaceVariant
+
+@Composable
+internal fun LocalAutoBackupStatusRow(
+    status: LocalAutoBackupStatus,
+    retrying: Boolean,
+    onRetry: () -> Unit
+) {
+    val label = when {
+        status.recoveryRequired -> R.string.local_backup_recovery_required
+        retrying -> R.string.local_backup_retrying
+        status.pending -> R.string.local_backup_pending
+        status.lastVerifiedAtMillis != null -> R.string.local_backup_updated
+        else -> R.string.local_backup_unknown
+    }
+    val verifiedAt = status.lastVerifiedAtMillis?.let {
+        DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(it))
+    } ?: stringResource(R.string.local_backup_unknown_date)
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Text(stringResource(R.string.local_backup_title), color = OnSurface,
+            fontWeight = FontWeight.Bold, fontSize = AppTextSize.body)
+        AdaptiveRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+            stackAtFontScale = 1.6f
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(stringResource(label),
+                    color = when {
+                        status.recoveryRequired || status.pending -> OnSurface
+                        status.lastVerifiedAtMillis == null -> SettingsMuted
+                        else -> SettingsMint
+                    },
+                    fontWeight = FontWeight.Bold, fontSize = AppTextSize.dense)
+                Text(stringResource(R.string.local_backup_last_verified, verifiedAt),
+                    color = SettingsMuted, fontSize = AppTextSize.caption)
+            }
+            if (status.pending && !status.recoveryRequired) {
+                OutlinedButton(onClick = onRetry, enabled = !retrying) {
+                    Text(stringResource(R.string.local_backup_retry), fontSize = AppTextSize.dense)
+                }
+            }
+        }
+        if (status.recoveryRequired) {
+            Text(stringResource(R.string.local_backup_recovery_notice), color = SettingsMuted, fontSize = AppTextSize.caption)
+        } else if (status.pending) {
+            Text(stringResource(R.string.local_backup_pending_notice), color = SettingsMuted, fontSize = AppTextSize.caption)
+        }
+    }
+}
 
 @Composable
 fun SettingsScreen(
@@ -77,6 +131,8 @@ fun SettingsScreen(
     val dividendHistoryOverrides by viewModel.dividendHistoryOverrides.collectAsStateWithLifecycle()
     val holdings by viewModel.holdings.collectAsStateWithLifecycle()
     val watchlist by viewModel.watchlist.collectAsStateWithLifecycle()
+    val localBackupStatus by viewModel.localAutoBackupStatus.collectAsStateWithLifecycle()
+    val localBackupRetrying by viewModel.localAutoBackupRetrying.collectAsStateWithLifecycle()
     var dataTab by rememberSaveable { mutableStateOf("import") }
     val biometricEnabled by viewModel.biometricEnabled.collectAsStateWithLifecycle()
     val targetYield by viewModel.roadmapTargetYield.collectAsStateWithLifecycle()
@@ -123,6 +179,8 @@ fun SettingsScreen(
         item {
             SettingsSection(stringResource(R.string.settings_text), Icons.Default.Storage) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LocalAutoBackupStatusRow(localBackupStatus, localBackupRetrying, viewModel::retryLocalAutoBackup)
+                    HorizontalDivider(color = SettingsBorder, thickness = .6.dp)
                     val splitSegmentLabels = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 2f
                     val importSegmentLabel = stringResource(R.string.settings_label).let { if (splitSegmentLabels) it.replace(" (", "\n(") else it }
                     val exportSegmentLabel = stringResource(R.string.settings_label_2).let { if (splitSegmentLabels) it.replace(" (", "\n(") else it }

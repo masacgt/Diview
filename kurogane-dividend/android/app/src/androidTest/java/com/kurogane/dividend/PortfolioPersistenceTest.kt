@@ -10,6 +10,8 @@ import com.kurogane.dividend.data.*
 import com.kurogane.dividend.model.*
 import com.kurogane.dividend.viewmodel.DividendViewModel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.After
@@ -107,6 +109,25 @@ class PortfolioPersistenceTest {
         val restored = model().holdings.value.single { it.code == "7203" }
         assertEquals(old.id, restored.id)
         assertEquals(old.shares + 13, restored.shares)
+    }
+
+    @Test fun settingsBackupStatusObservesSeparateStoreAndRetriesWithoutPrimaryEdit() = runBlocking {
+        val vm = model()
+        val store = LocalImportStore(application)
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        val initial = withTimeout(10_000) { vm.localAutoBackupStatus.first { it.lastVerifiedAtMillis != null && !it.pending } }
+        val watch = requireNotNull(prefs.getString("watchlist", null))
+        assertTrue(prefs.edit().putString("watchlist", "synthetic-unreadable").commit())
+        store.saveHoldings(requireNotNull(store.loadHoldings()))
+        val stale = withTimeout(10_000) { vm.localAutoBackupStatus.first { it.pending } }
+        assertEquals(initial.lastVerifiedAtMillis, stale.lastVerifiedAtMillis)
+        assertTrue(prefs.edit().putString("watchlist", watch).commit())
+        val primary = prefs.all.filterKeys { !it.startsWith("auto_backup_") }
+
+        instrumentation.runOnMainSync { vm.retryLocalAutoBackup() }
+        val current = withTimeout(10_000) { vm.localAutoBackupStatus.first { !it.pending && it.lastVerifiedAtMillis != null } }
+        assertFalse(current.recoveryRequired)
+        assertEquals(primary, prefs.all.filterKeys { !it.startsWith("auto_backup_") })
     }
 
     @Test fun runtimeYieldUsesTheCachedPrice() {

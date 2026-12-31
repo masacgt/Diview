@@ -49,6 +49,7 @@ import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.CsvHoldingRow
 import com.kurogane.dividend.data.DvmBackupPreview
 import com.kurogane.dividend.data.LocalImportStore
+import com.kurogane.dividend.data.LocalAutoBackupStatus
 import com.kurogane.dividend.data.PortfolioImporter
 import com.kurogane.dividend.data.runCatchingCancellable
 import com.kurogane.dividend.model.HoldingAllocation
@@ -320,8 +321,37 @@ class DividendViewModel @JvmOverloads constructor(
     private val restoration = CompletableDeferred<Unit>()
     private val _localDataRestored = MutableStateFlow(false)
     val localDataRestored: StateFlow<Boolean> = _localDataRestored.asStateFlow()
-    private var holdingsLoadFailed = false
-    private var watchlistLoadFailed = false
+    private val holdingsLoadFailure = MutableStateFlow(false)
+    private var holdingsLoadFailed: Boolean
+        get() = holdingsLoadFailure.value
+        set(value) { holdingsLoadFailure.value = value }
+    private val watchlistLoadFailure = MutableStateFlow(false)
+    private var watchlistLoadFailed: Boolean
+        get() = watchlistLoadFailure.value
+        set(value) { watchlistLoadFailure.value = value }
+    val localAutoBackupStatus: StateFlow<LocalAutoBackupStatus> = combine(
+        localImportStore.observeLocalAutoBackupStatus(), _localDataRestored, holdingsLoadFailure, watchlistLoadFailure
+    ) { status, restored, holdingsFailed, watchlistFailed ->
+        if (!restored) LocalAutoBackupStatus()
+        else status.copy(recoveryRequired = status.recoveryRequired || holdingsFailed || watchlistFailed)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LocalAutoBackupStatus())
+    private val _localAutoBackupRetrying = MutableStateFlow(false)
+    val localAutoBackupRetrying: StateFlow<Boolean> = _localAutoBackupRetrying.asStateFlow()
+
+    fun retryLocalAutoBackup() {
+        if (!_localDataRestored.value || holdingsLoadFailed || watchlistLoadFailed) return
+        val status = localImportStore.localAutoBackupStatus()
+        if (!status.pending || status.recoveryRequired || !_localAutoBackupRetrying.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                saveMutex.withLock {
+                    withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackupFromSettings() }
+                }
+            } finally {
+                _localAutoBackupRetrying.value = false
+            }
+        }
+    }
     private val _saveError = MutableStateFlow<String?>(null)
     val saveError: StateFlow<String?> = _saveError.asStateFlow()
 
