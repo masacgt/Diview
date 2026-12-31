@@ -631,6 +631,21 @@ class CloudflareMarketRepositoryTest {
         assertTrue(urls.single().endsWith("/api/v1/income-advice-candidates"))
     }
 
+    @Test fun legacyMissingHistoryStatusIsDistinctFromExplicitUnavailability() = runBlocking {
+        val response = """{"as_of":"2026-10-25","items":[
+            {"symbol":"7203.T","months":[6,12]},
+            {"symbol":"2914.T","history_status":"not_fetched","months":[3,9]},
+            {"symbol":"1306.T","history_status":null,"months":[7]}
+        ]}"""
+        val result = repository(Connection(200, response)).fetchDividendMonths(listOf("7203.T", "2914.T", "1306.T"))
+        assertEquals(listOf(6,12), result.monthsBySymbol["7203.T"])
+        assertFalse(result.historyStatusBySymbol.containsKey("7203.T"))
+        assertEquals("not_fetched", result.historyStatusBySymbol["2914.T"])
+        assertTrue(result.historyStatusBySymbol.containsKey("1306.T"))
+        assertEquals(emptyMap<String, Set<Int>>(), result.verifiedEventYearsBySymbol)
+        assertTrue(result.eventsBySymbol.isEmpty())
+    }
+
     @Test fun parsesCloudflareDividendMonthsAndKeepsOnlyRequestedSymbolsAndValidMonths() = runBlocking {
         val response = """{"as_of":"2026-10-05","lookback_days":365,"items":[
             {"symbol":"7203.T","months":[12,6,6,0,13]},

@@ -896,14 +896,19 @@ class DividendViewModel @JvmOverloads constructor(
             cachedDividendMonths(symbol), dividendEventStore.dividendEventsForSymbol(symbol), LocalDate.now(ZoneId.of("Asia/Tokyo"))
         )
 
-    private fun storeDividendMonths(symbol: String, months: List<Int>, fetchedOnJapanDate: String) {
+    private fun storeDividendMonths(symbol: String, months: List<Int>, fetchedOnJapanDate: String?) {
         val rows = JSONArray()
         months.filter { it in 1..12 }.distinct().sorted().forEach(rows::put)
-        marketPreferences.edit()
-            .putString("dividend_months_$symbol", rows.toString())
-            .putString("dividend_months_fetched_jst_$symbol", fetchedOnJapanDate)
-            .apply()
+        val editor = marketPreferences.edit().putString("dividend_months_$symbol", rows.toString())
+        if (fetchedOnJapanDate != null) editor.putString("dividend_months_fetched_jst_$symbol", fetchedOnJapanDate)
+        editor.apply()
         _dividendEventRevision.update { it + 1 }
+    }
+
+    private fun storeObservedDividendMonths(symbol: String, months: List<Int>, status: String?) {
+        val cached = cachedDividendMonths(symbol)
+        val merged = com.kurogane.dividend.model.DividendMonthResolver.mergeObservedMonths(cached, months, status)
+        if (merged != cached) storeDividendMonths(symbol, merged, null)
     }
 
     private fun applyDividendMonths(symbol: String, months: List<Int>) {
@@ -1026,15 +1031,20 @@ class DividendViewModel @JvmOverloads constructor(
                 val recentYears = setOf(asOf.year, asOf.minusDays(365).year)
                 val complete = months != null && authoritativeHistoryStatus(status) && verified.containsAll(recentYears)
                 recordFetchOutcome("dividend_fetch_attempt_at_$symbol", !complete)
-                if (months == null || !authoritativeHistoryStatus(status)) continue
-                val events = history.eventsBySymbol[symbol].orEmpty()
-                dividendEventStore.storeDividendEvents(symbol, events, verified.intersect(recentYears), recentOnly = true)
+                if (months == null || (status != null && !authoritativeHistoryStatus(status))) continue
+                if (authoritativeHistoryStatus(status)) {
+                    val events = history.eventsBySymbol[symbol].orEmpty()
+                    dividendEventStore.storeDividendEvents(symbol, events, verified.intersect(recentYears), recentOnly = true)
+                }
                 if (complete) {
                     storeDividendMonths(symbol, months, today)
                     dividendEventStore.storeUpcomingDividendEvent(symbol, history.upcomingEventsBySymbol[symbol])
                     marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
                 } else {
-                    history.upcomingEventsBySymbol[symbol]?.let { dividendEventStore.storeUpcomingDividendEvent(symbol, it) }
+                    storeObservedDividendMonths(symbol, months, status)
+                    if (authoritativeHistoryStatus(status)) {
+                        history.upcomingEventsBySymbol[symbol]?.let { dividendEventStore.storeUpcomingDividendEvent(symbol, it) }
+                    }
                 }
                 applyDividendMonths(symbol, effectiveDividendMonths(symbol))
             }
@@ -1125,8 +1135,8 @@ class DividendViewModel @JvmOverloads constructor(
                         fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
                         fetchedYears = verified.intersect(dueYears.toSet())
                     }
-                } else {
-                    // Legacy Workers ignore event_years. Keep their single-year query
+                } else if (status != null) {
+                    // Legacy V2 Workers ignore event_years. Keep their single-year query
                     // compatible, but never assume omitted coverage or erase cached history.
                     val yearlyResults = supervisorScope {
                         dueYears.map { year ->
@@ -1157,8 +1167,16 @@ class DividendViewModel @JvmOverloads constructor(
             if (completeRecent) {
                 storeDividendMonths(normalized, months, today)
                 dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
-            } else if (authoritativeHistoryStatus(status)) {
-                history.upcomingEventsBySymbol[normalized]?.let { dividendEventStore.storeUpcomingDividendEvent(normalized, it) }
+            } else {
+                // A legacy month-only response ignores requested years; a V2
+                // partial historical response must cover the recent window before
+                // its months can inform the recent-month display.
+                if (status == null || dueYears.isEmpty() || dueYears.containsAll(recentYears)) {
+                    storeObservedDividendMonths(normalized, months, status)
+                }
+                if (authoritativeHistoryStatus(status)) {
+                    history.upcomingEventsBySymbol[normalized]?.let { dividendEventStore.storeUpcomingDividendEvent(normalized, it) }
+                }
             }
             applyDividendMonths(normalized, effectiveDividendMonths(normalized))
             val successEditor = marketPreferences.edit()

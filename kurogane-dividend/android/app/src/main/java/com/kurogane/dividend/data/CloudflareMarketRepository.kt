@@ -993,7 +993,11 @@ class CloudflareMarketRepository(
                 val row = rows.optJSONObject(index) ?: continue
                 val symbol = row.optString("symbol").trim().uppercase(java.util.Locale.ROOT)
                 if (symbol !in requested) continue
-                put(symbol, row.optString("history_status", "not_fetched").ifBlank { "not_fetched" })
+                // The original month-only endpoint had no status field. Keep
+                // absence distinct from an explicit unknown/failed response.
+                if (row.has("history_status")) {
+                    put(symbol, row.optString("history_status", "not_fetched").ifBlank { "not_fetched" })
+                }
             }
         }
         val requestedEventYearsBySymbol = buildMap {

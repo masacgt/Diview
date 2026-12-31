@@ -40,4 +40,13 @@ class DividendMonthResolverTest {
         assertEquals(emptyList<Int>(), DividendMonthResolver.monthsFromResponse(listOf(3, 9), emptyList(), listOf(2025, 2026), today))
         assertEquals(listOf(3, 9), DividendMonthResolver.monthsFromResponse(emptyList(), listOf(3, 9), listOf(2026), today))
     }
+    @Test fun legacyAndPartialAvailableMonthsAddPositiveObservationsWithoutErasure() {
+        assertEquals(listOf(6, 12), DividendMonthResolver.mergeObservedMonths(emptyList(), listOf(6, 12), null))
+        assertEquals(listOf(3, 6, 9), DividendMonthResolver.mergeObservedMonths(listOf(3, 9), listOf(6, 6, 15), "available"))
+        assertEquals(listOf(3, 9), DividendMonthResolver.mergeObservedMonths(listOf(3, 9), emptyList(), null))
+        listOf("not_fetched", "failed", "review_required", "review_required_conflicting_same_date_values", "empty")
+            .forEach { status ->
+                assertEquals(listOf(3, 9), DividendMonthResolver.mergeObservedMonths(listOf(3, 9), listOf(6), status))
+            }
+    }
 }
