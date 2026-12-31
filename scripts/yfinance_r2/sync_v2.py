@@ -1693,6 +1693,30 @@ def normalize_december_price_point(point: dict[str, Any]) -> tuple[dict[str, Any
     return normalize_monthly_price_point(point)
 
 
+def put_monthly_partition_if_changed(
+    client: Any, bucket: str, key: str, previous: dict[str, Any] | None,
+    symbol: str, year: int, points: list[dict[str, Any]],
+) -> bool:
+    document = {
+        "schema_version": 1, "symbol": symbol, "year": year, "points": points,
+        "updated_at": iso_now(), "source": "Yahoo Finance via yfinance",
+    }
+    # This timestamp records the last material partition update, not a check.
+    # Collection/check freshness remains recorded in the per-symbol sync document.
+    # Ignore only updated_at; schema, ordering, price values, verification flags
+    # and all other metadata must match before an R2 write can be skipped.
+    if previous and isinstance(previous.get("updated_at"), str) and previous["updated_at"]:
+        old_content = {k: v for k, v in previous.items() if k != "updated_at"}
+        new_content = {k: v for k, v in document.items() if k != "updated_at"}
+        try:
+            old_payload = json.dumps(old_content, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, UnicodeError):
+            old_payload = None  # Malformed existing data must not inhibit repair.
+        if old_payload == collector.json_payload(new_content):
+            return False
+    return put_json_if_changed(client, bucket, key, document)
+
+
 def save_monthly_prices(
     client: Any,
     bucket: str,
@@ -1725,10 +1749,12 @@ def save_monthly_prices(
             if key not in existing_keys:
                 cache_object(client, bucket, key, None)
         points: list[dict[str, Any]] = []
+        previous_documents: dict[str, dict[str, Any] | None] = {}
         for key in (archive_key, hot_key):
             if key not in existing_keys:
                 continue
             document = read_json(client, bucket, key)
+            previous_documents[key] = document
             if document:
                 points.extend(row for row in document.get("points", []) if isinstance(row, dict))
         if invalidate_reference_months:
@@ -1774,17 +1800,14 @@ def save_monthly_prices(
             else:
                 hot.append(point)
         if hot:
-            put_json_if_changed(client, bucket, hot_key, {
-                "schema_version": 1, "symbol": symbol, "year": year, "points": hot,
-                "updated_at": iso_now(), "source": "Yahoo Finance via yfinance",
-            })
+            put_monthly_partition_if_changed(
+                client, bucket, hot_key, previous_documents.get(hot_key), symbol, year, hot,
+            )
             existing_keys.add(hot_key)
         if archived:
-            archive_document = {
-                "schema_version": 1, "symbol": symbol, "year": year, "points": archived,
-                "updated_at": iso_now(), "source": "Yahoo Finance via yfinance",
-            }
-            put_json_if_changed(client, bucket, archive_key, archive_document)
+            put_monthly_partition_if_changed(
+                client, bucket, archive_key, previous_documents.get(archive_key), symbol, year, archived,
+            )
             saved = read_json(client, bucket, archive_key)
             if not saved or {item.get("month") for item in saved.get("points", [])} != {item.get("month") for item in archived}:
                 raise RuntimeError(f"Monthly price archive read-back failed: {archive_key}")
