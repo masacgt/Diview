@@ -96,6 +96,7 @@ fun GoogleDvmBackupCard(
     var showLegacyExport by remember { mutableStateOf(false) }
     var pickerOpen by remember { mutableStateOf(false) }
     var restorePreview by remember { mutableStateOf<PortfolioRestorePreview?>(null) }
+    var applyingPreview by remember { mutableStateOf<PortfolioRestorePreview?>(null) }
     var hasRecovery by remember { mutableStateOf(false) }
     var showRecoveryConfirm by remember { mutableStateOf(false) }
     val authorizationClient = remember(context) { Identity.getAuthorizationClient(context) }
@@ -109,9 +110,13 @@ fun GoogleDvmBackupCard(
     val active = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
     fun clearUpload() { pendingUpload?.fill(0); pendingUpload = null }
     fun clearSecureRestore() { pendingSecureFile?.bytes?.fill(0); pendingSecureFile = null }
+    fun discardPreview() { restorePreview?.discardSensitivePayloads(); restorePreview = null }
     DisposableEffect(Unit) {
         active.set(true)
-        onDispose { active.set(false); clearUpload(); clearSecureRestore(); restorePreview = null }
+        onDispose {
+            active.set(false); clearUpload(); clearSecureRestore(); discardPreview()
+            applyingPreview?.discardSensitivePayloads(); applyingPreview = null
+        }
     }
 
     fun resetMessages() { status = null; error = null }
@@ -220,7 +225,7 @@ fun GoogleDvmBackupCard(
     val dvmFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         pickerOpen = false
         if (uris.isEmpty() || isWorking) return@rememberLauncherForActivityResult
-        resetMessages(); restorePreview = null; clearSecureRestore(); isWorking = true
+        resetMessages(); discardPreview(); clearSecureRestore(); isWorking = true
         scope.launch {
             var files = emptyList<SelectedBackupFile>()
             try {
@@ -241,7 +246,8 @@ fun GoogleDvmBackupCard(
                         }
                     }
                     try {
-                        restorePreview = latestPreview(previews, RestoreSource("旧形式：${files.joinToString(" / ") { it.name.displayBackupFileName() }}"))
+                        val plan = latestPreview(previews, RestoreSource("旧形式：${files.joinToString(" / ") { it.name.displayBackupFileName() }}"))
+                        if (active.get()) restorePreview = plan else plan.discardSensitivePayloads()
                     } finally {
                         // The VM owns its independent plan copy; erase the original raw plaintext bytes.
                         previews.forEach { it.payload.fill(0) }
@@ -264,8 +270,9 @@ fun GoogleDvmBackupCard(
                 val bundle = withContext(Dispatchers.IO) { DvmSecureBundleCodec.parseBundle(selected.bytes, passphrase) }
                 passphrase.fill('\u0000')
                 try {
-                    restorePreview = latestPreview(bundle.previews, RestoreSource("暗号化：${selected.name.displayBackupFileName()}",
+                    val plan = latestPreview(bundle.previews, RestoreSource("暗号化：${selected.name.displayBackupFileName()}",
                         backupDateText(bundle.createdAt), bundle.generationId))
+                    if (active.get()) restorePreview = plan else plan.discardSensitivePayloads()
                 } finally { bundle.previews.forEach { it.payload.fill(0) } }
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
@@ -277,8 +284,9 @@ fun GoogleDvmBackupCard(
     fun applyPreview(preview: PortfolioRestorePreview) {
         if (preview.fxConflicts > 0 || isWorking) return
         restorePreview = null
+        applyingPreview = preview
         isWorking = true; resetMessages()
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 latestApply(preview)
                 status = "復元内容を端末に保存しました。自動バックアップの状態は設定画面で確認してください。"
@@ -286,7 +294,11 @@ fun GoogleDvmBackupCard(
                 if (failure is CancellationException) throw failure
                 error = if (failure is StaleRestorePreviewException) "プレビュー後に現在のデータが変わりました。ファイルを再選択し、内容を確認してください。"
                 else "復元の保存完了を確認できませんでした。現在のデータと復元前のバックアップを確認してください。"
-            } finally { refreshRecovery(); isWorking = false }
+            } finally {
+                preview.discardSensitivePayloads()
+                applyingPreview = null
+                refreshRecovery(); isWorking = false
+            }
         }
     }
 
@@ -363,7 +375,7 @@ fun GoogleDvmBackupCard(
     if (showExportPassword) BackupPassphraseDialog(creating = true, onCancel = { showExportPassword = false }, onConfirm = ::makeSecureBackup)
     if (pendingSecureFile != null) BackupPassphraseDialog(creating = false, onCancel = ::clearSecureRestore, onConfirm = ::decryptSecureBackup)
     restorePreview?.let { preview ->
-        BackupRestorePreviewDialog(BackupRestorePresentation.from(preview), onCancel = { restorePreview = null }, onApply = { applyPreview(preview) })
+        BackupRestorePreviewDialog(BackupRestorePresentation.from(preview), onCancel = ::discardPreview, onApply = { applyPreview(preview) })
     }
     if (showRecoveryConfirm) AlertDialog(
         onDismissRequest = { showRecoveryConfirm = false }, title = { Text("復元前の状態に戻しますか？") },
