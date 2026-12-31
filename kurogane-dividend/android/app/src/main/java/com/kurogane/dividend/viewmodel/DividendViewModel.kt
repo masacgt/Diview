@@ -692,13 +692,6 @@ class DividendViewModel @JvmOverloads constructor(
         try {
             val document = financialSlots.withPermit { marketRepository.financialDocument(normalized) }
             if (document == null) {
-                // A rollover fetch returning no current document is not evidence that a
-                // previously confirmed historical aggregate was zero or deleted.
-                val prior = _financialData.value[normalized]
-                if (rolloverDue && prior != null && generation == dataGeneration.get()) {
-                    recordFetchOutcome(attemptKey, false)
-                    return prior
-                }
                 if (generation == dataGeneration.get()) {
                     marketPreferences.edit {
                         remove("financial_$normalized")

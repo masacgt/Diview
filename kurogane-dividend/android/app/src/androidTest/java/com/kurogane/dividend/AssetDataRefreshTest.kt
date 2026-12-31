@@ -52,6 +52,7 @@ class AssetDataRefreshTest {
     @Volatile private var omit7203FromMultiCodeSnapshot = false
     @Volatile private var failSecondNotificationPriceBatch = false
     @Volatile private var failFinancialCode: String? = null
+    @Volatile private var notFoundFinancialCode: String? = null
     @Volatile private var priceRunSuffix: String = ""
     private var startupProbeEntered: java.util.concurrent.CountDownLatch? = null
     private var releaseStartupProbe: java.util.concurrent.CountDownLatch? = null
@@ -88,6 +89,7 @@ class AssetDataRefreshTest {
                     if (failFinancialCode?.let { url.path == "/api/v1/financial-data/$it" } == true) {
                         throw IOException("test financial response unavailable")
                     }
+                    if (notFoundFinancialCode?.let { url.path == "/api/v1/financial-data/$it" } == true) return 404
                     if (url.path == "/api/v1/notification-prices" && failSecondNotificationPriceBatch
                         && requests.count { it == url.path } == 2) {
                         retryAfterHeader = "120"
@@ -593,6 +595,36 @@ class AssetDataRefreshTest {
         assertNotNull(runBlocking { vm.fetchFinancialData("7203") })
         assertEquals(2, requests.count { it == path })
         assertFalse(prefs.contains("financial_fetch_failure_7203"))
+    }
+
+    @Test fun yearRolloverAuthoritativeMissingDocumentClearsOnlyFinancialCache() {
+        val realNow = System.currentTimeMillis()
+        seedStartupRefreshFixture(realNow, PriceRefreshPolicy.japanDate(realNow))
+        val midnight = java.time.Instant.parse("2028-12-31T15:00:00Z").toEpochMilli()
+        val old = """{"security":{"code":"7203"},"dividends":{"history_basis":"calendar_year_observed_distributions",
+          "records":[{"calendar_year":2027,"calendar_year_distribution_per_share":20,
+          "field_units":{"calendar_year_distribution_per_share":"jpy_per_share"}}]}}"""
+        prefs.edit().putString("financial_7203", old)
+            .putString("financial_date_7203", "2028-12-31")
+            .putString("financial_fetch_attempt_jst_7203", "2028-12-31")
+            .putLong("financial_fetch_attempt_at_7203", midnight - 1).commit()
+        notFoundFinancialCode = "7203"
+        val vm = model(refreshOnStart = true, financialClock = { midnight })
+        val holdings = vm.holdings.value.map { it.id to it.shares }
+        val edit = DividendHistoryOverride(2027, 2500.0, 21.0, true, true)
+        lateinit var check: kotlinx.coroutines.Job
+        compose.runOnIdle {
+            vm.saveDividendHistoryOverrides("7203", setOf(2027), listOf(edit))
+            vm.setForegroundPriceActive(true)
+            check = vm.refreshForegroundFinancialYear()
+        }
+        runBlocking { check.join() }
+        assertEquals(1, requests.count { it == "/api/v1/financial-data/7203" })
+        assertFalse(prefs.contains("financial_7203"))
+        assertFalse(prefs.contains("financial_date_7203"))
+        assertNull(vm.financialData.value["7203"])
+        assertEquals(holdings, vm.holdings.value.map { it.id to it.shares })
+        assertEquals(listOf(edit), vm.dividendHistoryOverrides.value["7203"])
     }
 
     @Test fun sameDayStartupMigratesStaleFinancialPayloadOnlyOncePerSecurity() {
