@@ -174,6 +174,91 @@ class PendingDeviceOperationsTest {
         persisted.filter { it.code != code }.forEach { assertEquals(original.getValue(it.code), it) }
     }
 
+    @Test fun mixedAccountSellingNisaKeepsTaxableSharesAndRejectsInvalidInput() = mixedAccountEdit("特定口座", 0, 100)
+
+    @Test fun mixedAccountSellingTaxableKeepsNisaShares() = mixedAccountEdit("NISA", 100, 0)
+
+    @Test fun mixedAccountAddingNisaRequiresNewConfirmationAndCancelDoesNotChangeHolding() = mixedAccountEdit("複数口座", 200, 100)
+
+    private fun mixedAccountEdit(legacyLabel: String, newNisa: Int, newTaxable: Int) {
+        val code = "7203"
+        val store = LocalImportStore(app)
+        store.saveHoldings(requireNotNull(store.loadHoldings()).map {
+            if (it.code == code) it.copy(shares = 200, taxFreeShares = 100, accountType = legacyLabel) else it
+        })
+        val override = com.kurogane.dividend.data.DividendHistoryOverride(2023, 3100.0, 82.5, true, true)
+        store.saveDividendHistoryOverrides(mapOf(code to listOf(override)))
+        val vm = model()
+        val original = vm.holdings.value.associateBy { it.code }
+        val chosen = mutableStateOf<String?>(null)
+        compose.setContent { KuroganeDividendTheme {
+            val holdings by vm.holdings.collectAsState()
+            AssetManagementScreen(vm, onOpenHoldingRegistration = { chosen.value = it })
+            AddHoldingSheet(visible = chosen.value != null, prefilledCode = chosen.value.orEmpty(),
+                onDismiss = { chosen.value = null }, existingHoldings = holdings,
+                onSearchSecurities = { emptyList() }, onResolveSecurity = { null },
+                onRegisterCollective = { enteredCode, allocations, replaceExisting ->
+                    assertEquals(code, enteredCode)
+                    assertTrue(replaceExisting)
+                    vm.registerResolvedAllocations(enteredCode, allocations, null, replaceExisting)
+                        .also { if (it) chosen.value = null }
+                })
+        } }
+        fun openEditor() {
+            val list = compose.onNodeWithTag("asset_management_list")
+            val tileMatcher = hasText(app.getString(R.string.csv_import_label_5)) and hasText("200株") and hasClickAction()
+            list.performScrollToNode(tileMatcher)
+            val tile = compose.onNode(tileMatcher).performScrollTo()
+            val fab = compose.onNodeWithContentDescription(app.getString(R.string.asset_management_add_asset))
+            val extraScroll = tile.getUnclippedBoundsInRoot().bottom - fab.getUnclippedBoundsInRoot().top + 8.dp
+            if (extraScroll > 0.dp) list.performSemanticsAction(SemanticsActions.ScrollBy) {
+                it(0f, with(compose.density) { extraScroll.toPx() })
+            }
+            tile.assertIsDisplayed().performTouchInput { click() }
+            compose.waitUntil(10_000) { chosen.value == code }
+        }
+        fun quantity(account: String) = compose.onNodeWithContentDescription(
+            app.getString(R.string.account_input_label, account, app.getString(R.string.add_holding_text_12))
+        ).performScrollTo()
+        fun nisa() = quantity("新NISA 成長投資枠")
+        fun taxable() = quantity("特定口座 (源泉徴収あり)")
+        fun confirm() = compose.onNodeWithText("口座別の保有数量を確認しました（非課税・課税の内訳）").performScrollTo()
+        fun save() = compose.onNodeWithText(app.getString(R.string.add_holding_label_2)).performScrollTo()
+        openEditor()
+        nisa().assertTextEquals("100")
+        taxable().assertTextEquals("100")
+        save().assertIsNotEnabled()
+        nisa().performTextReplacement("999")
+        compose.onNodeWithText(app.getString(R.string.cancel)).performScrollTo().performClick()
+        compose.waitUntil(10_000) { chosen.value == null }
+        assertEquals(200, store.loadHoldings()!!.single { it.code == code }.shares)
+        assertEquals(100, store.loadHoldings()!!.single { it.code == code }.effectiveTaxFreeShares)
+        openEditor()
+        nisa().assertTextEquals("100")
+        taxable().assertTextEquals("100")
+        confirm().performClick()
+        save().assertIsEnabled()
+        nisa().performTextReplacement("2147483648")
+        confirm().performClick()
+        save().assertIsNotEnabled()
+        nisa().performTextReplacement(newNisa.toString())
+        taxable().performTextReplacement(newTaxable.toString())
+        save().assertIsNotEnabled()
+        confirm().performClick()
+        save().assertIsEnabled().performClick()
+        compose.waitUntil(10_000) { chosen.value == null }
+        val restored = model().holdings.value
+        val edited = restored.single { it.code == code }
+        assertEquals(original.size, restored.size)
+        assertEquals(original.getValue(code).id, edited.id)
+        assertEquals(newNisa + newTaxable, edited.shares)
+        assertEquals(newNisa, edited.effectiveTaxFreeShares)
+        assertEquals(edited.dps * (newNisa + newTaxable * (1.0 - com.kurogane.dividend.model.DividendTax.JAPAN_RATE)),
+            edited.getEffectiveAnnualDividend("net"), 0.001)
+        restored.filter { it.code != code }.forEach { assertEquals(original.getValue(it.code), it) }
+        assertEquals(listOf(override), store.loadDividendHistoryOverrides().getValue(code))
+    }
+
     @Test fun stockAnalysisInfoOpensClosesAndCanBeReopened() {
         val vm = model()
         val button = hasContentDescription(app.getString(R.string.stock_detail_indicator_evaluation_info_content_description))

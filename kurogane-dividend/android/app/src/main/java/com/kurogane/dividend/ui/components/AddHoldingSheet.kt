@@ -5,6 +5,7 @@ import com.kurogane.dividend.R
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -19,6 +20,7 @@ import com.kurogane.dividend.ui.networkErrorMessage
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -39,6 +41,7 @@ import com.kurogane.dividend.data.runCatchingCancellable
 import com.kurogane.dividend.model.DividendTax
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.Holding
+import com.kurogane.dividend.model.accountQuantityPrefill
 import com.kurogane.dividend.model.PortfolioMath
 import com.kurogane.dividend.model.formatAcquisitionPriceInput
 import com.kurogane.dividend.model.normalizeAcquisitionPriceInput
@@ -174,25 +177,16 @@ fun AddHoldingSheet(
     }
     val existingHolding = existingHoldings.firstOrNull { it.code.equals(stockCodeInput.trim(), ignoreCase = true) }
 
+    val quantityPrefill = existingHolding?.accountQuantityPrefill()
+    var confirmedAccountQuantities by remember(existingHolding?.id, existingHolding?.shares, existingHolding?.effectiveTaxFreeShares) { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(prefilledCode, existingHolding?.id) {
-        val holding = existingHoldings.firstOrNull { it.code.equals(prefilledCode.trim(), ignoreCase = true) }
-            ?: existingHolding
-            ?: return@LaunchedEffect
-        val sharesByAccount = when {
-            holding.accountType.contains("つみたて") || holding.accountType.contains("積立") -> listOf(0, holding.shares, 0, 0)
-            holding.accountType.contains("特定") -> listOf(0, 0, holding.shares, 0)
-            holding.accountType.contains("一般") -> listOf(0, 0, 0, holding.shares)
-            holding.accountType.contains("複数") -> {
-                val taxFree = holding.effectiveTaxFreeShares
-                listOf(taxFree, 0, (holding.shares - taxFree).coerceAtLeast(0), 0)
-            }
-            PortfolioMath.isTaxFree(holding.accountType) -> listOf(holding.shares, 0, 0, 0)
-            else -> listOf(0, 0, holding.shares, 0)
-        }
-        nisaShares = sharesByAccount[0].toString()
-        tsumitateShares = sharesByAccount[1].toString()
-        tokuteiShares = sharesByAccount[2].toString()
-        generalShares = sharesByAccount[3].toString()
+        val holding = existingHolding ?: return@LaunchedEffect
+        val quantities = holding.accountQuantityPrefill()
+        nisaShares = quantities.growth.toString()
+        tsumitateShares = quantities.accumulation.toString()
+        tokuteiShares = quantities.designated.toString()
+        generalShares = quantities.general.toString()
+        confirmedAccountQuantities = null
         val acquisitionPrice = formatAcquisitionPriceInput(holding.acqPrice)
         nisaPrice = acquisitionPrice
         tsumitatePrice = acquisitionPrice
@@ -292,7 +286,9 @@ fun AddHoldingSheet(
     // Summary Box metrics
     val totalSharesLong = listOf(nShares, tShares, tkShares, gShares).sumOf { it.toLong() }
     val totalShares = totalSharesLong.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    val currentAccountInputs = listOf(nisaShares, tsumitateShares, tokuteiShares, generalShares)
     val inputValid = totalSharesLong in 1..Int.MAX_VALUE.toLong() &&
+        (quantityPrefill?.requiresConfirmation != true || confirmedAccountQuantities == currentAccountInputs) &&
         listOf(nisaShares, tsumitateShares, tokuteiShares, generalShares).all { (it.toIntOrNull() ?: -1) >= 0 } &&
         listOf(nShares to nisaPrice, tShares to tsumitatePrice, tkShares to tokuteiPrice, gShares to generalPrice)
             .all { (quantity, value) -> quantity == 0 || value.toDoubleOrNull()?.let(PortfolioMath::validMoney) == true }
@@ -599,7 +595,7 @@ fun AddHoldingSheet(
                         fontWeight = FontWeight.Bold,
                         fontSize = AppTextSize.caption
                     )
-                    if (holding.accountType.contains("複数")) {
+                    if (quantityPrefill?.requiresConfirmation == true) {
                         Text(
                             stringResource(R.string.add_holding_text_26),
                             color = OnSurfaceVariant,
@@ -784,6 +780,16 @@ fun AddHoldingSheet(
                 }
             }
 
+            if (quantityPrefill?.requiresConfirmation == true) {
+                val confirmed = confirmedAccountQuantities == currentAccountInputs
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .toggleable(value = confirmed, role = Role.Checkbox,
+                        onValueChange = { confirmedAccountQuantities = if (it) currentAccountInputs else null })) {
+                    Checkbox(checked = confirmed, onCheckedChange = null)
+                    Text("口座別の保有数量を確認しました（非課税・課税の内訳）", color = OnSurface, fontSize = AppTextSize.body,
+                        modifier = Modifier.weight(1f))
+                }
+            }
             Spacer(modifier = Modifier.height(8.dp))
 
             // Footer actions sit side by side like the allocation summary cards.

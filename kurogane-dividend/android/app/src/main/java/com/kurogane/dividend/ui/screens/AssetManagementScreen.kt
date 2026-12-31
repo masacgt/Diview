@@ -1393,13 +1393,18 @@ fun AssetManagementScreen(
                 Button(
                     onClick = {
                         if (stockCode.isNotEmpty() && shareCount.isNotEmpty() && acqPrice.isNotEmpty()) {
-                            val shares = shareCount.toIntOrNull() ?: 100
-                            val price = acqPrice.toDoubleOrNull() ?: 2500.0
-                            viewModel.updateHolding(stockCode, shares, price)
-                            showAddAssetModal = false
-                            stockCode = ""
-                            shareCount = ""
-                            acqPrice = ""
+                            val shares = shareCount.toIntOrNull()
+                            val price = acqPrice.toDoubleOrNull()
+                            if (shares != null && price != null && viewModel.updateHolding(stockCode, shares, price)) {
+                                showAddAssetModal = false
+                                stockCode = ""
+                                shareCount = ""
+                                acqPrice = ""
+                            } else if (shares != null && price != null) {
+                                // The legacy editor cannot allocate mixed accounts. Use the account editor instead.
+                                showAddAssetModal = false
+                                onOpenHoldingRegistration(stockCode)
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = NeonGreen),

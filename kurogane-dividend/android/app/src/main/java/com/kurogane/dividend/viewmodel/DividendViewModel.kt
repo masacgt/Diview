@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.core.content.edit
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
+import com.kurogane.dividend.model.taxFreeSharesAfterQuantityEdit
 import com.kurogane.dividend.model.MonthlyDividend
 import com.kurogane.dividend.model.RoadmapStep
 import com.kurogane.dividend.model.StepStatus
@@ -2576,16 +2577,19 @@ class DividendViewModel @JvmOverloads constructor(
         code: String,
         shares: Int,
         acqPrice: Double,
-        currentPrice: Double? = null
+        currentPrice: Double? = null,
+        taxFreeShares: Int? = null,
+        expectedQuantity: Pair<Int, Int>? = null
     ): Boolean {
         if (!restoration.isCompleted || holdingsLoadFailed) return false
         if (shares < 0 || !PortfolioMath.validMoney(acqPrice) ||
             (currentPrice != null && !PortfolioMath.validMoney(currentPrice))) return false
-        val existing = _holdings.value.firstOrNull { it.code.equals(code, true) } ?: return false
+        val existing = _holdings.value.singleOrNull { it.code.equals(code, true) } ?: return false
         if (!PortfolioMath.hasValidMoneyBasis(existing.category, existing.currency)) return false
+        if (expectedQuantity != null && expectedQuantity != (existing.shares to existing.effectiveTaxFreeShares)) return false
+        val free = existing.taxFreeSharesAfterQuantityEdit(shares, taxFreeShares) ?: return false
         updatePortfolio(_holdings.value.map { holding ->
-            if (!holding.code.equals(code, true)) holding else {
-                val free = if (holding.shares > 0) (shares.toDouble() * holding.effectiveTaxFreeShares / holding.shares).toInt() else 0
+            if (holding.id != existing.id) holding else {
                 holding.copy(shares = shares, acqPrice = acqPrice, price = currentPrice ?: holding.price,
                     taxFreeShares = free
                 ).refreshPayout()
