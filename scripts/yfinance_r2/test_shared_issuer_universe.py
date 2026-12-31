@@ -138,7 +138,7 @@ class SharedIssuerUniverseTests(unittest.TestCase):
 
 
 class ListingMasterTests(unittest.TestCase):
-    def test_missing_quote_is_active_and_removed_is_inactive_without_changing_denominator(self):
+    def test_missing_quote_is_active_and_source_absence_unknown_without_changing_denominator(self):
         import sync_v2
         from datetime import date
         from unittest.mock import Mock
@@ -158,7 +158,7 @@ class ListingMasterTests(unittest.TestCase):
         self.assertEqual(by_code["5555"]["quote_status"], "unavailable")
         self.assertEqual(by_code["5555"]["name"], "Current name")
         self.assertEqual(by_code["130A"]["listing_status"], "active")
-        self.assertEqual(by_code["4444"]["listing_status"], "inactive")
+        self.assertEqual(by_code["4444"]["listing_status"], "unknown")
         self.assertEqual(by_code["4444"]["listing_checked_at"], "2026-12-29T00:00:00Z")
 
 
@@ -172,9 +172,9 @@ class IdentityReuseTests(unittest.TestCase):
         self.assertEqual(conflict["identity_status"], "review_required")
         self.assertEqual(conflict["known_edinet_code"], "E00001")
         self.assertEqual(security_identity({**conflict, "status": "active"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
-        self.assertEqual(security_identity({"status": "inactive"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
-        self.assertEqual(security_identity({**previous, "status": "inactive"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
-        self.assertEqual(security_identity({**previous, "status": "inactive"}, {"isin": "JP3633400001"})["identity_status"], "verified")
+        self.assertEqual(security_identity({"status": "inactive", "delisting_confirmed": True}, {"edinet_code": "E00001"})["identity_status"], "review_required")
+        self.assertEqual(security_identity({**previous, "status": "inactive", "delisting_confirmed": True}, {"edinet_code": "E00001"})["identity_status"], "review_required")
+        self.assertEqual(security_identity({**previous, "status": "inactive", "delisting_confirmed": True}, {"isin": "JP3633400001"})["identity_status"], "verified")
         self.assertEqual(security_identity({"status": "active"}, {"edinet_code": "E00001"})["identity_status"], "unverified")
 
     def test_isin_checksum_and_irbank_sticky_conflict(self):

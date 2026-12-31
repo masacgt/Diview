@@ -775,9 +775,12 @@ async function readCatalogGeneration(env, generation) {
     && Array.isArray(document.items) ? document : null;
 }
 
-function identityReviewCodes(manifestOrCatalog) {
-  const rows = manifestOrCatalog?.value?.identity_review_codes ?? manifestOrCatalog?.identity_review_codes;
-  if (rows == null) return new Set();
+function identityReviewCodes(manifestOrCatalog, includePending = true) {
+  const doc = manifestOrCatalog?.value ?? manifestOrCatalog;
+  const primary = doc?.identity_review_codes ?? [];
+  const pending = includePending ? (doc?.identity_pending_codes ?? []) : [];
+  if (!Array.isArray(primary) || !Array.isArray(pending)) throw new Error('invalid identity review manifest field');
+  const rows = [...primary, ...pending];
   if (!Array.isArray(rows) || rows.some(code => typeof code !== 'string' || yfinanceV2Code(code) !== code)) {
     throw new Error('invalid identity review manifest field');
   }
@@ -868,7 +871,8 @@ async function readV2Catalog(env, requestedGeneration = '', knownManifest = unde
   for (const code of identityReviewCodes(catalog)) blocked.add(code);
   return {
     ...catalog,
-    identity_review_codes: [...blocked],
+    identity_review_codes: [...new Set([...identityReviewCodes(manifest, false), ...identityReviewCodes(catalog, false)])],
+    identity_pending_codes: manifest?.value?.identity_pending_codes ?? catalog.identity_pending_codes ?? [],
     identity_review_revision: manifest?.value?.identity_review_revision || null,
     [COMMITTED_CATALOG]: Boolean(manifest),
     items: catalog.items.filter(row => !blocked.has(row.code)).map(raw => {
@@ -2876,7 +2880,7 @@ export default {
           }
           return { generation, market_data_date: generation.slice(0, 10), last_completed_at: publishedAt,
             ...(revision ? { identity_review_revision: revision,
-              identity_review_codes: [...identityReviewCodes(manifest)] } : {}) };
+              identity_review_codes: [...identityReviewCodes(manifest, false)] } : {}) };
         },
         readSecurity: async (_requestEnv, code) => {
           if (publicationMode === 'committed') {
@@ -3739,11 +3743,12 @@ export default {
       if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
       const master = listingMasterMap(catalog);
       let listing = master?.get(code);
-      if (identityReviewCodes(catalog).has(code)) listing = { ...listing, identity_status: 'review_required' };
+      if (identityReviewCodes(catalog, false).has(code)) listing = { ...listing, identity_status: 'review_required' };
+      else if (identityReviewCodes(catalog).has(code)) listing = { ...listing, identity_status: 'pending' };
       const item = (catalog.items || []).find(row => String(row.code || '').toUpperCase() === code);
       const irbankCatalog = item || listing ? null : await readV2Json(env, 'market/irbank/v1/catalog.json');
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === code);
-      if (!item || listing?.identity_status === 'review_required' || (master && listing?.listing_status !== 'active')) {
+      if (!item || ['review_required', 'pending'].includes(listing?.identity_status) || (master && (!listing || listing.listing_status === 'inactive'))) {
         const name = String(listing?.name || irbankMaster?.name || item?.name || (listing?.identity_status === 'review_required' ? code : '')).trim();
         if (!name) return json({ error: 'not_found' }, 404);
         return json({

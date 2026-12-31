@@ -198,6 +198,9 @@ class PriorityBudget:
     def used(self) -> int:
         return self.parent.used - self.start_used
 
+    def observe_daily_headers(self, headers: Any) -> None:
+        self.parent.observe_daily_headers(headers)
+
     def consume(self, url: str) -> None:
         if not self.remaining:
             raise refresh.RequestBudgetExceeded("IRBANK priority allowance reached")
@@ -430,6 +433,11 @@ def main() -> int:
         existing = json.loads(args.input.read_text(encoding="utf-8"))
     if not isinstance(existing, dict) or not isinstance(existing.get("items"), dict):
         raise ValueError("Issuer dividend index does not contain items{}")
+    if args.shared_universe_json and not args.forecast_codes.strip():
+        prior_run = parse_time((existing.get("batch_sync") or {}).get("last_run_at"))
+        if prior_run is not None and prior_run.astimezone(JST).date() == datetime.now(JST).date():
+            print("IRBANK regular dividend batch already completed this JST day; skipping duplicate rerun.")
+            return 0
 
     items = {
         str(code).upper(): dict(item)
@@ -453,7 +461,8 @@ def main() -> int:
     except (TypeError, ValueError):
         raise ValueError("IRBANK usage response has no valid remaining request count")
     # Count every usage lookup attempt, even if IRBANK treats it as free.
-    budget_limit = min(args.max_api_requests, quota_remaining)
+    budget_limit = min(args.max_api_requests, quota_remaining,
+                       usage_budget.provider_limit if usage_budget.provider_limit is not None else args.max_api_requests)
     budget = refresh.RequestBudget(budget_limit, used=max(1, usage_budget.used))
 
     generated_at = existing.get("generated_at")

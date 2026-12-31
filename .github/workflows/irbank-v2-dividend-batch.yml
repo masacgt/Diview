@@ -31,7 +31,6 @@ jobs:
             scripts/irbank_r2/refresh_yfinance_universe.py
             scripts/irbank_r2/requirements.txt
             scripts/yfinance_r2/irbank_universe.py
-            scripts/yfinance_r2/jpx_etf_universe.py
             scripts/yfinance_r2/jpx_reit_universe.py
             scripts/yfinance_r2/financial_revision.py
           sparse-checkout-cone-mode: false
@@ -42,10 +41,10 @@ jobs:
           cache-dependency-path: scripts/irbank_r2/requirements.txt
       - name: Install R2 client
         run: python -m pip install -r scripts/irbank_r2/requirements.txt
-      - name: Refresh the IRBANK universe snapshot when seven days old
+      - name: Refresh the IRBANK Free operational master once per JST business day
         id: refresh-yfinance-universe
         continue-on-error: true
-        run: set -o pipefail; python scripts/irbank_r2/refresh_yfinance_universe.py --max-api-requests 200 --refresh-days 7 --output irbank-yfinance-universe.json 2>&1 | tee irbank-yfinance-universe-refresh.log
+        run: set -o pipefail; python scripts/irbank_r2/refresh_yfinance_universe.py --max-api-requests 200 --refresh-days 1 --output irbank-yfinance-universe.json 2>&1 | tee irbank-yfinance-universe-refresh.log
         shell: bash
         env:
           IRBANK_API_KEY: ${{ secrets.IRBANK_API_KEY }}

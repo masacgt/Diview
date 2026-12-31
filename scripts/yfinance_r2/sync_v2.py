@@ -4081,7 +4081,7 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
     items: list[dict[str, Any]] = []
     for security in universe:
         code = security["security_code_display"]
-        if security.get("identity_status") == "review_required":
+        if security.get("identity_status") == "review_required" or security.get("identity_pending"):
             continue
         old_item = old_items.get(code)
         item = processed_items.get(code)
@@ -4200,7 +4200,8 @@ def security_identity(previous: dict[str, Any], current: dict[str, Any]) -> dict
     # cannot prove that this is the same tradable security. Require matching ISIN.
     same_security_after_gap = bool(previous_isin and previous_isin == new_isin)
     blocked = (previous.get("identity_status") == "review_required" or differs
-               or (previous.get("status") == "inactive" and not same_security_after_gap))
+               or (previous.get("status") == "inactive" and previous.get("delisting_confirmed") is True
+                   and not same_security_after_gap))
     return {
         "identity_status": "review_required" if blocked else "verified" if matches else "unverified",
         "known_edinet_code": previous_edinet or new_edinet,
@@ -4228,21 +4229,26 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
             "jpx_source_url": entry.get("jpx_source_url") or previous.get("jpx_source_url"),
             "jpx_reit_listing_date": entry.get("jpx_reit_listing_date") or previous.get("jpx_reit_listing_date"),
             "jpx_reit_source_url": entry.get("jpx_reit_source_url") or previous.get("jpx_reit_source_url"),
-            "status": "active",
+            "status": entry.get("listing_status", "active"),
+            "delisting_confirmed": entry.get("listing_status") == "inactive" and entry.get("collection_eligible") is False,
+            "identity_pending": entry.get("identity_pending", False),
             "name": entry.get("name") or previous.get("name"),
             **security_identity(previous, entry),
             **({"identity_status": "review_required"} if entry.get("identity_status") == "review_required" else {}),
-            "listing_checked_at": source_fetched_at,
+            "listing_checked_at": (entry.get("detail_verified_at") if entry.get("listing_status") == "inactive" else None)
+                                  or entry.get("listing_checked_at") or source_fetched_at,
             "first_seen": previous.get("first_seen") or session_date.isoformat(),
-            "last_seen": session_date.isoformat(),
+            "last_seen": session_date.isoformat() if entry.get("irbank_present", True)
+                         else previous.get("last_seen"),
             "industry_source": "android_asset_master",
             "irbank_source_code": entry.get("irbank_source_code") or code,
         })
     current_codes = {row["code"] for row in rows}
     for code, previous in old_by_code.items():
         if code not in current_codes:
-            rows.append({**previous, "status": "inactive", "listing_checked_at": source_fetched_at,
-                         "inactive_since": previous.get("inactive_since") or session_date.isoformat()})
+            # Absence from a source list alone is never confirmed delisting.
+            rows.append({**previous, "status": "inactive" if previous.get("status") == "inactive" and previous.get("delisting_confirmed") is True else "unknown",
+                         "listing_checked_at": source_fetched_at})
     rows.sort(key=lambda row: row["code"])
     return rows
 
@@ -4268,7 +4274,8 @@ def attach_listing_master(catalog: dict[str, Any], universe_rows: list[dict[str,
             "listing_source": source,
             "edinet_code": row.get("edinet_code"),
             "isin": row.get("isin"),
-            "identity_status": row.get("identity_status", "unverified"),
+            "identity_status": "pending" if row.get("identity_pending") and row.get("identity_status") != "review_required"
+                              else row.get("identity_status", "unverified"),
             "security_type": row.get("security_type"),
             "quote_status": "available" if quote.get("price") is not None else "unavailable",
         })
@@ -4276,6 +4283,8 @@ def attach_listing_master(catalog: dict[str, Any], universe_rows: list[dict[str,
     catalog["listing_master"] = master
     catalog["identity_review_codes"] = sorted(row["code"] for row in master
                                                if row["identity_status"] == "review_required")
+    catalog["identity_pending_codes"] = sorted(row["code"] for row in master
+                                                if row["identity_status"] == "pending")
 
 
 def publication_exit_code(failures: dict[str, str], unavailable: set[str]) -> int:
@@ -4316,7 +4325,10 @@ def run(
             f"IRBANK universe snapshot is missing from R2: {IRBANK_UNIVERSE_R2_KEY}; "
             "run the IRBANK universe refresh workflow before daily sync"
         )
-    fetched = validate_snapshot(universe_snapshot)
+    all_fetched = validate_snapshot(universe_snapshot)
+    fetched = [row for row in all_fetched if row.get("collection_eligible", True)]
+    confirmed_delisted_codes = {row["security_code_display"] for row in all_fetched
+                                if row.get("collection_eligible") is False}
     universe_source = str(universe_snapshot["source"])
     universe_fetched_at = str(universe_snapshot["fetched_at"])
     universe_code_sha256 = str(universe_snapshot["security_code_sha256"])
@@ -4428,19 +4440,26 @@ def run(
             security["identity_status"] = "review_required"
     identity_review_codes = {row["security_code_display"] for row in fetched
                              if row.get("identity_status") == "review_required"}
+    identity_pending_codes = {row["security_code_display"] for row in fetched if row.get("identity_pending")}
+
     # Keep an existing committed generation visible for healthy codes, but
     # quarantine a proven identity conflict immediately even if later quote coverage fails.
-    if isinstance(prior_manifest, dict) and identity_review_codes:
+    if isinstance(prior_manifest, dict):
         prior_blocked = set(prior_manifest.get("identity_review_codes", []))
         known_blocked = sorted(prior_blocked | identity_review_codes)
-        if set(known_blocked) != prior_blocked:
+        old_pending = set(prior_manifest.get("identity_pending_codes", []))
+        # Pending evidence may resolve later; do not turn absence into a sticky conflict.
+        if set(known_blocked) != prior_blocked or identity_pending_codes != old_pending:
             if read_json(client, bucket, manifest_key) != prior_manifest:
                 raise RuntimeError("Catalog manifest changed before issuer quarantine")
+            pending = sorted(identity_pending_codes)
             prior_manifest = {**prior_manifest, "identity_review_codes": known_blocked,
-                              "identity_review_revision": hashlib.sha256("\n".join(known_blocked).encode()).hexdigest()}
+                              "identity_pending_codes": pending,
+                              "identity_review_revision": hashlib.sha256(("\n".join(known_blocked)
+                                  + "|pending|" + "\n".join(pending)).encode()).hexdigest()}
             put_json_if_changed(client, bucket, manifest_key, prior_manifest)
     securities = [row["security_code_display"] for row in fetched
-                  if row["security_code_display"] not in identity_review_codes]
+                  if row["security_code_display"] not in identity_review_codes | identity_pending_codes]
     security_by_code = {row["security_code_display"]: row for row in fetched}
     results: dict[str, dict[str, Any]] = {}
     failures: dict[str, str] = {}
@@ -4649,7 +4668,7 @@ def run(
     phase_seconds["security_collection"] = round(collection_ended - phase_started, 3)
     collection_activity = r2_metrics.activity.snapshot(phase_started, collection_ended)
     phase_started = time.perf_counter()
-    universe_rows = active_universe(client, bucket, fetched, session_date, universe_fetched_at)
+    universe_rows = active_universe(client, bucket, all_fetched, session_date, universe_fetched_at)
     for row in universe_rows:
         code = row["code"]
         if row["status"] != "active":
@@ -4675,7 +4694,8 @@ def run(
         processed_items=processed_items, failures=failures,
     )
     try:
-        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched), identity_review_codes)
+        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched),
+                                    identity_review_codes | identity_pending_codes | confirmed_delisted_codes)
     except RuntimeError as exc:
         save_run_metrics("rejected_coverage", rejection=str(exc))
         raise
@@ -4773,7 +4793,8 @@ def run(
     put_json_if_changed(client, bucket, manifest_key, {
         "schema_version": 1, "active_generation": generation,
         "identity_review_codes": review_codes,
-        "identity_review_revision": hashlib.sha256("\n".join(review_codes).encode()).hexdigest(),
+        "identity_pending_codes": sorted(identity_pending_codes),
+        "identity_review_revision": hashlib.sha256(("\n".join(review_codes) + "|pending|" + "\n".join(sorted(identity_pending_codes))).encode()).hexdigest(),
         "previous_active_generations": list(dict.fromkeys(previous_active))[:8],
         "generated_at": iso_now(), "source": "Yahoo Finance via yfinance",
         "yfinance_version": yf.__version__,

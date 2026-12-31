@@ -61,16 +61,37 @@ class RequestBudget:
     def __init__(self, limit: int, *, used: int = 0):
         self.limit = max(0, limit)
         self.used = max(0, used)
+        self.provider_limit: int | None = None
         self._lock = threading.Lock()
 
     @property
     def remaining(self) -> int:
         with self._lock:
-            return max(0, self.limit - self.used)
+            limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
+            return max(0, limit - self.used)
+
+    def observe_daily_headers(self, headers: Any) -> None:
+        """IRBANK API+MCP shared daily quota; never interpret minute-limit headers."""
+        if headers is None:
+            return
+        try:
+            daily_limit = int(headers.get("X-RateLimit-Daily-Limit"))
+            remaining = int(headers.get("X-RateLimit-Daily-Remaining"))
+            reset = int(headers.get("X-RateLimit-Daily-Reset"))
+        except (AttributeError, TypeError, ValueError):
+            return
+        # Missing/invalid headers leave the prechecked /usage budget intact.
+        # A response from a prior day must never expand our local limit.
+        if not (0 <= remaining <= daily_limit and daily_limit > 0 and reset >= int(time.time()) - 60):
+            return
+        with self._lock:
+            observed = self.used + remaining
+            self.provider_limit = observed if self.provider_limit is None else min(self.provider_limit, observed)
 
     def consume(self, url: str) -> None:
         with self._lock:
-            if self.used >= self.limit:
+            limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
+            if self.used >= limit:
                 raise RequestBudgetExceeded(
                     f"IRBANK daily request limit reached before {url.split('?')[0]}"
                 )
@@ -106,11 +127,15 @@ def request_json(url: str, token: str | None = None, *, attempts: int = 5,
         request = Request(url, headers=headers)
         try:
             with urlopen(request, timeout=30) as response:
+                if token and budget and hasattr(budget, "observe_daily_headers"):
+                    budget.observe_daily_headers(getattr(response, "headers", None))
                 parsed = json.loads(response.read())
             if not isinstance(parsed, dict):
                 raise ValueError(f"Expected a JSON object from {url.split('?')[0]}")
             return parsed
         except HTTPError as error:
+            if token and budget and hasattr(budget, "observe_daily_headers"):
+                budget.observe_daily_headers(getattr(error, "headers", None))
             if error.code == 404:
                 raise ApiFailure(404, url) from error
             if error.code not in {408, 425, 429, 500, 502, 503, 504} or attempt + 1 >= attempts:

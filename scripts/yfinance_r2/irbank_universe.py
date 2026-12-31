@@ -1,4 +1,4 @@
-"""Shared R2 contract for the weekly IRBANK + JPX ETF/REIT universe."""
+"""Shared R2 security source snapshot; v3 is IRBANK Free API-only operational membership."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ JPX_ETF_SOURCE_URL = "https://www.jpx.co.jp/english/equities/products/etfs/issue
 SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
 MIN_SECURITY_COUNT = 3500
 ISSUER_METADATA_VERSION = 1
+IRBANK_DAILY_SCHEMA = 3
 EDINET_CODE_RE = re.compile(r"^[EG]\d{5}$")
 ISSUER_FIELDS = ("edinet_code", "isin", "name", "market", "industry")
 
@@ -184,7 +185,7 @@ def validate_snapshot(
     if not isinstance(snapshot, dict):
         raise ValueError("IRBANK universe snapshot is missing or is not an object")
     schema_version = snapshot.get("schema_version")
-    if schema_version not in ({1, 2} if allow_legacy else {2}) or snapshot.get("source") != IRBANK_UNIVERSE_SOURCE:
+    if schema_version not in ({1, 2, 3} if allow_legacy else {2, 3}) or snapshot.get("source") != IRBANK_UNIVERSE_SOURCE:
         raise ValueError("IRBANK universe snapshot has an unsupported schema or source")
     if schema_version == 2:
         supplemental = snapshot.get("supplemental_sources")
@@ -224,7 +225,9 @@ def validate_snapshot(
             raise ValueError(f"IRBANK universe snapshot contains an invalid source code: {code}")
         if display_code(source_code) != code:
             raise ValueError(f"IRBANK source code does not match its display code: {code}")
-        normalized = {"security_code_display": code, "irbank_source_code": source_code}
+        normalized = {"security_code_display": code}
+        if schema_version != IRBANK_DAILY_SCHEMA or row.get("irbank_source_code"):
+            normalized["irbank_source_code"] = source_code
         security_type = row.get("security_type")
         product_category = row.get("jquants_product_category")
         if security_type is not None:
@@ -248,7 +251,34 @@ def validate_snapshot(
                 raise ValueError(f"Universe snapshot has invalid issuer metadata: {code}")
             normalized.update(metadata)
         elif any(key in row for key in ISSUER_FIELDS):
-            raise ValueError(f"Universe snapshot has issuer metadata without IRBANK source: {code}")
+            if schema_version != IRBANK_DAILY_SCHEMA:
+                raise ValueError(f"Universe snapshot has issuer metadata without IRBANK source: {code}")
+            # Prior legacy JPX-only names may be retained for display, but do not infer an issuer.
+            if row.get("edinet_code") or row.get("isin"):
+                raise ValueError(f"JPX-only row has unverified IRBANK identifier: {code}")
+            normalized.update(issuer_metadata(row))
+        if schema_version == IRBANK_DAILY_SCHEMA:
+            for field in ("irbank_present", "collection_eligible", "identity_pending"):
+                if not isinstance(row.get(field), bool):
+                    raise ValueError(f"Daily universe row lacks boolean {field}: {code}")
+                normalized[field] = row[field]
+            if row.get("listing_status") not in {"active", "inactive", "unknown"}:
+                raise ValueError(f"Invalid daily listing status: {code}")
+            normalized["listing_status"] = row["listing_status"]
+            for field in ("listing_checked_at", "detail_checked_at", "detail_verified_at", "detail_status", "detail_listing_status",
+                          "listing_month", "delisting_date", "identity_evidence_source", "irbank_list_name"):
+                if row.get(field) is not None:
+                    if not isinstance(row[field], str) or len(row[field]) > 128:
+                        raise ValueError(f"Invalid daily universe evidence field {field}: {code}")
+                    normalized[field] = row[field]
+            if row["irbank_present"] and (not row.get("irbank_source_code") or IRBANK_UNIVERSE_SOURCE not in normalized.get("sources", [])):
+                raise ValueError(f"Daily source presence has no IRBANK list evidence: {code}")
+            if not row["collection_eligible"]:
+                if (row["listing_status"] != "inactive" or row.get("detail_listing_status") != "delisted"
+                        or not row.get("delisting_date") or row["delisting_date"] > str(snapshot.get("as_of_jst") or "")):
+                    raise ValueError(f"Daily collection exclusion lacks effective delisting evidence: {code}")
+            elif row["listing_status"] == "inactive":
+                raise ValueError(f"Inactive issue is unexpectedly collection-eligible: {code}")
         listing_date = row.get("jpx_listing_date")
         if listing_date is not None:
             if not isinstance(listing_date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", listing_date):
@@ -311,11 +341,20 @@ def validate_snapshot(
     fetched_at = str(snapshot.get("fetched_at") or "").strip()
     if not fetched_at:
         raise ValueError("IRBANK universe snapshot has no fetched_at timestamp")
+    if schema_version == IRBANK_DAILY_SCHEMA:
+        present = [row["security_code_display"] for row in normalized_rows if row["irbank_present"]]
+        if len(present) < minimum_security_count or len(present) != snapshot.get("irbank_list_count"):
+            raise ValueError("Daily IRBANK list count missing/inconsistent")
+        if code_sha256(present) != snapshot.get("irbank_list_sha256"):
+            raise ValueError("Daily IRBANK list hash mismatch")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(snapshot.get("as_of_jst") or "")):
+            raise ValueError("Daily IRBANK snapshot lacks JST observation day")
     if snapshot.get("issuer_metadata_version") is not None:
         if snapshot["issuer_metadata_version"] != ISSUER_METADATA_VERSION:
             raise ValueError("Unsupported issuer metadata version")
         issuer_count = sum(bool(row.get("edinet_code")) for row in normalized_rows)
-        if not issuer_count or snapshot.get("irbank_issuer_count") != issuer_count:
+        if ((schema_version != IRBANK_DAILY_SCHEMA and not issuer_count)
+                or snapshot.get("irbank_issuer_count") != issuer_count):
             raise ValueError("IRBANK issuer count missing or inconsistent")
     return normalized_rows
 
@@ -325,12 +364,14 @@ def dividend_cohort(snapshot: dict[str, Any]) -> tuple[list[dict[str, str]], int
     rows = validate_snapshot(snapshot)
     if snapshot.get("issuer_metadata_version") != ISSUER_METADATA_VERSION:
         raise ValueError("Shared snapshot has no validated issuer metadata")
-    if not any(source.get("source") == JPX_REIT_SOURCE
-               for source in snapshot.get("supplemental_sources", [])):
+    if snapshot.get("schema_version") != IRBANK_DAILY_SCHEMA and not any(
+            source.get("source") == JPX_REIT_SOURCE for source in snapshot.get("supplemental_sources", [])):
         raise ValueError("Shared snapshot lacks validated JPX REIT coverage")
     eligible = [
         {"code": row["security_code_display"], **issuer_metadata(row)}
         for row in rows
         if IRBANK_UNIVERSE_SOURCE in row.get("sources", []) and row.get("edinet_code")
+        and row.get("collection_eligible", True) and row.get("irbank_present", True)
+        and not row.get("identity_pending", False)
     ]
     return eligible, len(rows) - len(eligible)
