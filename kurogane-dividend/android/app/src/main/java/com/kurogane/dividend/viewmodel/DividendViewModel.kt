@@ -49,6 +49,9 @@ import com.kurogane.dividend.data.assetManagementSectorLabel
 import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.CsvHoldingRow
 import com.kurogane.dividend.data.DvmBackupPreview
+import com.kurogane.dividend.data.RestorePortfolioState
+import com.kurogane.dividend.data.RestoreStorageChangedException
+import com.kurogane.dividend.data.AcquisitionJpyBasisConflictException
 import com.kurogane.dividend.data.LocalImportStore
 import com.kurogane.dividend.data.LocalAutoBackupStatus
 import com.kurogane.dividend.data.PortfolioImporter
@@ -1461,21 +1464,103 @@ class DividendViewModel @JvmOverloads constructor(
 
     private val portfolioImport = PortfolioImportCoordinator(localImportStore)
 
-    suspend fun importDvmBackups(backups: List<DvmBackupPreview>) {
-        restoration.await()
-        val imported = portfolioImport.importBackups(
-            backups, _holdings.value, _watchlist.value, _shareholderBenefits.value,
-            _yieldExcludedCodes.value, _stockClimateOverrides.value, _dividendHistoryOverrides.value
-        )
-        _shareholderBenefits.value = imported.benefits
-        _yieldExcludedCodes.value = imported.excludedCodes
-        _stockClimateOverrides.value = imported.climates
-        _dividendHistoryOverrides.value = imported.dividendHistory
-        imported.watchlist?.let {
-            watchlistLoadFailed = false
-            _watchlist.value = it
+    private fun restoreState() = RestorePortfolioState(_holdings.value, _watchlist.value, _shareholderBenefits.value,
+        _yieldExcludedCodes.value, _stockClimateOverrides.value, _dividendHistoryOverrides.value)
+
+    /** No writes, network requests or mutations while displaying the confirmation. */
+    suspend fun previewDvmRestore(backups: List<DvmBackupPreview>, source: RestoreSource): PortfolioRestorePreview =
+        withContext(Dispatchers.Main.immediate) {
+            restoration.await()
+            check(!holdingsLoadFailed && !watchlistLoadFailed) { "端末の既存データを読み込めません。復元前に確認してください。" }
+            val before = restoreState()
+            val token = withContext(Dispatchers.IO) { localImportStore.portfolioRestoreToken() }
+            if (restoreState() != before) throw StaleRestorePreviewException()
+            withContext(Dispatchers.Default) { portfolioImport.preview(backups, source, before, token) }
         }
-        finishPortfolioImport(imported.holdings)
+
+    suspend fun applyDvmRestore(preview: PortfolioRestorePreview) = withContext(Dispatchers.Main.immediate) {
+        restoration.await()
+        if (preview.fxConflicts > 0) throw AcquisitionJpyBasisConflictException()
+        // Let existing edits finish, instead of cancelling pending durable writes.
+        shareholderBenefitsSaveJob?.join()
+        stockClimateSaveJob?.join()
+        yieldExcludedSaveJob?.join()
+        val newlyHeld = saveMutex.withLock {
+            dividendHistoryOverrideSaveMutex.withLock {
+                if (holdingsLoadFailed || watchlistLoadFailed || restoreState() != preview.before) throw StaleRestorePreviewException()
+                val prepared = try { withContext(Dispatchers.IO) { portfolioImport.prepare(preview) } }
+                    catch (_: RestoreStorageChangedException) { throw StaleRestorePreviewException() }
+                // The final check and primary commit/publish run without a suspension on Main. Encryption
+                // and merge preparation are off Main; the single small-in-normal-use atomic write is explicit.
+                if (restoreState() != preview.before || !localImportStore.commitPortfolioRestore(prepared)) throw StaleRestorePreviewException()
+                val previousCodes = preview.before.holdings.filter { it.shares > 0 }.map { normalizedSecurityCode(it.code) }.toSet()
+                publishRestoredState(preview.next)
+                preview.next.holdings.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previousCodes }
+            }
+        }
+        // Derived portable backup failures stay pending; the confirmed primary transaction remains committed.
+        withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackup() }
+        applyCachedDividendMonths()
+        refreshRuntimeValues()
+        if (newlyHeld.isNotEmpty()) scheduleAddedHoldingDataFetch(newlyHeld, forceRefresh = false)
+        refreshAssetManagementData()
+        Unit
+    }
+
+    private fun publishRestoredState(state: RestorePortfolioState) {
+        holdingsLoadFailed = false
+        watchlistLoadFailed = false
+        hasRestoredLocalHoldings = true
+        _holdings.value = state.holdings
+        _watchlist.value = state.watchlist
+        _shareholderBenefits.value = state.benefits
+        _yieldExcludedCodes.value = state.excludedCodes
+        _stockClimateOverrides.value = state.climates
+        _dividendHistoryOverrides.value = state.history
+    }
+
+    /** Used by the explicitly confirmed recovery action only, never during preview/startup. */
+    fun hasPreRestoreRecovery(): Boolean = localImportStore.hasPreRestoreRecovery()
+
+    suspend fun recoverPreviousDvmRestore(): Boolean = withContext(Dispatchers.Main.immediate) {
+        restoration.await()
+        shareholderBenefitsSaveJob?.join()
+        stockClimateSaveJob?.join()
+        yieldExcludedSaveJob?.join()
+        val restored = saveMutex.withLock {
+            dividendHistoryOverrideSaveMutex.withLock recover@{
+                // A pending UI edit might not have reached disk yet. Do not roll it back.
+                if (!restoreState().sameEditableFields(readRestoredState())) return@recover false
+                if (!localImportStore.recoverPreRestorePortfolio()) return@recover false
+                publishRestoredState(readRestoredState())
+                true
+            }
+        }
+        if (restored) {
+            withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackup() }
+            applyCachedDividendMonths()
+            refreshRuntimeValues()
+        }
+        restored
+    }
+
+    private fun readRestoredState() = RestorePortfolioState(
+        localImportStore.loadHoldings().orEmpty(), localImportStore.loadWatchlist().orEmpty(),
+        localImportStore.loadShareholderBenefits(), localImportStore.loadYieldExcludedCodes(),
+        localImportStore.loadStockClimateOverrides(), localImportStore.loadDividendHistoryOverrides()
+    )
+
+    private fun RestorePortfolioState.sameEditableFields(other: RestorePortfolioState): Boolean {
+        fun holdingFields(h: Holding) = listOf(h.id, h.code, h.shares, h.acqPrice, h.accountType, h.taxFreeShares, h.acquisitionJpyBasis)
+        fun watchFields(w: WatchlistStock) = listOf(w.code, w.targetYield, w.alertEnabled, w.defaultShares)
+        return holdings.map(::holdingFields) == other.holdings.map(::holdingFields) &&
+            watchlist.map(::watchFields) == other.watchlist.map(::watchFields) && benefits == other.benefits &&
+            excludedCodes == other.excludedCodes && climates == other.climates && history == other.history
+    }
+
+    /** Legacy test/internal call: normal UI entrypoints use explicit preview then confirmation. */
+    suspend fun importDvmBackups(backups: List<DvmBackupPreview>) {
+        applyDvmRestore(previewDvmRestore(backups, RestoreSource("旧形式バックアップ")))
     }
 
     private suspend fun finishPortfolioImport(next: List<Holding>) {

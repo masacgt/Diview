@@ -10,6 +10,7 @@ import android.app.backup.BackupManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.AtomicFile
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.PortfolioMath
@@ -46,6 +47,7 @@ class LocalImportStore internal constructor(
     private val prefs = appContext.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
     private val autoBackup = AutoBackupSnapshot(File(appContext.filesDir, "diview_auto_backup.json"))
     private var cachedKey: SecretKey? = null
+    private val previousRestore = AtomicFile(File(appContext.noBackupFilesDir, "diview_pre_restore.enc"))
 
     fun hasHoldings(): Boolean = prefs.contains("holdings") || autoBackup.exists()
 
@@ -63,10 +65,11 @@ class LocalImportStore internal constructor(
     fun saveBackup(kind: DvmBackupKind, plaintext: ByteArray) {
         saveWithAutoBackup("dvm_${kind.name}", plaintext)
     }
-    fun readBackup(kind: DvmBackupKind): ByteArray? = load("dvm_${kind.name}")
-        ?: autoBackup.readBackup(kind)?.also { bytes ->
-            save("dvm_${kind.name}", bytes)
-        }
+    fun readBackup(kind: DvmBackupKind): ByteArray? {
+        val key = "dvm_${kind.name}"
+        if (prefs.contains(key)) return load(key)?.takeIf { it.isNotEmpty() }
+        return autoBackup.readBackup(kind)?.also { bytes -> save(key, bytes) }
+    }
     fun saveDriveImportUris(uris: List<String>) {
         save("drive_import_uris", JSONArray(uris.distinct()).toString().toByteArray(Charsets.UTF_8))
     }
@@ -77,7 +80,9 @@ class LocalImportStore internal constructor(
     fun saveFeedbackDraft(draft: JSONObject) = save("feedback_draft", draft.toString().toByteArray(Charsets.UTF_8))
     fun loadFeedbackDraft(): JSONObject? = load("feedback_draft")?.let { JSONObject(it.toString(Charsets.UTF_8)) }
 
-    fun saveShareholderBenefits(benefitsByCode: Map<String, List<ShareholderBenefit>>) {
+    fun saveShareholderBenefits(benefitsByCode: Map<String, List<ShareholderBenefit>>) = saveWithAutoBackup("shareholder_benefits", encodeShareholderBenefits(benefitsByCode))
+
+    private fun encodeShareholderBenefits(benefitsByCode: Map<String, List<ShareholderBenefit>>): ByteArray {
         val json = JSONObject().apply {
             benefitsByCode.forEach { (code, benefits) ->
                 put(code, JSONArray().apply {
@@ -87,7 +92,7 @@ class LocalImportStore internal constructor(
                 })
             }
         }
-        saveWithAutoBackup("shareholder_benefits", json.toString().toByteArray(Charsets.UTF_8))
+        return json.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun loadShareholderBenefits(): Map<String, List<ShareholderBenefit>> =
@@ -106,9 +111,11 @@ class LocalImportStore internal constructor(
             }
         }.orEmpty()
 
-    fun saveYieldExcludedCodes(codes: Set<String>) {
+    fun saveYieldExcludedCodes(codes: Set<String>) = saveWithAutoBackup("yield_excluded_codes", encodeYieldExcludedCodes(codes))
+
+    private fun encodeYieldExcludedCodes(codes: Set<String>): ByteArray {
         val json = JSONObject().apply { codes.forEach { put(it, true) } }
-        saveWithAutoBackup("yield_excluded_codes", json.toString().toByteArray(Charsets.UTF_8))
+        return json.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun loadYieldExcludedCodes(): Set<String> = loadPortableOverride("yield_excluded_codes")?.let { bytes ->
@@ -123,9 +130,11 @@ class LocalImportStore internal constructor(
         }
     }.orEmpty()
 
-    fun saveStockClimateOverrides(overrides: Map<String, StockClimate>) {
+    fun saveStockClimateOverrides(overrides: Map<String, StockClimate>) = saveWithAutoBackup("stock_climate_overrides", encodeStockClimateOverrides(overrides))
+
+    private fun encodeStockClimateOverrides(overrides: Map<String, StockClimate>): ByteArray {
         val json = JSONObject().apply { overrides.forEach { (code, climate) -> put(code, climate.name) } }
-        saveWithAutoBackup("stock_climate_overrides", json.toString().toByteArray(Charsets.UTF_8))
+        return json.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun loadStockClimateOverrides(): Map<String, StockClimate> =
@@ -140,7 +149,9 @@ class LocalImportStore internal constructor(
             }
         }.orEmpty()
 
-    fun saveDividendHistoryOverrides(overridesByCode: Map<String, List<DividendHistoryOverride>>) {
+    fun saveDividendHistoryOverrides(overridesByCode: Map<String, List<DividendHistoryOverride>>) = saveWithAutoBackup("dividend_history_overrides", encodeDividendHistoryOverrides(overridesByCode))
+
+    private fun encodeDividendHistoryOverrides(overridesByCode: Map<String, List<DividendHistoryOverride>>): ByteArray {
         val json = JSONObject().apply {
             overridesByCode.forEach { (rawCode, overrides) ->
                 val code = rawCode.trim().uppercase(java.util.Locale.ROOT).removeSuffix(".T")
@@ -160,7 +171,7 @@ class LocalImportStore internal constructor(
                 })
             }
         }
-        saveWithAutoBackup("dividend_history_overrides", json.toString().toByteArray(Charsets.UTF_8))
+        return json.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun loadDividendHistoryOverrides(): Map<String, List<DividendHistoryOverride>> =
@@ -193,6 +204,7 @@ class LocalImportStore internal constructor(
     fun clear() = synchronized(STORE_LOCK) {
         check(prefs.edit().clear().commit()) { "データを初期化できませんでした" }
         autoBackup.delete()
+        previousRestore.delete()
         BackupManager(appContext).dataChanged()
     }
 
@@ -320,9 +332,116 @@ class LocalImportStore internal constructor(
             }
         }
         autoBackup.write(holdings, watchlist, overrides) { kind ->
-            readForManualBackup { load("dvm_${kind.name}") }
+            readForManualBackup { load("dvm_${kind.name}")?.takeIf { it.isNotEmpty() } }
         }
         // This explicit retry is local only. Existing normal-save OS backup scheduling is unchanged.
+    }
+
+
+    /** Exact ciphertext token detects edits by any LocalImportStore instance in this process. */
+    internal fun portfolioRestoreToken(): Map<String, String?> = synchronized(STORE_LOCK) {
+        (listOf("holdings", "watchlist") + PORTABLE_OVERRIDE_KEYS + DvmBackupKind.entries.map { "dvm_${it.name}" })
+            .associateWith { prefs.getString(it, null) }
+    }
+
+    private fun restorePayload(state: RestorePortfolioState): Map<String, ByteArray> = mapOf(
+        "holdings" to JSONArray().apply { state.holdings.forEach { put(it.toJson()) } }.toString().toByteArray(Charsets.UTF_8),
+        "watchlist" to JSONArray().apply { state.watchlist.forEach { put(it.toJson()) } }.toString().toByteArray(Charsets.UTF_8),
+        "shareholder_benefits" to encodeShareholderBenefits(state.benefits),
+        "yield_excluded_codes" to encodeYieldExcludedCodes(state.excludedCodes),
+        "stock_climate_overrides" to encodeStockClimateOverrides(state.climates),
+        "dividend_history_overrides" to encodeDividendHistoryOverrides(state.history)
+    )
+
+    /** Prepare encryption off the UI thread, without changing any stored record. */
+    internal fun preparePortfolioRestore(expected: Map<String, String?>, before: RestorePortfolioState,
+                                        next: RestorePortfolioState, backups: List<DvmBackupPreview>): PreparedPortfolioRestore = synchronized(STORE_LOCK) {
+        if (portfolioRestoreToken() != expected) throw RestoreStorageChangedException()
+        // Verify existing primary ciphertext before creating a replacement, even for absent incoming records.
+        expected.forEach { (key, value) -> value?.let {
+            val clear = unseal(it)
+            try {
+                when (key) {
+                    "holdings", "watchlist" -> JSONArray(clear.toString(Charsets.UTF_8))
+                    in PORTABLE_OVERRIDE_KEYS -> JSONObject(clear.toString(Charsets.UTF_8))
+                    else -> Unit
+                }
+            } finally { clear.fill(0) }
+        } }
+        val prior = linkedMapOf<String, String?>().apply { restorePayload(before).forEach { (key, value) -> put(key, seal(value)) } }
+        val replacement = restorePayload(next).mapValues { seal(it.value) }.toMutableMap()
+        backups.forEach { backup ->
+            val key = "dvm_${backup.kind.name}"
+            val old = load(key) ?: autoBackup.readBackup(backup.kind)
+            prior[key] = seal(old ?: ByteArray(0))
+            replacement[key] = seal(backup.payload)
+        }
+        // Avoid allocating an unbounded extra checkpoint while importing a very large archive.
+        require(prior.values.sumOf { it?.length?.toLong() ?: 0L } <= 64L * 1024 * 1024) { "復元前のデータが大きすぎるため安全に保存できません" }
+        val checkpoint = JSONObject().put("version", 1)
+            .put("prior", JSONObject().apply { prior.forEach { (k,v) -> put(k, v ?: JSONObject.NULL) } })
+            .put("before", JSONObject().apply { expected.forEach { (k,v) -> put(k, v?.let(::restoreDigest) ?: JSONObject.NULL) } })
+            .put("after", JSONObject().apply { replacement.forEach { (k,v) -> put(k, restoreDigest(v)) } })
+        PreparedPortfolioRestore(expected, replacement, seal(checkpoint.toString().toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun restoreDigest(value: String): String = Base64.encodeToString(
+        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP
+    )
+
+    /** Save an independent authenticated recovery checkpoint before one primary prefs commit. */
+    internal fun commitPortfolioRestore(prepared: PreparedPortfolioRestore): Boolean = synchronized(STORE_LOCK) {
+        if (portfolioRestoreToken() != prepared.expected) return@synchronized false
+        check(!prefs.getBoolean(RESTORE_RECOVERY_REQUIRED, false)) { "前回の復元前バックアップの確認が必要です" }
+        val checkpoint = prepared.encryptedRecovery.toByteArray(Charsets.UTF_8)
+        val stream = previousRestore.startWrite()
+        try {
+            stream.write(checkpoint)
+            stream.fd.sync()
+            previousRestore.finishWrite(stream)
+        } catch (failure: Throwable) {
+            previousRestore.failWrite(stream)
+            throw failure
+        }
+        check(previousRestore.openRead().use { it.readBytes().contentEquals(checkpoint) }) { "復元前のバックアップを確認できませんでした" }
+        val editor = prefs.edit().putBoolean(AUTO_BACKUP_PENDING, true)
+        prepared.replacement.forEach { (key, value) -> editor.putString(key, value) }
+        if (!editor.commit()) {
+            // commit() may already have changed the process-local values. Restore the exact previous primary keys.
+            // If the rollback also fails, leave the independent checkpoint for explicit recovery.
+            val rollback = prefs.edit().putBoolean(AUTO_BACKUP_PENDING, true)
+            prepared.replacement.keys.forEach { key ->
+                prepared.expected[key]?.let { rollback.putString(key, it) } ?: rollback.remove(key)
+            }
+            if (!rollback.commit()) prefs.edit().putBoolean(RESTORE_RECOVERY_REQUIRED, true).commit()
+            error("復元を保存できませんでした。復元前のデータを端末に保護しました。")
+        }
+        true
+    }
+
+    fun hasPreRestoreRecovery(): Boolean = synchronized(STORE_LOCK) { previousRestore.baseFile.isFile || File(previousRestore.baseFile.path + ".bak").isFile }
+
+    /** Explicit recovery only; refuse to overwrite any later independent edit. */
+    internal fun recoverPreRestorePortfolio(): Boolean = synchronized(STORE_LOCK) {
+        if (!hasPreRestoreRecovery()) return@synchronized false
+        val checkpoint = JSONObject(unseal(previousRestore.openRead().use { it.readBytes().toString(Charsets.UTF_8) }).toString(Charsets.UTF_8))
+        require(checkpoint.getInt("version") == 1)
+        val prior = checkpoint.getJSONObject("prior")
+        val before = checkpoint.getJSONObject("before")
+        val after = checkpoint.getJSONObject("after")
+        fun JSONObject.raw(key: String) = if (isNull(key)) null else getString(key)
+        val current = portfolioRestoreToken()
+        require(prior.keys().asSequence().all { it in current })
+        if (current.filterKeys(prior::has).any { (key,value) ->
+                val digest = value?.let(::restoreDigest)
+                digest != before.raw(key) && digest != after.raw(key) && value != prior.raw(key)
+            }) return@synchronized false
+        // Authenticate all prior values before writing. Never delete unlisted keys.
+        prior.keys().asSequence().forEach { key -> prior.raw(key)?.let { unseal(it).fill(0) } }
+        val editor = prefs.edit().putBoolean(AUTO_BACKUP_PENDING, true).remove(RESTORE_RECOVERY_REQUIRED)
+        prior.keys().asSequence().forEach { key -> prior.raw(key)?.let { editor.putString(key, it) } ?: editor.remove(key) }
+        check(editor.commit()) { "復元前のデータを保存できませんでした。バックアップは保持されています。" }
+        true
     }
 
     private fun saveWithAutoBackup(key: String, clear: ByteArray) = synchronized(STORE_LOCK) {
@@ -342,7 +461,7 @@ class LocalImportStore internal constructor(
                     put(key, loadPortableOverride(key)?.let { JSONObject(it.toString(Charsets.UTF_8)) } ?: JSONObject())
                 }
             },
-            backup = { kind -> load("dvm_${kind.name}") }
+            backup = { kind -> load("dvm_${kind.name}")?.takeIf { it.isNotEmpty() } }
         )
         BackupManager(appContext).dataChanged()
     }
@@ -381,15 +500,18 @@ class LocalImportStore internal constructor(
             it.currentYield.isFinite() && it.targetYield.isFinite() && it.targetYield > 0) { "監視銘柄の保存データが正しくありません" }
     }
 
-    private fun save(key: String, clear: ByteArray, backupPending: Boolean = false) {
+    private fun seal(clear: ByteArray): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey()) }
-        val sealed = cipher.iv + cipher.processChunks(clear)
-        val edit = prefs.edit().putString(key, Base64.encodeToString(sealed, Base64.NO_WRAP))
+        return Base64.encodeToString(cipher.iv + cipher.processChunks(clear), Base64.NO_WRAP)
+    }
+    private fun save(key: String, clear: ByteArray, backupPending: Boolean = false) {
+        val edit = prefs.edit().putString(key, seal(clear))
         if (backupPending) edit.putBoolean(AUTO_BACKUP_PENDING, true)
         check(edit.commit()) { "端末にデータを保存できませんでした" }
     }
-    private fun load(key: String): ByteArray? {
-        val data = prefs.getString(key, null)?.let { Base64.decode(it, Base64.NO_WRAP) } ?: return null
+    private fun load(key: String): ByteArray? = prefs.getString(key, null)?.let(::unseal)
+    private fun unseal(encoded: String): ByteArray {
+        val data = Base64.decode(encoded, Base64.NO_WRAP)
         require(data.size >= 28) { "保存データが破損しています" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, secretKey(createIfMissing = false), GCMParameterSpec(128, data, 0, 12))
@@ -452,6 +574,7 @@ class LocalImportStore internal constructor(
             (it.taxFreeShares == null || it.taxFreeShares in 0..it.shares)) { "保存データの保有情報が正しくありません" }
     }
     private companion object {
+        const val RESTORE_RECOVERY_REQUIRED = "portfolio_restore_recovery_required"
         val PORTABLE_OVERRIDE_KEYS = listOf("shareholder_benefits", "stock_climate_overrides", "dividend_history_overrides", "yield_excluded_codes")
         const val KEY_ALIAS = "diview.local.import.aes"
         val KEY_LOCK = Any()

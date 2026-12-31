@@ -41,10 +41,13 @@ internal open class AuditApplication : Application() {
         return baseContext.getSharedPreferences(prefix + name, mode)
     }
     override fun getFilesDir(): File = File(baseContext.cacheDir, prefix).apply { mkdirs() }
+    override fun getNoBackupFilesDir(): File = File(filesDir, "no_backup").apply { mkdirs() }
     fun cleanUp() {
         synchronized(preferences) {
             preferences.forEach { baseContext.getSharedPreferences(prefix + it, MODE_PRIVATE).edit().clear().commit() }
         }
+        noBackupFilesDir.listFiles()?.forEach { it.delete() }
+        noBackupFilesDir.delete()
         filesDir.listFiles()?.forEach { it.delete() }
         filesDir.delete()
     }
