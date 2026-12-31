@@ -1,6 +1,5 @@
 package com.kurogane.dividend.data
 
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -10,38 +9,19 @@ import java.net.URLEncoder
 /** Small Drive v3 REST client. Call from Dispatchers.IO and pass a short-lived OAuth access token. */
 object GoogleDriveBackupClient {
     private const val API = "https://www.googleapis.com/drive/v3/files"
-    private const val UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
-    private const val MAX_BYTES = 50 * 1024 * 1024
+    private const val MAX_BYTES = ImmutableDriveBackupUploader.MAX_FILE_BYTES
 
-    fun upload(accessToken: String, fileName: String, content: ByteArray) {
-        require(content.size <= MAX_BYTES) { "DVMバックアップが大きすぎます" }
-        val existingId = findFile(accessToken, fileName)
-        if (existingId != null) {
-            execute(
-                "PATCH", "$UPLOAD_API/${encodePath(existingId)}?uploadType=media", accessToken,
-                content, "application/octet-stream"
-            )
-            return
-        }
+    /** New backups are always separate immutable files, verified before success. */
+    fun uploadGeneration(accessToken: String, content: ByteArray): VerifiedDriveBackupGeneration =
+        ImmutableDriveBackupUploader(DriveBackupTransport { method, url, token, body, type, maxBytes ->
+            execute(method, url, token, body, type, maxBytes, followRedirects = false)
+        }).upload(accessToken, content)
 
-        val boundary = "DiviewDvm${System.currentTimeMillis()}"
-        val metadata = JSONObject()
-            .put("name", fileName)
-            .put("mimeType", "application/octet-stream")
-            .put("parents", JSONArray().put("root"))
-            .toString().toByteArray(Charsets.UTF_8)
-        val body = ByteArrayOutputStream(content.size + metadata.size + 256).apply {
-            write("--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".toByteArray(Charsets.UTF_8))
-            write(metadata)
-            write("\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n".toByteArray(Charsets.UTF_8))
-            write(content)
-            write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
-        }.toByteArray()
-        execute(
-            "POST", "$UPLOAD_API?uploadType=multipart&fields=id,name", accessToken,
-            body, "multipart/related; boundary=$boundary"
-        )
-    }
+    /** Kept only for source compatibility while callers migrate; old files are read-only. */
+    @Deprecated("Use uploadGeneration for a verified immutable backup")
+    @Suppress("UNUSED_PARAMETER")
+    fun upload(accessToken: String, fileName: String, content: ByteArray): Unit =
+        error("旧形式の上書き保存は利用できません。新しいバックアップ形式を使用してください")
 
     fun download(accessToken: String, fileName: String): ByteArray? {
         val fileId = findFile(accessToken, fileName) ?: return null
@@ -69,10 +49,12 @@ object GoogleDriveBackupClient {
         accessToken: String,
         body: ByteArray?,
         contentType: String?,
-        maxResponseBytes: Int = 1024 * 1024
+        maxResponseBytes: Int = 1024 * 1024,
+        followRedirects: Boolean = true,
     ): ByteArray {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
+            instanceFollowRedirects = followRedirects
             connectTimeout = 20_000
             readTimeout = 40_000
             setRequestProperty("Authorization", "Bearer $accessToken")
