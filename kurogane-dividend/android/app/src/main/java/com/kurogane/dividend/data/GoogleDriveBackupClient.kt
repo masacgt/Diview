@@ -12,10 +12,13 @@ object GoogleDriveBackupClient {
     private const val MAX_BYTES = ImmutableDriveBackupUploader.MAX_FILE_BYTES
 
     /** New backups are always separate immutable files, verified before success. */
-    fun uploadGeneration(accessToken: String, content: ByteArray): VerifiedDriveBackupGeneration =
-        ImmutableDriveBackupUploader(DriveBackupTransport { method, url, token, body, type, maxBytes ->
+    fun uploadGeneration(accessToken: String, content: ByteArray): VerifiedDriveBackupGeneration {
+        // Reject cleartext/legacy/truncated inputs before constructing the real transport.
+        require(DvmSecureBundleCodec.hasValidEnvelope(content)) { "対応する暗号化バックアップ形式ではありません" }
+        return ImmutableDriveBackupUploader(DriveBackupTransport { method, url, token, body, type, maxBytes ->
             execute(method, url, token, body, type, maxBytes, followRedirects = false)
         }).upload(accessToken, content)
+    }
 
     /** Kept only for source compatibility while callers migrate; old files are read-only. */
     @Deprecated("Use uploadGeneration for a verified immutable backup")

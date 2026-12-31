@@ -188,4 +188,11 @@ class ImmutableDriveBackupUploaderTest {
         @Suppress("DEPRECATION")
         assertFailure { GoogleDriveBackupClient.upload("fixture-token", "legacy.dvm", payload) }
     }
+
+    @Test fun publicUploaderRejectsNonV2BeforeNetworkTransport() {
+        for (bytes in listOf(byteArrayOf(), "plaintext".toByteArray(), "DVMV2".toByteArray())) {
+            assertThrows(IllegalArgumentException::class.java) { GoogleDriveBackupClient.uploadGeneration("synthetic", bytes) }
+        }
+    }
+
 }
