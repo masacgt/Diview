@@ -45,8 +45,11 @@ class PendingDeviceOperationsTest {
         app.cleanUp()
     }
 
-    private fun model(): DividendViewModel {
+    private fun model(offlineMarket: Boolean = false): DividendViewModel {
         val repository = CloudflareMarketRepository("https://example.com", connectionFactory = { url ->
+            // For allocation edits, preserve the fixture's known dividend by simulating
+            // an offline refresh, not a successful 200 quote lacking a DPS field.
+            if (offlineMarket) throw java.io.IOException("offline mixed-account fixture")
             object : HttpURLConnection(url) {
                 override fun getResponseCode() = 200
                 override fun getInputStream(): ByteArrayInputStream {
@@ -214,7 +217,7 @@ class PendingDeviceOperationsTest {
         })
         val override = com.kurogane.dividend.data.DividendHistoryOverride(2023, 3100.0, 82.5, true, true)
         store.saveDividendHistoryOverrides(mapOf(code to listOf(override)))
-        val vm = model()
+        val vm = model(offlineMarket = true)
         val original = vm.holdings.value.associateBy { it.code }
         val chosen = mutableStateOf<String?>(null)
         compose.setContent { KuroganeDividendTheme {
@@ -281,7 +284,7 @@ class PendingDeviceOperationsTest {
         confirm().performClick()
         save().assertIsEnabled().performClick()
         compose.waitUntil(10_000) { chosen.value == null }
-        val restored = model().holdings.value
+        val restored = model(offlineMarket = true).holdings.value
         val edited = restored.single { it.code == code }
         assertEquals(original.size, restored.size)
         assertEquals(original.getValue(code).id, edited.id)
