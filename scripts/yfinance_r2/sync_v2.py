@@ -3397,6 +3397,21 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             "status": "partial" if field_failures else "ok", "catalog_item": catalog_item}
 
 
+def exception_origin(error: Exception) -> str | None:
+    """Report the actual last frame without source lines, locals or absolute paths."""
+    traceback_node = error.__traceback__
+    if traceback_node is None:
+        return None
+    while traceback_node.tb_next is not None:
+        traceback_node = traceback_node.tb_next
+    code = traceback_node.tb_frame.f_code
+    path = Path(code.co_filename)
+    if not path.name.endswith(".py"):
+        return None
+    source = "/".join(path.parts[path.parts.index("yfinance"):] if "yfinance" in path.parts else (path.name,))
+    return f"{source}:{traceback_node.tb_lineno}:{code.co_name}"
+
+
 def save_failure(client: Any, bucket: str, code: str, symbol: str, session_date: date, error: Exception,
                  *, attempt_count: int, retry_full_history: bool = False,
                  retry_financials: bool = False, retry_monthly: bool = False,
@@ -3411,6 +3426,7 @@ def save_failure(client: Any, bucket: str, code: str, symbol: str, session_date:
         "last_attempt_session_date": session_date.isoformat(),
         "failure_reason": f"{type(error).__name__}: {error}"[:500],
         "failure_class": failure_class,
+        "failure_origin": exception_origin(error),
         "confirmed_yahoo_no_data": isinstance(error, YahooSymbolUnavailable),
         "retry_policy": "next_market_session" if failure_class == "no_data" else "same_session_retryable_limited",
         "attempt_count_today": attempt_count,
@@ -3444,7 +3460,7 @@ def record_attempt_start(client: Any, bucket: str, code: str, symbol: str,
     prior.update({
         "schema_version": 1, "code": code, "symbol": symbol,
         "status": "running", "last_attempt_at": iso_now(),
-        "failure_class": None, "confirmed_yahoo_no_data": False,
+        "failure_class": None, "failure_origin": None, "confirmed_yahoo_no_data": False,
         "last_attempt_session_date": session_date.isoformat(),
         "attempt_count_today": attempt_count,
         "retry_count_today": max(0, attempt_count - 1),
@@ -4098,6 +4114,8 @@ def run(
     results: dict[str, dict[str, Any]] = {}
     failures: dict[str, str] = {}
     unavailable: set[str] = set()
+    retryable_failures: set[str] = set()
+    failure_origins: dict[str, str] = {}
 
     def process(code: str) -> dict[str, Any]:
         with r2_document_cache_scope():
@@ -4117,9 +4135,10 @@ def run(
                 "code": code,
                 "symbol": symbol,
                 "status": "failed",
-                "skip_no_data_retry": True,
+                "collection_failure": previous_sync.get("failure_reason") or "Yahoo returned no data",
                 "confirmed_yahoo_no_data": previous_sync.get("confirmed_yahoo_no_data") is True,
-                "failure_reason": previous_sync.get("failure_reason") or "Yahoo returned no data",
+                "retry_same_session": False,
+                "failure_origin": previous_sync.get("failure_origin"),
             }
         if (previous_sync.get("status") == "ok"
                 and previous_sync.get("last_success_session_date") == session_date.isoformat()
@@ -4141,7 +4160,12 @@ def run(
                 return {"code": code, "symbol": symbol, "status": "partial", "field_failures": fields,
                         "catalog_item": restore_catalog_item(client, bucket, code, security_by_code[code],
                                                              previous_sync, session_date)}
-            raise RuntimeError("Daily per-security attempt limit reached")
+            return {
+                "collection_failure": reason or "Daily per-security attempt limit reached",
+                "confirmed_yahoo_no_data": False,
+                "retry_same_session": False,
+                "failure_origin": previous_sync.get("failure_origin"),
+            }
         attempt_count = attempts_used + 1
         retry_full_history = (bucket_for(code, FULL_HISTORY_BUCKETS) == full_history_bucket
                               or previous_sync.get("long_history_retry_pending") is True)
@@ -4183,13 +4207,22 @@ def run(
                 prior_sync_document=running_sync,
             )
         except Exception as exc:
+            log_attribute_error_traceback(exc)
             save_failure(
                 client, bucket, code, symbol, session_date, exc,
                 attempt_count=attempt_count, retry_full_history=retry_full_history,
                 retry_financials=retry_financials, retry_monthly=retry_monthly,
                 retry_info=refresh_info,
             )
-            raise
+            return {
+                "collection_failure": f"{type(exc).__name__}: {exc}",
+                "confirmed_yahoo_no_data": isinstance(exc, YahooSymbolUnavailable),
+                # The manual extra attempt is never scheduled automatically.
+                "retry_same_session": (
+                    classify_yfinance_error(exc) != "no_data" and attempt_count < MAX_DAILY_ATTEMPTS
+                ),
+                "failure_origin": exception_origin(exc),
+            }
 
     completed_count = 0
     rate_limiter = GlobalHttpRateLimiter(
@@ -4205,18 +4238,25 @@ def run(
                 code = futures[future]
                 try:
                     result = future.result()
-                    if result.get("skip_no_data_retry"):
-                        failures[code] = str(result.get("failure_reason") or "Yahoo returned no data")
+                    if "collection_failure" in result:
+                        failures[code] = str(result["collection_failure"])
                         if result["confirmed_yahoo_no_data"]:
                             unavailable.add(code)
-                        print(f"SKIP same-session no-data retry {code}: {failures[code]}", flush=True)
+                        if result["retry_same_session"]:
+                            retryable_failures.add(code)
+                        if result.get("failure_origin"):
+                            failure_origins[code] = str(result["failure_origin"])
                     else:
                         results[code] = result
                 except Exception as exc:
+                    # A failed state read/write can still be transient. It is
+                    # operational, even if the underlying Yahoo call was absent.
                     log_attribute_error_traceback(exc)
                     failures[code] = f"{type(exc).__name__}: {exc}"
-                    if isinstance(exc, YahooSymbolUnavailable):
-                        unavailable.add(code)
+                    retryable_failures.add(code)
+                    if (origin := exception_origin(exc)):
+                        failure_origins[code] = origin
+                if code in failures:
                     label = "UNAVAILABLE" if code in unavailable else "FAILED"
                     print(f"{label} {code}: {failures[code]}", file=sys.stderr, flush=True)
                 if completed_count % 100 == 0 or completed_count == len(futures):
@@ -4229,6 +4269,45 @@ def run(
                         f"yfinance_calls={partial_call_count}",
                         flush=True,
                     )
+
+    def save_run_metrics(
+        status: str, publication: dict[str, Any] | None = None, rejection: str | None = None,
+    ) -> None:
+        metrics_path = os.environ.get("YFINANCE_SYNC_METRICS_PATH")
+        if not metrics_path:
+            return
+        field_failures = [
+            {
+                "code": code,
+                "fields": sorted({str(field) for field in result.get("field_failures", [])}),
+            }
+            for code, result in sorted(results.items())
+            if result.get("field_failures")
+        ]
+        metrics_report = {
+            "artifact_schema_version": 1,
+            "run": {
+                "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+                "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+                "event_name": os.environ.get("GITHUB_EVENT_NAME"),
+                "commit_sha": os.environ.get("GITHUB_SHA"),
+                "ref": os.environ.get("GITHUB_REF"),
+            },
+            "publication": publication,
+            "publication_status": status,
+            "requested_session_date": session_date.isoformat(),
+            "previous_market_data_date": previous_catalog_session_date,
+            "publication_rejection": rejection,
+            "script_total_elapsed_seconds": round(time.perf_counter() - started_at, 3),
+            "r2_metrics_final": r2_metrics.snapshot(),
+            "top_level_failures": [
+                {"code": code, "reason": reason[:500], "confirmed_yahoo_no_data": code in unavailable,
+                 "retry_same_session": code in retryable_failures, "origin": failure_origins.get(code)}
+                for code, reason in sorted(failures.items())
+            ],
+            "field_failures": field_failures,
+        }
+        write_sync_metrics_artifact(metrics_path, metrics_report)
 
     if publish:
         # Current statistics, annual statements, and dividend history are read
@@ -4265,7 +4344,11 @@ def run(
         client, bucket, fetched, session_date, previous_catalog,
         processed_items=processed_items, failures=failures,
     )
-    validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched))
+    try:
+        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched))
+    except RuntimeError as exc:
+        save_run_metrics("rejected_coverage", rejection=str(exc))
+        raise
     generation = catalog["generation"]
     income_advice_catalog = {
         "schema_version": 1,
@@ -4371,42 +4454,14 @@ def run(
     put_json_if_changed(client, bucket, schedule_key, {
         "schema_version": 1,
         "active_session_date": session_date.isoformat(),
-        "retry_pending": bool(failures.keys() - unavailable),
+        "retry_pending": bool(retryable_failures),
         "active_full_history_bucket": full_history_bucket,
         "active_financial_bucket": financial_bucket,
         "next_full_history_bucket": (full_history_bucket + 1) % FULL_HISTORY_BUCKETS,
         "next_financial_bucket": (financial_bucket + 1) % FINANCIAL_BUCKETS,
         "updated_at": iso_now(),
     })
-    metrics_path = os.environ.get("YFINANCE_SYNC_METRICS_PATH")
-    if metrics_path:
-        field_failures = [
-            {
-                "code": code,
-                "fields": sorted({str(field) for field in result.get("field_failures", [])}),
-            }
-            for code, result in sorted(results.items())
-            if result.get("field_failures")
-        ]
-        metrics_report = {
-            "artifact_schema_version": 1,
-            "run": {
-                "github_run_id": os.environ.get("GITHUB_RUN_ID"),
-                "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
-                "event_name": os.environ.get("GITHUB_EVENT_NAME"),
-                "commit_sha": os.environ.get("GITHUB_SHA"),
-                "ref": os.environ.get("GITHUB_REF"),
-            },
-            "publication": publication,
-            "script_total_elapsed_seconds": round(time.perf_counter() - started_at, 3),
-            "r2_metrics_final": r2_metrics.snapshot(),
-            "top_level_failures": [
-                {"code": code, "reason": reason[:500], "confirmed_yahoo_no_data": code in unavailable}
-                for code, reason in sorted(failures.items())
-            ],
-            "field_failures": field_failures,
-        }
-        write_sync_metrics_artifact(metrics_path, metrics_report)
+    save_run_metrics("published", publication=publication)
     print(
         f"Published v2 generation {generation}: success={len(results)}, unavailable={len(unavailable)}, "
         f"failed={len(failures) - len(unavailable)}, "
