@@ -21,7 +21,7 @@ import {
   identityReviewResponse, listingMasterMap, listingMetadata, committedQuote, readV2Catalog,
 } from './market-catalog.mjs';
 import {
-  calendarYearDividendTrend, currentShareBasisDps, dividendBasisReviewStatus,
+  calendarYearDividendTrend, completedCalendarYearStatus, currentShareBasisDps, dividendBasisReviewStatus,
   isCurrentDividendBasis, verifiedActionRatios, yfinanceCalendarYearDividends,
 } from './market-history-policy.mjs';
 import { anomalyFlags, buyZoneForRatio, calculateDailyValuation, evaluateStockAnalysis } from './stock-analysis-policy.mjs';
@@ -1296,7 +1296,9 @@ async function readV2FinancialPayload(env, code, listing = null) {
   // Both calculations must see the same observed dividend basis. A second
   // read would spend another Class B operation and could mix publications.
   const rawBasis = actionDoc?.events?.length ? normalizedBasis : null;
-  return applyDividendPolicy(payload, actionDoc, splits.flatMap(d => d.records || []), rawBasis, asOf);
+  const result = applyDividendPolicy(payload, actionDoc, splits.flatMap(d => d.records || []), rawBasis, asOf);
+  result.dividends.completed_calendar_year = completedCalendarYearStatus(result.dividends, calendarYearMetrics, asOf);
+  return result;
 
 }
 

@@ -67,6 +67,40 @@ export function calendarYearDividendTrend(records) {
     status: 'available' };
 }
 
+// The current year's estimate becomes a completed calendar year at JST
+// midnight, independently of the collector's next market session. A completed
+// year is not proof that the entire year's distribution history was collected.
+// Keep existing legacy records and all older history; expose an additive
+// status so clients can distinguish an uncollected year from zero distributions.
+export function completedCalendarYearStatus(history, sourceMetrics, asOfDate) {
+  const year = Number(asOfDate.slice(0, 4)) - 1;
+  const result = status => ({ year, status });
+  const producer = sourceMetrics?.completed_calendar_year;
+  const producerCurrent = producer?.year === year;
+  const rowsForYear = rows => (Array.isArray(rows) ? rows : []).filter(row => row?.calendar_year === year);
+  const returned = rowsForYear(history?.records);
+  const stored = rowsForYear(sourceMetrics?.annual_records);
+  const amount = row => finiteNumber(row?.calendar_year_distribution_per_share);
+  if (history?.share_basis_status === 'unverified_incomplete_corporate_action_history'
+      || (history?.share_basis_status === 'verified_from_issuer_actions'
+          && history?.amount_verification_status !== 'verified')
+      || (producerCurrent && producer.status === 'unverified')) return result('unverified');
+  if (producerCurrent && producer.status === 'available') {
+    // The producer's coverage proof is about its stored annual value. Do not
+    // extend that proof to a partial normalized/raw series with a different sum.
+    const a = amount(returned[0]);
+    const b = amount(stored[0]);
+    if (returned.length !== 1 || stored.length !== 1 || a === null || b === null
+        || a < 0 || b < 0 || Math.abs(a - b) > 5e-9) return result('unverified');
+    return result('available');
+  }
+  // A historical legacy value can still be shown as reported. Absence of a
+  // producer coverage marker (including an old legacy assumed zero) is not an
+  // affirmative proof of the newly completed year. No extra reads are needed.
+  if (producerCurrent && producer.status === 'pending') return result('pending');
+  return result(returned.length || stored.length ? 'unverified' : 'pending');
+}
+
 function isFreshDividendBasis(basis, current) {
   if (!basis || !Array.isArray(basis.records)) return false;
   const basisTime = Date.parse(String(basis.generated_at || ''));
