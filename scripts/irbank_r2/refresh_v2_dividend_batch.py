@@ -30,6 +30,9 @@ TRANSIENT_FORECAST_REVIEW_REASONS = {
     "dividend_candidate_document_missing",
     "dividend_candidate_xbrl_missing",
 }
+NEWER_FORECAST_REVIEW_REASONS = TRANSIENT_FORECAST_REVIEW_REASONS - {"candidate_documents_unavailable"} | {
+    "unparseable_forecast_or_correction_document",
+}
 MAX_DISCLOSURE_LIST_PAGES = refresh.MAX_DISCLOSURE_LIST_PAGES
 MAX_FORECAST_DOCUMENTS = refresh.MAX_FORECAST_DOCUMENTS
 MAX_FORECAST_REQUESTS = MAX_DISCLOSURE_LIST_PAGES + MAX_FORECAST_DOCUMENTS
@@ -54,7 +57,7 @@ def complete_actual(item: dict[str, Any]) -> bool:
 
 
 def complete_forecast(item: dict[str, Any]) -> bool:
-    return item.get("forecast_status") == "empty" or (
+    return item.get("forecast_status") in ("empty", "unavailable") or (
         item.get("forecast_status") == "available" and isinstance(item.get("forecast"), dict)
     )
 
@@ -102,10 +105,17 @@ def forecast_period_state(item: dict[str, Any], now: datetime) -> str | None:
     return "expired" if (first or end) <= now.astimezone(JST).date() else "current"
 
 
+def newer_forecast_requires_review(item: dict[str, Any]) -> bool:
+    evidence = item.get("forecast_audit_evidence")
+    reason = evidence.get("reason") if isinstance(evidence, dict) else None
+    return (item.get("forecast_resolution") == "review_required"
+            and isinstance(reason, str) and reason in NEWER_FORECAST_REVIEW_REASONS)
+
+
 def forecast_waiting_for_source(item: dict[str, Any]) -> bool:
     evidence = item.get("forecast_audit_evidence")
     reason = evidence.get("reason") if isinstance(evidence, dict) else None
-    return item.get("forecast_resolution") == "xbrl_missing" or (
+    return newer_forecast_requires_review(item) or item.get("forecast_resolution") == "xbrl_missing" or (
         item.get("forecast_resolution") == "review_required"
         and isinstance(reason, str) and reason in TRANSIENT_FORECAST_REVIEW_REASONS
     )
@@ -228,6 +238,11 @@ def update_forecast(item: dict[str, Any], forecast: dict[str, Any] | None,
         item["forecast_audit_version"] = FORECAST_AUDIT_VERSION
         item["forecast_audit_checked_at"] = checked_at
         item["forecast_audit_evidence"] = audit.get("evidence") or {}
+        if forecast is None and newer_forecast_requires_review(item):
+            # The existing Worker treats empty/not_requested as gaps that may
+            # receive a dated issuer supplement. A known unreadable newer
+            # disclosure is not such a gap; prevent an older supplement.
+            item["forecast_status"] = "unavailable"
     item.pop("forecast_last_error", None)
     item.pop("forecast_last_attempt_at", None)
 
@@ -402,6 +417,10 @@ def main() -> int:
         if "forecast_status" not in item:
             item["forecast_status"] = "available" if isinstance(item.get("forecast"), dict) else "not_requested"
         item.setdefault("forecast", None)
+        # Preserve existing audit evidence from earlier runs without waiting
+        # for the next scheduled source check.
+        if item["forecast_status"] == "empty" and item["forecast"] is None and newer_forecast_requires_review(item):
+            item["forecast_status"] = "unavailable"
 
     previous_sync = existing.get("batch_sync")
     sync = dict(previous_sync) if isinstance(previous_sync, dict) else {}
@@ -582,6 +601,21 @@ def main() -> int:
     target_date = (backfill_started + timedelta(days=args.target_days)).date().isoformat()
     coverage_complete = (universe_complete and pending_forecast == 0
                          and (args.forecasts_only or pending_actual == 0))
+    # A complete scheduled check can still yield no confirmed forecast.
+    def confirmed_forecast(item: dict[str, Any]) -> bool:
+        if (forecast_period_state(item, now) != "current"
+                or item.get("forecast_last_error")
+                or item.get("forecast_audit_version") != FORECAST_AUDIT_VERSION):
+            return False
+        forecast = item["forecast"]
+        value = refresh.decimal_value(forecast.get("annual_dps_current_share_basis"))
+        return (forecast.get("status") == "available"
+                and item.get("forecast_resolution") in ("forecast_available", "explicit_zero_forecast")
+                and value is not None and value >= 0)
+
+    confirmed_forecasts = sum(confirmed_forecast(items[code]) for code in codes)
+    unconfirmed_forecasts = len(codes) - confirmed_forecasts
+    forecast_resolution_complete = universe_complete and pending_forecast == 0 and unconfirmed_forecasts == 0
     initial_completion_at = parse_time(sync.get("initial_backfill_complete_at"))
     if coverage_complete and initial_completion_at is None:
         initial_completion_at = now
@@ -638,6 +672,9 @@ def main() -> int:
         "minimum_days_remaining_at_200_per_day": minimum_days_remaining,
         "minimum_estimate_within_target": minimum_estimate_within_target,
         "coverage_complete": coverage_complete,
+        "forecast_resolution_complete": forecast_resolution_complete,
+        "confirmed_forecast_count": confirmed_forecasts,
+        "unconfirmed_forecast_count": unconfirmed_forecasts,
         "universe_source": (
             "irbank_securities_api_snapshot" if universe_complete
             else "irbank_securities_api_partial_snapshot"
@@ -687,6 +724,9 @@ def main() -> int:
         "failure_samples": failure_samples,
         "next_code": next_code,
         "coverage_complete": sync["coverage_complete"],
+        "forecast_resolution_complete": forecast_resolution_complete,
+        "confirmed_forecast_count": confirmed_forecasts,
+        "unconfirmed_forecast_count": unconfirmed_forecasts,
         "sha256": digest,
     }
     print(json.dumps(report, ensure_ascii=False))

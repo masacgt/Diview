@@ -194,6 +194,29 @@ class IrbankBatchPriorityTests(unittest.TestCase):
         self.assertEqual(result["batch_sync"]["last_run_priority_requests"], 2)
         self.assertEqual(result["batch_sync"]["next_code"], "1000")
 
+    def test_recent_review_is_checked_but_forecast_resolution_is_not_complete(self):
+        checked = datetime.now(timezone.utc).isoformat()
+        legacy = {
+            "forecast_status": "empty", "forecast_audit_version": 1, "forecast_checked_at": checked,
+            "forecast_resolution": "review_required",
+            "forecast_audit_evidence": {"reason": "unparseable_forecast_or_correction_document"},
+            "forecast": None, "actual_status": "empty", "actual_checked_at": checked,
+            "previous_forecast": {"annual_dps_current_share_basis": 100},
+        }
+
+        def forecast(*_args, **_kwargs):
+            self.fail("A freshly reviewed forecast should not repeat before the short recheck interval")
+
+        status, result = self.run_batch({"1000": legacy}, cap=200, remaining=200, forecast=forecast)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["batch_sync"]["coverage_complete"])
+        self.assertFalse(result["batch_sync"]["forecast_resolution_complete"])
+        self.assertEqual(result["batch_sync"]["confirmed_forecast_count"], 0)
+        self.assertEqual(result["batch_sync"]["unconfirmed_forecast_count"], 1)
+        self.assertEqual(result["items"]["1000"]["forecast_status"], "unavailable")
+        self.assertEqual(result["items"]["1000"]["previous_forecast"], legacy["previous_forecast"])
+        self.assertIsNone(result["items"]["1000"]["forecast"])
+
     def test_removed_cursor_resumes_at_next_code_instead_of_resetting(self):
         self.assertEqual(code_order(["1000", "1002", "1003"], "1001"), ["1002", "1003", "1000"])
 
@@ -359,9 +382,12 @@ class IrbankForecastParsingTests(unittest.TestCase):
             "evidence": {"reason": "dividend_candidate_document_missing"},
         })
         self.assertIsNone(item["forecast"])
+        self.assertEqual(item["forecast_status"], "unavailable")
         self.assertEqual(item["previous_forecast"], old)
         self.assertEqual(item["forecast_resolution"], "review_required")
         self.assertFalse(is_due(item, "forecast", None, now + timedelta(days=6), 60))
+        self.assertTrue(is_due(item, "forecast", None, now + timedelta(days=7), 60))
+        item["forecast_audit_evidence"]["reason"] = "unparseable_forecast_or_correction_document"
         self.assertTrue(is_due(item, "forecast", None, now + timedelta(days=7), 60))
         item["forecast_audit_evidence"]["reason"] = "candidate_document_limit"
         self.assertFalse(is_due(item, "forecast", None, now + timedelta(days=7), 60))
