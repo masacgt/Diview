@@ -604,6 +604,23 @@ class AssetDataRefreshTest {
 
     }
 
+    @Test fun detailBuyUpSimulatorChangesPreviewOnly() {
+        val vm = model()
+        fill(vm)
+        val shares = vm.holdings.value.first { it.code == "7203" }.shares
+        compose.setContent { KuroganeDividendTheme { StockDetailScreen("7203", vm) } }
+        val simulator = app.getString(R.string.stock_detail_text_12)
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(simulator))
+        compose.onNodeWithText(simulator).performClick()
+        fun preview(added: Int) = app.getString(R.string.stock_detail_text_13, added, shares + added)
+        compose.onNodeWithText(preview(100)).assertExists()
+        compose.onNodeWithText("+100").performScrollTo().performClick()
+        compose.onNodeWithText(preview(200)).assertExists()
+        compose.onNodeWithText("-100").performClick()
+        compose.onNodeWithText(preview(100)).assertExists()
+        assertEquals(shares, vm.holdings.value.first { it.code == "7203" }.shares)
+    }
+
     @Test fun noDividendQuoteIsShownAsNoDividendOnAssetAndDetailScreens() {
         quoteNoDividend = true
         val vm = model()
