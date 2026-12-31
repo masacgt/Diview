@@ -29,6 +29,7 @@ yf.config.debug.hide_exceptions = False
 
 import fetch_and_upload as collector
 from financial_revision import bump_financial_revision
+from calendar_year_completion import annual_completion_metrics
 from exchange_session_calendar import calendar_for_dates, latest_completed_xtks_session as select_latest_completed_xtks_session
 from irbank_universe import IRBANK_UNIVERSE_R2_KEY, validate_snapshot
 from monthly_price_calendar import last_xtks_session_in_december, last_xtks_session_of_month, normalize_december_price_point as normalize_monthly_price_point
@@ -2581,24 +2582,15 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     prior_dividend_payload = prior_current.get("dividend")
     previous_calendar_year_metrics = (prior_dividend_payload.get("calendar_year_metrics")
                                       if isinstance(prior_dividend_payload, dict) else None)
-    if action_status["dividends"] == "failed":
-        calendar_year_metrics = dict(previous_calendar_year_metrics) if isinstance(previous_calendar_year_metrics, dict) else {
-            "history_basis": "calendar_year_observed_distributions",
-            "annual_records": [],
-            "latest_completed_year": None,
-            "consecutive_increase_years": None,
-            "no_cut_years": None,
-            "status": "failed",
-            "source": "Yahoo Finance via yfinance",
-        }
-        if calendar_year_metrics.get("status") == "available":
-            calendar_year_metrics["status"] = "stale"
-    else:
-        calendar_year_metrics = calendar_year_dividend_metrics(
-            prior_dividends + dividends,
-            previous_calendar_year_metrics,
-            as_of,
-        )
+    calendar_year_metrics = annual_completion_metrics(
+        dividends, previous_calendar_year_metrics,
+        session=as_of, today=datetime.now(JST).date(),
+        retrieval=action_retrieval, prior_retrieval=prior_action_history,
+        action_status=action_status,
+        prior_action_status={"dividends": prior_field_status.get("dividend_history"),
+                             "splits": prior_field_status.get("split_history")},
+        updated_at=iso_now(), splits=splits,
+    )
     current = {
         "schema_version": 1,
         "code": code,

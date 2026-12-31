@@ -57,13 +57,13 @@ internal fun CompoundingSimulationSection(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val financialData by viewModel.financialData.collectAsStateWithLifecycle()
     LaunchedEffect(holdings.map { it.code }) { viewModel.refreshAnalysisFinancialDataIfDue() }
-    val currentYear = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).year
+    val currentYear by viewModel.financialCalendarYear.collectAsStateWithLifecycle()
     val comparisonYears = remember(holdings, financialData, taxRateMode, currentYear) {
         com.kurogane.dividend.model.DividendHistory.calculate(holdings, financialData, (currentYear - 5)..currentYear, taxRateMode)
     }
     val years = remember(comparisonYears, totalAnnualDiv, currentYear) {
         comparisonYears.drop(1).map { year ->
-            if (year.year == currentYear) year.copy(amount = totalAnnualDiv) else year
+            if (year.year == currentYear) year.copy(amount = totalAnnualDiv, pending = 0) else year
         }
     }
     var annualChartVisible by remember { mutableStateOf(false) }
@@ -96,7 +96,7 @@ internal fun CompoundingSimulationSection(
         }
     }
     var selectedYearIndex by remember { mutableIntStateOf(4) }
-    val knownYears = years.filter { it.amount != null }
+    val knownYears = years.filter { it.amount != null && it.pending == 0 }
     val firstPoint = knownYears.firstOrNull()
     val latestPoint = knownYears.lastOrNull()
     val spanYears = if (firstPoint != null && latestPoint != null) latestPoint.year - firstPoint.year else 0
@@ -258,7 +258,15 @@ internal fun CompoundingSimulationSection(
                 }
                 AdaptiveRow(Modifier.fillMaxWidth()) {
                     years.forEachIndexed { index, point ->
-                        Text(point.year.toString(), color = if (index == selectedIndex) PrimaryEmerald else OnSurfaceVariant, fontSize = AppTextSize.dense, fontWeight = if (index == selectedIndex) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(point.year.toString(), color = if (index == selectedIndex) PrimaryEmerald else OnSurfaceVariant,
+                                fontSize = AppTextSize.dense, fontWeight = if (index == selectedIndex) FontWeight.Bold else FontWeight.Normal,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                            if (point.pending > 0 || point.amount == null) {
+                                Text(stringResource(if (point.pending > 0) R.string.dividend_history_pending else R.string.not_available),
+                                    fontSize = AppTextSize.caption, color = OnSurfaceVariant, maxLines = 1, softWrap = false)
+                            }
+                        }
                     }
                 }
                 }
@@ -266,8 +274,8 @@ internal fun CompoundingSimulationSection(
                     Text(stringResource(R.string.annual_dividend_text_42), color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
                     AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         years.forEachIndexed { index, point ->
-                            val previousAmount = comparisonYears.getOrNull(index)?.amount
-                            val yearChange = if (point.amount != null && previousAmount != null) point.amount - previousAmount else null
+                            val previousAmount = comparisonYears.getOrNull(index)?.takeIf { it.pending == 0 }?.amount
+                            val yearChange = if (point.pending == 0 && point.amount != null && previousAmount != null) point.amount - previousAmount else null
                             val isSelected = index == selectedIndex
                             Card(Modifier.weight(1f).clickable { selectedYearIndex = index }, shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = if (isSelected) SurfaceContainerHigh else BackgroundDark), border = BorderStroke(0.5.dp, BorderBlue)) {
                                 Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -303,7 +311,9 @@ internal fun CompoundingSimulationSection(
                                 color = OnSurfaceVariant,
                                 fontSize = AppTextSize.dense
                             )
-                            AnimatedContent(targetState = money(selectedYear.amount),
+                            val amountLabel = if (selectedYear.pending > 0 && selectedYear.amount == null)
+                                stringResource(R.string.dividend_history_pending) else money(selectedYear.amount)
+                            AnimatedContent(targetState = amountLabel,
                                 transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
                                 label = "Selected year dividend") { amount ->
                                 Text(stringResource(R.string.annual_dividend_text_47, amount), color = OnSurface, fontWeight = FontWeight.Bold)
@@ -319,6 +329,9 @@ internal fun CompoundingSimulationSection(
                                 color = OnSurfaceVariant,
                                 fontSize = AppTextSize.dense
                             )
+                            if (selectedYear.pending > 0) {
+                                Text(stringResource(R.string.dividend_history_pending), color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                            }
                             Text(stringResource(R.string.annual_dividend_text_49 , money(selectedYear.amount?.div(12))), color = PrimaryEmerald, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
                         }
                     }

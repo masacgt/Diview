@@ -133,6 +133,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         foregroundPriceTimer?.cancel()
         foregroundPriceTimer = lifecycleScope.launch {
             while (isActive) {
+                viewModel.refreshForegroundFinancialYear()
                 viewModel.refreshForegroundPrices().join()
                 // No alarm, worker or background polling: wake only at midnight JST or
                 // the existing successful cache's 12-hour eligibility boundary.

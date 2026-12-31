@@ -1104,4 +1104,5 @@
     <string name="local_backup_pending_notice">次の保存時に再試行します。</string>
     <string name="local_backup_recovery_required">復元が必要です</string>
     <string name="local_backup_recovery_notice">未復元のデータがあります。既存のデータを保護するため、自動では復元しません。</string>
+    <string name="dividend_history_pending">&#x96C6;&#x8A08;&#x5F85;&#x3061;</string>
 </resources>

@@ -11,6 +11,8 @@ import kotlin.math.pow
 
 data class CalendarYearDividend(val year: Int, val dps: Double)
 
+data class CompletedCalendarYear(val year: Int, val status: String)
+
 data class IssuerFiscalYearDividend(
     val fiscalYear: Int, val reportedDps: Double?, val adjustedDps: Double?,
     val fiscalPeriod: String = fiscalYear.toString(), val currentShareBasisDps: Double? = null,
@@ -64,7 +66,8 @@ data class FinancialData(
     val referenceFiscalYear: Int? = null,
     val fiscalHistoryReferences: Map<Int, Double> = emptyMap(),
     val adjustedYears: Set<Int> = emptySet(),
-    val annualTargetMinimum: Double? = null
+    val annualTargetMinimum: Double? = null,
+    val completedCalendarYear: CompletedCalendarYear? = null
 ) {
     companion object {
         fun parse(root: JSONObject, expectedCode: String): FinancialData {
@@ -305,7 +308,13 @@ data class FinancialData(
                 referenceFiscalYear = reference?.optInt("year"),
                 fiscalHistoryReferences = fiscalReferences,
                 annualTargetMinimum = reference?.number("target_minimum")?.takeIf { it > 0.0 },
-                adjustedYears = issuerDividends.filter { it.currentShareBasisDps != null }.map { it.fiscalYear }.toSet())
+                adjustedYears = issuerDividends.filter { it.currentShareBasisDps != null }.map { it.fiscalYear }.toSet(),
+                completedCalendarYear = dividendPayload?.optJSONObject("completed_calendar_year")?.let { marker ->
+                    val year = marker.optInt("year", -1)
+                    val status = marker.optString("status")
+                    if (year in 1900..2100 && status in setOf("available", "pending", "unverified"))
+                        CompletedCalendarYear(year, status) else null
+                })
         }
     }
 }
