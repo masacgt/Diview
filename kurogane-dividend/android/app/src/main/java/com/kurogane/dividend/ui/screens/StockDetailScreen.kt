@@ -1,6 +1,8 @@
 package com.kurogane.dividend.ui.screens
 
 import com.kurogane.dividend.ui.components.AdaptiveRow
+import com.kurogane.dividend.ui.components.MarketFreshnessStrip
+import com.kurogane.dividend.model.MarketFreshness
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -867,6 +869,18 @@ fun StockDetailScreen(
                 )
             }
 
+            item {
+                val freshnessNow = java.time.ZonedDateTime.now(com.kurogane.dividend.time.JapanMarketDate.zone)
+                MarketFreshnessStrip(MarketFreshness.detail(
+                    japanese = currentHolding.category == com.kurogane.dividend.model.Category.JAPAN,
+                    displayedPrice = currentHolding.price, published = publishedQuotes[normalizedSecurityCode],
+                    security = resolvedSecurity, financial = financial,
+                    financialSavedDate = viewModel.financialCacheDateForDisplay(currentHolding.code),
+                    financialLoading = financialLoading, financialError = financialError,
+                    now = freshnessNow,
+                ), "detail_market_freshness")
+            }
+
             if (currentHolding.category == com.kurogane.dividend.model.Category.JAPAN && resolvedSecurity != null) item {
                 val security = resolvedSecurity
                 val checkedAt = security?.listingCheckedAt?.take(10)
@@ -883,8 +897,6 @@ fun StockDetailScreen(
                     val lastQuoteDate = publishedQuotes[normalizedSecurityCode]?.date?.toString()
                     StatusMessage("最新の終値は未取得です。表示価格がある場合は保存済みの過去の価格です。" +
                         (lastQuoteDate?.let { " 最終確認日: $it" } ?: ""))
-                } else {
-                    security?.marketPriceDate?.let { StatusMessage("終値の基準日: $it") }
                 }
             }
 

@@ -1,6 +1,9 @@
 package com.kurogane.dividend.ui.screens
 
 import com.kurogane.dividend.ui.components.AdaptiveRow
+import com.kurogane.dividend.ui.components.MarketFreshnessStrip
+import com.kurogane.dividend.model.MarketFreshness
+import com.kurogane.dividend.model.FreshnessPosition
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
 import com.kurogane.dividend.ui.components.DiviewSnackbarTone
 import com.kurogane.dividend.ui.components.showDiviewSnackbar
@@ -596,6 +599,13 @@ fun WatchlistScreen(
         ) {
             // Hero Card
             item {
+                val freshnessNow = java.time.ZonedDateTime.now(com.kurogane.dividend.time.JapanMarketDate.zone)
+                val freshnessResponse = viewModel.marketCatalogResponseAtForDisplay()
+                val freshness = remember(watchlist, publishedQuotes, listingData, dividendFinancials, freshnessResponse, freshnessNow.hour, freshnessNow.toLocalDate()) {
+                    MarketFreshness.portfolio(watchlist.filter { it.category == "jp" }.map { FreshnessPosition(it.code, it.price) },
+                        watchlist.count { it.category != "jp" }, publishedQuotes, listingData, dividendFinancials, freshnessNow, catalogResponseAtMillis = freshnessResponse)
+                }
+                MarketFreshnessStrip(freshness, "watchlist_market_freshness")
                 val holdings by viewModel.holdings.collectAsStateWithLifecycle()
                 val heldCodes = remember(holdings.map { it.code }) { holdings.mapTo(mutableSetOf()) { it.code } }
                 val heldCount = remember(watchlistCodes, heldCodes) {

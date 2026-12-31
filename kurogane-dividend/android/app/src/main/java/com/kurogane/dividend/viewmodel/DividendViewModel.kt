@@ -423,6 +423,12 @@ class DividendViewModel @JvmOverloads constructor(
     private var identities: Map<String, JapaneseSecurityIdentity> = emptyMap()
     private val _financialData = MutableStateFlow<Map<String, FinancialData>>(emptyMap())
     val financialData = _financialData.asStateFlow()
+
+    /** Existing successful local cache date, never a request/attempt timestamp. */
+    internal fun financialCacheDateForDisplay(code: String): String? =
+        runCatching { marketPreferences.getString("financial_date_${normalizeJapaneseSecurityCode(code)}", null) }.getOrNull()
+
+    internal fun marketCatalogResponseAtForDisplay(): Long? = priceRefreshJournal.lastResponseAtForDisplay()
     private val financialRevisionMutex = Mutex()
     @Volatile private var financialRevisionCheckedAt = 0L
     @Volatile private var cachedFinancialRevision: String? = null

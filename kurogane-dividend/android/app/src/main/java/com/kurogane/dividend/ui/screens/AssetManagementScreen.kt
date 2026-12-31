@@ -1,6 +1,9 @@
 package com.kurogane.dividend.ui.screens
 
 import com.kurogane.dividend.ui.components.AdaptiveRow
+import com.kurogane.dividend.ui.components.MarketFreshnessStrip
+import com.kurogane.dividend.model.MarketFreshness
+import com.kurogane.dividend.model.FreshnessPosition
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
 import com.kurogane.dividend.ui.components.DiviewSnackbarTone
 import com.kurogane.dividend.ui.components.showDiviewSnackbar
@@ -86,6 +89,8 @@ fun AssetManagementScreen(
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
     val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
+    val freshnessQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
+    val freshnessFinancials by viewModel.financialData.collectAsStateWithLifecycle()
     val reviewCodes = listingData.filterValues { com.kurogane.dividend.data.isIdentityQuarantined(it.identityStatus) || it.listingStatus == "inactive" }.keys
     val hasOldHoldingPrices = holdingsSnapshot.any { com.kurogane.dividend.data.normalizeJapaneseSecurityCode(it.code) in reviewCodes }
     val hasMissingJapaneseHoldingPrices = remember(viewModel, holdingsSnapshot) {
@@ -328,6 +333,14 @@ fun AssetManagementScreen(
             // ================= TOTAL ASSET HERO CARD =================
             item(key = "asset_summary", contentType = "summary") {
                 val summary by viewModel.assetManagementSummary.collectAsStateWithLifecycle()
+                val freshnessNow = java.time.ZonedDateTime.now(com.kurogane.dividend.time.JapanMarketDate.zone)
+                val freshnessResponse = viewModel.marketCatalogResponseAtForDisplay()
+                val freshness = remember(holdingsSnapshot, freshnessQuotes, listingData, freshnessFinancials, freshnessResponse, freshnessNow.hour, freshnessNow.toLocalDate()) {
+                    val active = holdingsSnapshot.filter { it.shares > 0 }
+                    MarketFreshness.portfolio(active.filter { it.category == Category.JAPAN }.map { FreshnessPosition(it.code, it.price) },
+                        active.count { it.category != Category.JAPAN }, freshnessQuotes, listingData, freshnessFinancials, freshnessNow, catalogResponseAtMillis = freshnessResponse)
+                }
+                MarketFreshnessStrip(freshness, "asset_market_freshness")
                 if (hasOldHoldingPrices) Text("要確認の銘柄があり、資産評価・利回りには保存済みの過去データが含まれます。",
                     color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                 val totalAssetsVal = summary.totalAssets

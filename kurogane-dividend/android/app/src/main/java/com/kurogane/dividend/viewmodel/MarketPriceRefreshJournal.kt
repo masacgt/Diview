@@ -13,6 +13,10 @@ internal class MarketPriceRefreshJournal(private val preferences: SharedPreferen
         preferences.getString(STATUS, null)
     )
 
+    // Receipt for the shared catalog response only; never a per-security quote timestamp.
+    fun lastResponseAtForDisplay(): Long? = runCatching { preferences.getLong(RESPONSE_AT, 0L) }
+        .getOrNull()?.takeIf { it > 0L }
+
     fun retryAfterAt(): Long = preferences.getLong(RETRY_AFTER_AT, 0L)
     fun lastAppliedRun(): String? = preferences.getString(APPLIED_RUN, null)
     fun lastCheckedRun(): String? = preferences.getString(CHECKED_RUN, lastAppliedRun())
