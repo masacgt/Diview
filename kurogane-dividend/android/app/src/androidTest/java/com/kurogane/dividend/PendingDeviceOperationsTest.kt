@@ -180,11 +180,13 @@ class PendingDeviceOperationsTest {
 
     @Test fun mixedAccountAddingNisaRequiresNewConfirmationAndCancelDoesNotChangeHolding() = mixedAccountEdit("複数口座", 200, 100)
 
-    private fun mixedAccountEdit(legacyLabel: String, newNisa: Int, newTaxable: Int) {
+    @Test fun legacyMissingTaxSplitRequiresActualQuantitiesNotAnAssumedZero() = mixedAccountEdit("複数口座", 100, 100, missingSplit = true)
+
+    private fun mixedAccountEdit(legacyLabel: String, newNisa: Int, newTaxable: Int, missingSplit: Boolean = false) {
         val code = "7203"
         val store = LocalImportStore(app)
         store.saveHoldings(requireNotNull(store.loadHoldings()).map {
-            if (it.code == code) it.copy(shares = 200, taxFreeShares = 100, accountType = legacyLabel) else it
+            if (it.code == code) it.copy(shares = 200, taxFreeShares = if (missingSplit) null else 100, accountType = legacyLabel) else it
         })
         val override = com.kurogane.dividend.data.DividendHistoryOverride(2023, 3100.0, 82.5, true, true)
         store.saveDividendHistoryOverrides(mapOf(code to listOf(override)))
@@ -225,17 +227,25 @@ class PendingDeviceOperationsTest {
         fun confirm() = compose.onNodeWithText("口座別の保有数量を確認しました（非課税・課税の内訳）").performScrollTo()
         fun save() = compose.onNodeWithText(app.getString(R.string.add_holding_label_2)).performScrollTo()
         openEditor()
-        nisa().assertTextEquals("100")
-        taxable().assertTextEquals("100")
+        val originalInput = if (missingSplit) "" else "100"
+        nisa().assertTextEquals(originalInput)
+        taxable().assertTextEquals(originalInput)
         save().assertIsNotEnabled()
         nisa().performTextReplacement("999")
         compose.onNodeWithText(app.getString(R.string.cancel)).performScrollTo().performClick()
         compose.waitUntil(10_000) { chosen.value == null }
         assertEquals(200, store.loadHoldings()!!.single { it.code == code }.shares)
-        assertEquals(100, store.loadHoldings()!!.single { it.code == code }.effectiveTaxFreeShares)
+        assertEquals(if (missingSplit) null else 100, store.loadHoldings()!!.single { it.code == code }.taxFreeShares)
         openEditor()
-        nisa().assertTextEquals("100")
-        taxable().assertTextEquals("100")
+        nisa().assertTextEquals(originalInput)
+        taxable().assertTextEquals(originalInput)
+        if (missingSplit) {
+            confirm().performClick()
+            save().assertIsNotEnabled()
+            nisa().performTextReplacement("100")
+            taxable().performTextReplacement("100")
+            save().assertIsNotEnabled()
+        }
         confirm().performClick()
         save().assertIsEnabled()
         nisa().performTextReplacement("2147483648")
