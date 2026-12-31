@@ -48,6 +48,16 @@ class WatchlistFilteringTest {
         )
     }
 
+    @Test
+    fun savedOrderSkipsHiddenCodesAndAppendsNewStocksInSourceOrder() {
+        val stocks = listOf(stock("A", "A"), stock("B", "B", "us"), stock("C", "C"), stock("D", "D"))
+        val visible = filterWatchlistStocks(stocks, "", "jp", emptyMap())
+        val order = listOf("B", "C", "removed")
+        assertEquals(visible, applyWatchlistOrder(visible, null))
+        assertEquals(listOf("C", "A", "D"), applyWatchlistOrder(visible, order).map { it.code })
+        assertEquals(listOf("B", "C", "A", "D"), applyWatchlistOrder(stocks, order).map { it.code })
+    }
+
     private fun stock(
         code: String,
         name: String,

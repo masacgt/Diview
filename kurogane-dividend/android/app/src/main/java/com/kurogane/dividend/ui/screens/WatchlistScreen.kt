@@ -234,36 +234,6 @@ private data class WatchlistProjectionSnapshot(
     val projection: com.kurogane.dividend.model.WatchlistProjection
 )
 
-private data class WatchlistListSnapshot(
-    val sourceStocks: List<WatchlistStock>,
-    val searchQuery: String,
-    val filterState: String,
-    val appliedOrderCodes: List<String>?,
-    val sortCriteria: String,
-    val sortDirection: String,
-    val metrics: WatchlistDerivedMetrics,
-    val filteredStocks: List<WatchlistStock>,
-    val sortedStocks: List<WatchlistStock>
-) {
-    fun matches(
-        stocks: List<WatchlistStock>,
-        query: String,
-        filter: String,
-        orderCodes: List<String>?,
-        criteria: String,
-        direction: String,
-        currentMetrics: WatchlistDerivedMetrics
-    ): Boolean {
-        return sourceStocks === stocks &&
-            searchQuery == query &&
-            filterState == filter &&
-            appliedOrderCodes == orderCodes &&
-            sortCriteria == criteria &&
-            sortDirection == direction &&
-            metrics === currentMetrics
-    }
-}
-
 private val EmptyWatchlistDerivedMetrics = WatchlistDerivedMetrics(
     currentYields = emptyMap(),
     averageYield = 0.0,
@@ -306,7 +276,7 @@ private fun sortWatchlist(
     if (direction == "desc") -comparison else comparison
 }
 
-private fun applyWatchlistOrder(
+internal fun applyWatchlistOrder(
     stocks: List<WatchlistStock>,
     orderCodes: List<String>?
 ): List<WatchlistStock> {
@@ -519,7 +489,7 @@ fun WatchlistScreen(
             sortWatchlist(watchlist, selection.criteria, selection.direction, emptyMap()).map { it.code }
         }
     }
-    val immediateFilteredStocks = remember(watchlist, searchQuery, filterState, watchlistMetrics) {
+    val filteredList = remember(watchlist, searchQuery, filterState, watchlistMetrics) {
         filterWatchlistStocks(
             stocks = watchlist,
             query = searchQuery,
@@ -527,41 +497,9 @@ fun WatchlistScreen(
             currentYields = watchlistMetrics.currentYields
         )
     }
-    val immediateSortedStocks = remember(immediateFilteredStocks, effectiveOrderCodes) {
-        applyWatchlistOrder(immediateFilteredStocks, effectiveOrderCodes)
+    val sortedList = remember(filteredList, effectiveOrderCodes) {
+        applyWatchlistOrder(filteredList, effectiveOrderCodes)
     }
-    var watchlistListSnapshot by remember(viewModel) { mutableStateOf<WatchlistListSnapshot?>(null) }
-    LaunchedEffect(watchlist, searchQuery, filterState, effectiveOrderCodes, sortCriteria, sortDirection, watchlistMetrics) {
-        val sourceStocks = watchlist
-        val sourceMetrics = watchlistMetrics
-        val sourceFilteredStocks = immediateFilteredStocks
-        val query = searchQuery
-        val filter = filterState
-        val orderCodes = effectiveOrderCodes
-        val criteria = sortCriteria
-        val direction = sortDirection
-        val prepared = withContext(Dispatchers.Default) {
-            val filtered = sourceFilteredStocks
-            val sorted = applyWatchlistOrder(filtered, orderCodes)
-            WatchlistListSnapshot(
-                sourceStocks = sourceStocks,
-                searchQuery = query,
-                filterState = filter,
-                appliedOrderCodes = orderCodes,
-                sortCriteria = criteria,
-                sortDirection = direction,
-                metrics = sourceMetrics,
-                filteredStocks = filtered,
-                sortedStocks = sorted
-            )
-        }
-        if (viewModel.watchlist.value === sourceStocks) watchlistListSnapshot = prepared
-    }
-    val currentListSnapshot = watchlistListSnapshot?.takeIf {
-        it.matches(watchlist, searchQuery, filterState, effectiveOrderCodes, sortCriteria, sortDirection, watchlistMetrics)
-    }
-    val filteredList = currentListSnapshot?.filteredStocks ?: immediateFilteredStocks
-    val sortedList = currentListSnapshot?.sortedStocks ?: immediateSortedStocks
     val activeWatchlistStocks = remember(sortedList, exitingWatchlistStocks) {
         sortedList.filterNot { stock -> exitingWatchlistStocks.any { it.code == stock.code } }
     }
