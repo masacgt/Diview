@@ -2164,7 +2164,7 @@ class DailySyncRecoveryTests(TestCase):
     DAY = date(2026, 12, 30)
     FAILED_CODE = "1020"
 
-    def prepare(self, directory, failure):
+    def prepare(self, directory, failure, *, extra_catalog_fields=None):
         day = self.DAY.isoformat()
         # Nineteen current closes of twenty meet the existing 95% gate.
         codes = [str(code) for code in range(1001, 1021)]
@@ -2190,7 +2190,8 @@ class DailySyncRecoveryTests(TestCase):
         def collect(client, bucket, code, symbol, session_date, **kwargs):
             calls.append(code)
             failure(code, kwargs["attempt_count"])
-            row = {"code": code, "name": code, "status": "ok", "price": 120, "quote_date": day}
+            row = {"code": code, "name": code, "status": "ok", "price": 120, "quote_date": day,
+                   **(extra_catalog_fields or {}).get(code, {})}
             store.write(client, bucket, sync.object_key("securities", symbol, "sync.json"), {
                 "status": "ok", "last_success_session_date": day,
             })
@@ -2297,3 +2298,17 @@ class DailySyncRecoveryTests(TestCase):
             self.assertEqual(report["previous_market_data_date"], previous["market_data_date"])
             self.assertEqual(report["requested_session_date"], self.DAY.isoformat())
             self.assertEqual([row["code"] for row in report["top_level_failures"]], ["1019", self.FAILED_CODE])
+
+    def test_daily_income_advice_publication_excludes_etf_without_removing_it_from_market_catalog(self):
+        fields = {
+            code: {"security_type": kind, "income_advice": {"code": code}}
+            for code, kind in [("1001", "equity"), ("1002", "etf"), ("1003", "reit")]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            store, _, _, _ = self.prepare(Path(temporary), lambda *_: None, extra_catalog_fields=fields)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            catalog = store.documents[sync.object_key("catalog", "current.json")]
+            advice = store.documents[sync.object_key("derived", "income_advice", "current.json")]
+            self.assertEqual([row["code"] for row in catalog["items"][:3]], ["1001", "1002", "1003"])
+            self.assertEqual([row["code"] for row in advice["items"]], ["1001", "1003"])
+            self.assertEqual(advice["generation"], catalog["generation"])
