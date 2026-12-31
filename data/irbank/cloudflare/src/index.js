@@ -1,6 +1,7 @@
 import { annualOnly, applyDividendPolicy } from './dividend-policy.mjs';
 import { readFeedback, saveFeedback } from './feedback.mjs';
 import { safelyDeliverFeedbackEmail, retryFeedbackEmails } from './feedback-email.mjs';
+import { privacyPolicyResponse } from './privacy-policy.mjs';
 import financialUnitContract from './financial_unit_contract.json' with { type: 'json' };
 import jpxReitMarketMaster from './jpx_reit_market_master.json' with { type: 'json' };
 import { withMarketReadCache, sharedMarketJson, sharedMarketDocuments } from './market-read-cache.mjs';
@@ -2812,8 +2813,14 @@ export class RateLimitCounter {
 
 export default {
   async fetch(request, env, ctx) {
-    env = withMarketReadCache(env);
     const url = new URL(request.url);
+
+    if ((url.pathname === '/privacy' || url.pathname === '/privacy-policy')
+        && (request.method === 'GET' || request.method === 'HEAD')) {
+      return privacyPolicyResponse(request.method);
+    }
+
+    env = withMarketReadCache(env);
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: json(null).headers });
 
