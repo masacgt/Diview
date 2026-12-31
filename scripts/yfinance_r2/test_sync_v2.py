@@ -974,7 +974,7 @@ class R2MetricsTests(TestCase):
             "symbol": "7203.T",
             "year": 2025,
             "points": [{"month": "2025-12", "date": "2025-12-30", "close": 100.0}],
-            "updated_at": "old",
+            "updated_at": "2026-01-01T00:00:00Z",
             "source": "Yahoo Finance via yfinance",
         }
         client = Client({
@@ -987,7 +987,30 @@ class R2MetricsTests(TestCase):
         self.assertEqual(client.list_count, 2)
         self.assertEqual(client.get_count, 1)
         self.assertEqual(client.delete_count, 0)
+        self.assertEqual(client.put_count, 0)
+        self.assertEqual(json.loads(client.objects[hot_key]), existing)
+
+        # A changed point must still be persisted; then the same point is a no-op.
+        corrected = {**existing["points"][0], "close": 110.0}
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [corrected], as_of=date(2026, 10, 16))
         self.assertEqual(client.put_count, 1)
+        self.assertEqual(json.loads(client.objects[hot_key])["points"], [corrected])
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [corrected], as_of=date(2026, 10, 16))
+        self.assertEqual(client.put_count, 1)
+
+        # When a partition crosses the hot/archive cutoff, archive must be
+        # written and checked before deleting its old hot copy.
+        archive_key = sync.object_key("archive", "prices", "monthly", safe, "2025.json")
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1))
+        self.assertEqual(client.put_count, 2)
+        self.assertNotIn(hot_key, client.objects)
+        self.assertEqual(json.loads(client.objects[archive_key])["points"], [corrected])
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1))
+        self.assertEqual(client.put_count, 2)
 
 
 class EventPartitionPersistenceTests(TestCase):
