@@ -162,5 +162,46 @@ class ListingMasterTests(unittest.TestCase):
         self.assertEqual(by_code["4444"]["listing_checked_at"], "2026-12-29T00:00:00Z")
 
 
+class IdentityReuseTests(unittest.TestCase):
+    def test_known_conflict_sticks_and_reactivation_never_guesses_identity(self):
+        from sync_v2 import security_identity
+        previous = {"edinet_code": "E00001", "isin": "JP3633400001", "status": "active"}
+        same_issuer = security_identity(previous, {"edinet_code": "E00001", "name": "Renamed"})
+        self.assertEqual(same_issuer["identity_status"], "verified")
+        conflict = security_identity(previous, {"edinet_code": "E00002"})
+        self.assertEqual(conflict["identity_status"], "review_required")
+        self.assertEqual(conflict["known_edinet_code"], "E00001")
+        self.assertEqual(security_identity({**conflict, "status": "active"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
+        self.assertEqual(security_identity({"status": "inactive"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
+        self.assertEqual(security_identity({**previous, "status": "inactive"}, {"edinet_code": "E00001"})["identity_status"], "review_required")
+        self.assertEqual(security_identity({**previous, "status": "inactive"}, {"isin": "JP3633400001"})["identity_status"], "verified")
+        self.assertEqual(security_identity({"status": "active"}, {"edinet_code": "E00001"})["identity_status"], "unverified")
+
+    def test_isin_checksum_and_irbank_sticky_conflict(self):
+        from irbank_universe import issuer_metadata
+        self.assertEqual(issuer_metadata({"isin": "JP3633400001"}), {"isin": "JP3633400001"})
+        self.assertEqual(issuer_metadata({"isin": "JP3633400002"}), {})
+        item = {"code": "7203", "edinet_code": "E00001", "isin": "JP3633400001",
+                "universe_identity_status": "conflict", "actual": {"dps": 90}}
+        old = {"7203": item}
+        eligible, blocked = batch.reconcile_shared_issuer_cohort(
+            [{"code": "7203", "edinet_code": "E00001", "isin": "JP3633400001"}], old)
+        self.assertEqual(eligible, [])
+        self.assertEqual(blocked, ["7203"])
+        self.assertEqual(old["7203"]["actual"], {"dps": 90})
+
+    def test_identity_quarantine_skips_all_mutable_quote_reads(self):
+        import sync_v2
+        from datetime import date
+        from unittest.mock import Mock
+        with patch.object(sync_v2, "read_json") as read, patch.object(sync_v2, "catalog_item_from_documents") as produce:
+            result = sync_v2.publish_catalog(Mock(), "bucket",
+                [{"security_code_display": "7203", "identity_status": "review_required"}],
+                date(2026, 12, 30), {"items": [{"code": "7203", "price": 3000}]})
+        self.assertEqual(result["items"], [])
+        read.assert_not_called()
+        produce.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

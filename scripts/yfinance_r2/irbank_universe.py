@@ -17,7 +17,16 @@ SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
 MIN_SECURITY_COUNT = 3500
 ISSUER_METADATA_VERSION = 1
 EDINET_CODE_RE = re.compile(r"^[EG]\d{5}$")
-ISSUER_FIELDS = ("edinet_code", "name", "market", "industry")
+ISSUER_FIELDS = ("edinet_code", "isin", "name", "market", "industry")
+
+
+def valid_isin(value: str) -> bool:
+    if not re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", value):
+        return False
+    digits = "".join(str(ord(ch) - 55) if ch.isalpha() else ch for ch in value)
+    return sum(int(ch) * (2 if i % 2 else 1) // 10
+               + int(ch) * (2 if i % 2 else 1) % 10
+               for i, ch in enumerate(reversed(digits))) % 10 == 0
 
 
 def issuer_metadata(row: dict[str, Any]) -> dict[str, str]:
@@ -33,6 +42,10 @@ def issuer_metadata(row: dict[str, Any]) -> dict[str, str]:
         if field == "edinet_code":
             value = value.upper()
             if not EDINET_CODE_RE.fullmatch(value):
+                continue
+        if field == "isin":
+            value = value.upper()
+            if not valid_isin(value):
                 continue
         result[field] = value
     return result

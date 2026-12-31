@@ -85,6 +85,9 @@ fun AssetManagementScreen(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
+    val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
+    val reviewCodes = listingData.filterValues { it.identityStatus == "review_required" || it.listingStatus == "inactive" }.keys
+    val hasOldHoldingPrices = holdingsSnapshot.any { com.kurogane.dividend.data.normalizeJapaneseSecurityCode(it.code) in reviewCodes }
     val hasMissingJapaneseHoldingPrices = remember(viewModel, holdingsSnapshot) {
         viewModel.hasMissingJapaneseHoldingPrices()
     }
@@ -325,6 +328,8 @@ fun AssetManagementScreen(
             // ================= TOTAL ASSET HERO CARD =================
             item(key = "asset_summary", contentType = "summary") {
                 val summary by viewModel.assetManagementSummary.collectAsStateWithLifecycle()
+                if (hasOldHoldingPrices) Text("要確認の銘柄があり、資産評価・利回りには保存済みの過去データが含まれます。",
+                    color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                 val totalAssetsVal = summary.totalAssets
                 val totalCostVal = summary.totalCost
                 val totalGainVal = summary.totalGain
@@ -916,6 +921,9 @@ fun AssetManagementScreen(
                                             maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        if (com.kurogane.dividend.data.normalizeJapaneseSecurityCode(holding.code) in reviewCodes) {
+                                            Text("要確認・過去データ", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                        }
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),

@@ -44,7 +44,7 @@ function environment(limit = 1, storageFails = false) {
     APP_DEFINITIONS: { get: async () => null },
     RATE_LIMITER: rateLimiter(limit),
     MARKET_DATA: {
-      get: async () => ({ json: async () => ({ security: { code: '7203' }, financials: { annual: [{ fiscal_year: '2026/03' }] }, dividends: { records: [{ fiscal_year: 2025, annual_dps_adjusted: 10 }] }, valuation: { history: [] }, officers: ['private-not-needed'] }) }),
+      get: async key => key === 'market/yfinance/v2/manifest.json' ? null : ({ json: async () => ({ security: { code: '7203' }, financials: { annual: [{ fiscal_year: '2026/03' }] }, dividends: { records: [{ fiscal_year: 2025, annual_dps_adjusted: 10 }] }, valuation: { history: [] }, officers: ['private-not-needed'] }) }),
       list: async () => ({ objects: [], truncated: false }),
     },
     DB: { prepare: sql => ({ bind: (...values) => ({

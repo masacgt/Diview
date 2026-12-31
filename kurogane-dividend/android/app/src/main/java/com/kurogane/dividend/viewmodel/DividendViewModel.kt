@@ -1571,7 +1571,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun registerResolvedAllocations(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, replaceExisting: Boolean = false): Boolean {
         restoration.await()
-        if (security != null && !security.code.equals(code, true)) return false
+        if (security != null && (!security.code.equals(code, true) || security.identityStatus == "review_required")) return false
         val registered = saveMutex.withLock {
             // Publish only after a durable save. Once writing starts, finish the transaction even
             // if the sheet closes; otherwise a retry could add the same shares twice.
@@ -1666,6 +1666,8 @@ class DividendViewModel @JvmOverloads constructor(
             listingCheckedAt = json.stringOrNull("listing_checked_at"),
             quoteStatus = json.stringOrNull("quote_status"),
             edinetCode = json.stringOrNull("edinet_code"),
+            isin = json.stringOrNull("isin"),
+            identityStatus = json.stringOrNull("identity_status"),
             industry = json.stringOrNull("industry"),
             marketYieldRate = json.doubleOrNull("market_yield_rate"),
             isNoDividendConfirmed = json.optBoolean("is_no_dividend_confirmed"),
@@ -1731,6 +1733,8 @@ class DividendViewModel @JvmOverloads constructor(
             put("listing_checked_at", security.listingCheckedAt ?: JSONObject.NULL)
             put("quote_status", security.quoteStatus ?: JSONObject.NULL)
             put("edinet_code", security.edinetCode ?: JSONObject.NULL)
+            put("isin", security.isin ?: JSONObject.NULL)
+            put("identity_status", security.identityStatus ?: JSONObject.NULL)
             put("is_no_dividend_confirmed", security.isNoDividendConfirmed)
             put("has_dividend_status", security.hasDividendStatus)
             put("data_retrieval", retrieval ?: JSONObject.NULL)
@@ -1748,7 +1752,7 @@ class DividendViewModel @JvmOverloads constructor(
     private fun cacheSecurityQuoteValues(security: CloudflareSecurity) {
         // Removal from the source universe is not evidence of zero prices or dividends.
         // Preserve the existing local observation; lifecycle metadata is cached separately.
-        if (security.listingStatus == "inactive") return
+        if (security.listingStatus == "inactive" || security.identityStatus == "review_required") return
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
             val cachedPrices = quoteReader.readCachedPrices()
@@ -1853,7 +1857,16 @@ class DividendViewModel @JvmOverloads constructor(
                     quoteReader.readCachedPrices()[normalized] == null
                 recordFetchOutcome(attemptKey, missingPrice)
             }.getOrNull() ?: return cached
-            val enriched = withContext(Dispatchers.IO) {
+            val prior = cached
+            val mismatch = prior?.identityStatus == "review_required" || fetched.identityStatus == "review_required" ||
+                (prior?.edinetCode != null && fetched.edinetCode != null && prior.edinetCode != fetched.edinetCode) ||
+                (prior?.isin != null && fetched.isin != null && prior.isin != fetched.isin)
+            val enriched = if (mismatch) {
+                // Never relabel or import another issuer into existing local records.
+                (prior ?: fetched).copy(identityStatus = "review_required", quoteStatus = "unavailable",
+                    marketPrice = null, marketPriceDate = null, annualDividendPerShare = null,
+                    marketYieldRate = null, isNoDividendConfirmed = false, hasDividendStatus = false)
+            } else withContext(Dispatchers.IO) {
                 fetched.copy(
                     name = if (fetched.listingStatus == "active") fetched.name else japaneseDisplayName(fetched.code, fetched.name),
                     industry = runCatching {
@@ -1894,6 +1907,7 @@ class DividendViewModel @JvmOverloads constructor(
         } else {
             cached
         } ?: return null
+        if (security.identityStatus == "review_required") return security
         if ((security.annualDividendPerShare ?: 0.0) <= 0.0) {
             runCatchingCancellable { fetchFinancialData(security.code) }
         }
@@ -2180,7 +2194,10 @@ class DividendViewModel @JvmOverloads constructor(
         val changedRun = probe?.generation?.let {
             it != checkedRun && (checkedRun == null || it.take(10) >= checkedRun.take(10))
         } == true
-        val shouldFetchPrices = regularPriceRefreshDue || changedRun
+        val changedIdentityReview = probe?.identityReviewRevision?.let {
+            it != marketPreferences.getString("checked_identity_review_revision", null)
+        } == true
+        val shouldFetchPrices = regularPriceRefreshDue || changedRun || changedIdentityReview
         if (pricesOnly && !shouldFetchPrices) return
         val needsAnnualDpsRefresh = marketPreferences.getInt("annual_dps_contract_version", 0) < ANNUAL_DPS_CONTRACT_VERSION
         val dpsAttemptKey = "annual_dps_contract_refresh_attempt_at"
@@ -2217,6 +2234,20 @@ class DividendViewModel @JvmOverloads constructor(
                 snapshot
             }
         } else null
+        val identitySnapshot = targetedPriceSnapshot?.getOrNull() ?: probe
+        identitySnapshot?.identityReviewCodes?.intersect(notificationPriceCodes)?.forEach { code ->
+            val prior = cachedCloudflareSecurity(code)
+            val name = prior?.name ?: _holdings.value.firstOrNull { normalizeJapaneseSecurityCode(it.code) == code }?.name ?: code
+            val marker = (prior ?: CloudflareSecurity(code, name, null, null)).copy(
+                identityStatus = "review_required", quoteStatus = "unavailable", marketPrice = null,
+                marketPriceDate = null, annualDividendPerShare = null, marketYieldRate = null,
+                isNoDividendConfirmed = false, hasDividendStatus = false
+            )
+            cacheCloudflareSecuritySnapshot(marker)
+        }
+        identitySnapshot?.takeIf { it.isComplete }?.identityReviewRevision?.let {
+            marketPreferences.edit().putString("checked_identity_review_revision", it).apply()
+        }
         val heldCodeSet = heldCodes.toSet()
         val reusedHeldQuotes = targetedPriceSnapshot?.getOrNull()?.quotes
             ?.filterKeys { it in heldCodeSet }
@@ -2683,7 +2714,7 @@ class DividendViewModel @JvmOverloads constructor(
     private val holdingAllocator = HoldingAllocator({ _watchlist.value }, quoteReader::readCachedPrices)
 
     private fun allocatedHolding(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, holdings: List<Holding>, replaceExisting: Boolean = false): Holding? {
-        if (!restoration.isCompleted || holdingsLoadFailed) return null
+        if (!restoration.isCompleted || holdingsLoadFailed || security?.identityStatus == "review_required") return null
         return holdingAllocator.allocate(code, allocations, security, holdings, replaceExisting)
     }
 

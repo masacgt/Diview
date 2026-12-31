@@ -158,7 +158,9 @@ data class CloudflareSecurity(
     val listingStatus: String? = null,
     val listingCheckedAt: String? = null,
     val quoteStatus: String? = null,
-    val edinetCode: String? = null
+    val edinetCode: String? = null,
+    val isin: String? = null,
+    val identityStatus: String? = null
 )
 
 data class CloudflareDataRetrieval(
@@ -221,7 +223,9 @@ data class CloudflarePriceCatalogSnapshot(
     val marketDataDate: String?,
     val generation: String? = null,
     val isComplete: Boolean = true,
-    val retryAfterSeconds: Long? = null
+    val retryAfterSeconds: Long? = null,
+    val identityReviewRevision: String? = null,
+    val identityReviewCodes: Set<String> = emptySet()
 )
 
 data class CloudflareIncomeAdviceCandidate(
@@ -346,7 +350,9 @@ class CloudflareMarketRepository(
         searchResults.get(key)?.let { return@withContext it }
         val encoded = URLEncoder.encode(key, Charsets.UTF_8.name())
         val root = getJson("/api/v1/security-search?q=$encoded")
-        searchResults.observeGeneration(root.stringOrNull("generation"))
+        searchResults.observeGeneration(root.stringOrNull("generation")?.let {
+            "$it|"+(root.stringOrNull("identity_review_revision") ?: "")
+        })
         val rows = root.optJSONArray("items") ?: return@withContext emptyList()
         val hits = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
@@ -474,7 +480,9 @@ class CloudflareMarketRepository(
     }
 
     private fun cacheSearchCatalog(root: JSONObject, loadedAt: Long): Map<String, CloudflareSearchQuote> {
-        searchResults.observeGeneration(root.stringOrNull("generation"))
+        searchResults.observeGeneration(root.stringOrNull("generation")?.let {
+            "$it|"+(root.stringOrNull("identity_review_revision") ?: "")
+        })
         val rows = root.optJSONArray("items")
             ?: throw IOException("Cloudflareの銘柄カタログにitemsがありません")
         val quotes = buildMap {
@@ -545,10 +553,19 @@ class CloudflareMarketRepository(
             it.has("yield_basis") || it.has("trailing_12_month_per_share") || it.optJSONObject("field_status") != null
         }
         val listingStatus = root.stringOrNull("listing_status")
-        if (listingStatus == "inactive") searchResults.forgetCode(normalized)
+        val identityStatus = root.stringOrNull("identity_status")
+        if (listingStatus == "inactive" || identityStatus == "review_required") searchResults.forgetCode(normalized)
         // Explicitly unavailable current listings must not be resurrected from an older bulk quote cache.
-        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" &&
+        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && identityStatus != "review_required" &&
             root.stringOrNull("quote_status") != "unavailable") runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
+        require(root.optString("code", normalized).equals(normalized, true)) { "Security response code mismatch" }
+        if (identityStatus == "review_required") return@withContext CloudflareSecurity(
+            code = normalized, name = root.optString("name").ifBlank { normalized },
+            annualDividendPerShare = null, marketPrice = null,
+            listingStatus = listingStatus, listingCheckedAt = root.stringOrNull("listing_checked_at"),
+            quoteStatus = "unavailable", edinetCode = root.stringOrNull("edinet_code"),
+            isin = root.stringOrNull("isin"), identityStatus = identityStatus
+        )
         val marketQuote = root.optJSONObject("market_price")
         val detailPrice = marketQuote?.numberOrNull("close")
             ?: root.numberOrNull("market_price")
@@ -594,6 +611,8 @@ class CloudflareMarketRepository(
             listingCheckedAt = root.stringOrNull("listing_checked_at"),
             quoteStatus = root.stringOrNull("quote_status"),
             edinetCode = root.stringOrNull("edinet_code"),
+            isin = root.stringOrNull("isin"),
+            identityStatus = identityStatus,
             isNoDividendConfirmed = if (root.hasDividendStatus()) root.hasConfirmedNoDividend()
                 else catalogQuote?.isNoDividendConfirmed == true,
             hasDividendStatus = root.hasDividendStatus() || catalogQuote?.hasDividendStatus == true,
@@ -705,6 +724,9 @@ class CloudflareMarketRepository(
 
         val requestedDate = marketDataDate.toString()
         var generation = expectedRunId
+        var identityRevision: String? = null
+        var identityRevisionObserved = false
+        val identityCodes = linkedSetOf<String>()
         val quotes = linkedMapOf<String, CloudflareMarketQuote>()
         for (batch in requestedCodes.chunked(NOTIFICATION_PRICE_BATCH_SIZE)) {
             val requestBody = JSONObject()
@@ -730,19 +752,23 @@ class CloudflareMarketRepository(
                 val retryable = error.status == 408 || error.status == 425 || error.status == 429 || error.status in 500..599
                 if (generation == null || !retryable) throw error
                 return@withContext CloudflarePriceCatalogSnapshot(
-                    quotes = quotes.toMap(),
+                    quotes = quotes.filterKeys { it !in identityCodes },
                     marketDataDate = generation.take(10),
                     generation = generation,
                     isComplete = false,
-                    retryAfterSeconds = error.retryAfterSeconds
+                    retryAfterSeconds = error.retryAfterSeconds,
+                    identityReviewRevision = identityRevision,
+                    identityReviewCodes = identityCodes.toSet()
                 )
             } catch (error: IOException) {
                 if (generation == null) throw error
                 return@withContext CloudflarePriceCatalogSnapshot(
-                    quotes = quotes.toMap(),
+                    quotes = quotes.filterKeys { it !in identityCodes },
                     marketDataDate = generation.take(10),
                     generation = generation,
-                    isComplete = false
+                    isComplete = false,
+                    identityReviewRevision = identityRevision,
+                    identityReviewCodes = identityCodes.toSet()
                 )
             }
             val responseGeneration = response.optString("run_id").trim()
@@ -757,9 +783,22 @@ class CloudflareMarketRepository(
                 throw IOException("Cloudflareの銘柄別価格応答でカタログ世代が一致しません")
             }
             generation = responseGeneration
+            val responseIdentityRevision = response.stringOrNull("identity_review_revision")
+            if (identityRevisionObserved && identityRevision != responseIdentityRevision)
+                throw IOException("Issuer identity review revision changed during price refresh")
+            identityRevision = responseIdentityRevision
+            identityRevisionObserved = true
+            response.optJSONArray("identity_review_codes")?.let { rows ->
+                for (i in 0 until rows.length()) {
+                    val code = rows.optString(i)
+                    if (isSecurityCode(code)) identityCodes += code
+                }
+            }
+            searchResults.observeGeneration("$generation|"+(identityRevision ?: ""))
             // Do not keep requesting additional batches if today's catalog is not published yet.
             if (requireExactSession && responseMarketDate != requestedDate) {
-                return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), responseMarketDate, generation)
+                return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), responseMarketDate, generation,
+                    identityReviewRevision = identityRevision, identityReviewCodes = identityCodes.toSet())
             }
 
             val items = response.optJSONArray("items")
@@ -790,7 +829,8 @@ class CloudflareMarketRepository(
                 )
             }
         }
-        CloudflarePriceCatalogSnapshot(quotes, generation?.take(10), generation)
+        CloudflarePriceCatalogSnapshot(quotes.filterKeys { it !in identityCodes }, generation?.take(10), generation,
+            identityReviewRevision = identityRevision, identityReviewCodes = identityCodes.toSet())
     }
 
     private fun isIsoDate(value: String): Boolean = runCatching {

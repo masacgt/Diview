@@ -338,7 +338,11 @@ def reconcile_shared_issuer_cohort(
             prior = str(item.get("edinet_code") or "")
             has_history = any(isinstance(item.get(field), dict)
                               for field in ("actual", "forecast", "previous_forecast"))
-            if (prior and prior != expected) or (has_history and not prior):
+            known_isin = item.get("isin")
+            current_isin = security.get("isin")
+            previous_review = item.get("universe_identity_status") in {"conflict", "unverified"}
+            if (previous_review or (prior and prior != expected) or (has_history and not prior)
+                    or (known_isin and current_isin and known_isin != current_isin)):
                 item["universe_identity_status"] = "conflict" if prior else "unverified"
                 item["universe_edinet_code"] = expected
                 conflicts.append(code)
@@ -346,6 +350,8 @@ def reconcile_shared_issuer_cohort(
             item["universe_identity_status"] = "confirmed"
             item["universe_edinet_code"] = expected
             item["edinet_code"] = expected
+            if security.get("isin"):
+                item["isin"] = security["isin"]
             if security.get("name"):
                 item["name"] = security["name"]
         safe.append(security)
@@ -461,6 +467,8 @@ def main() -> int:
             item["universe_identity_status"] = "confirmed"
             item["universe_edinet_code"] = security["edinet_code"]
             item["universe_checked_at"] = shared_checked_at
+            if security.get("isin"):
+                item["isin"] = security["isin"]
         if "market" in security:
             item["market"] = security.get("market")
         if "industry" in security:

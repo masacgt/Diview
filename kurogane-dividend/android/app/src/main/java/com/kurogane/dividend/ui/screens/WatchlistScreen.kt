@@ -301,6 +301,8 @@ fun WatchlistScreen(
     val feedbackView = LocalView.current
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val watchlist by viewModel.watchlist.collectAsStateWithLifecycle()
+    val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
+    val reviewCodes = listingData.filterValues { it.identityStatus == "review_required" || it.listingStatus == "inactive" }.keys
     val dividendFinancials by viewModel.financialData.collectAsStateWithLifecycle()
     val publishedQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
     val incomeAdviceCatalog by viewModel.incomeAdviceCatalog.collectAsStateWithLifecycle()
@@ -584,7 +586,10 @@ fun WatchlistScreen(
     }
     val badgeWidth = with(LocalDensity.current) { widestBadgeTextPx.toDp() } + 34.dp
 
-    val readyCount = watchlistMetrics.readyCount
+    val readyCount = (watchlistMetrics.readyCount - watchlist.count { stock ->
+        com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes &&
+            (watchlistMetrics.currentYields[stock.code] ?: 0.0) >= stock.targetYield
+    }).coerceAtLeast(0)
 
     Scaffold(
         containerColor = BackgroundDark,
@@ -1047,14 +1052,15 @@ fun WatchlistScreen(
                 val currentYield = watchlistMetrics.currentYields[stock.code]
                     ?: stock.yfinanceYieldRate?.takeIf { it.isFinite() && it in 0.0..100.0 }
                     ?: com.kurogane.dividend.model.PortfolioMath.yieldPercent(stock.dps, stock.price)
-                val currentYieldLabel = stringResource(R.string.stock_detail_text_4)
+                val requiresReview = com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes
+                val currentYieldLabel = if (requiresReview) "過去の参考利回り" else stringResource(R.string.stock_detail_text_4)
                 val currentYieldDisplay = com.kurogane.dividend.model.formatDividendYieldDisplay(
                     currentYield,
                     stock.isNoDividendConfirmed
                 )
                 val useCompactYieldValue = LocalDensity.current.fontScale >= 1.8f
-                val isReached = currentYield >= stock.targetYield
-                val isClose = !isReached && (currentYield >= (stock.targetYield - 0.25))
+                val isReached = !requiresReview && currentYield >= stock.targetYield
+                val isClose = !requiresReview && !isReached && (currentYield >= (stock.targetYield - 0.25))
                 val yieldAchievement = (currentYield / stock.targetYield * 100.0).coerceIn(0.0, 100.0)
                 val targetPriceGap = kotlin.math.abs(stock.price - stock.targetPrice)
                 val targetPriceGapText = when {
@@ -1063,9 +1069,9 @@ fun WatchlistScreen(
                     else -> resources.getString(R.string.watchlist_label_23)
                 }
                 
-                val dynamicBadge = badgeTextFor(stock)
+                val dynamicBadge = if (requiresReview) "要確認" else badgeTextFor(stock)
 
-                val badgeColor = if (isReached) {
+                val badgeColor = if (requiresReview) OnSurfaceVariant else if (isReached) {
                     StatusSuccess
                 } else if (isClose) {
                     StatusWarning
@@ -1157,6 +1163,8 @@ fun WatchlistScreen(
                         }
                     ) {
                     Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        if (requiresReview) Text("保存済みの過去価格・配当情報。現在の買付判断には利用できません。",
+                            color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                         AdaptiveRow(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1400,7 +1408,7 @@ fun WatchlistScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
+                                        if (requiresReview) "要確認" else if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
                                         color = OnSurfaceVariant,
                                         fontSize = AppTextSize.dense,
                                         maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1

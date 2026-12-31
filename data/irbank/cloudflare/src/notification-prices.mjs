@@ -91,7 +91,8 @@ export async function notificationPricesResponse(url, env, helpers, { cacheContr
     const latestPublication = await helpers.readPublication(env);
     if (latestPublication?.generation !== generation
       || latestPublication?.market_data_date !== marketDataDate
-      || latestPublication?.last_completed_at !== lastCompletedAt) {
+      || latestPublication?.last_completed_at !== lastCompletedAt
+      || latestPublication?.identity_review_revision !== publication?.identity_review_revision) {
       return generationMismatch(helpers);
     }
 
@@ -100,6 +101,10 @@ export async function notificationPricesResponse(url, env, helpers, { cacheContr
       market_data_date: marketDataDate,
       complete: true,
       items,
+      ...(publication.identity_review_revision ? {
+        identity_review_revision: publication.identity_review_revision,
+        identity_review_codes: publication.identity_review_codes || [],
+      } : {}),
     });
     response.headers.set('cache-control', cacheControl);
     return response;

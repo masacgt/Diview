@@ -4081,6 +4081,8 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
     items: list[dict[str, Any]] = []
     for security in universe:
         code = security["security_code_display"]
+        if security.get("identity_status") == "review_required":
+            continue
         old_item = old_items.get(code)
         item = processed_items.get(code)
         if item is None and old_item and old_item.get("dividend_period") == "trailing_12_months":
@@ -4140,7 +4142,8 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
 
 
 def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
-                                previous: dict[str, Any] | None, universe_size: int) -> None:
+                                previous: dict[str, Any] | None, universe_size: int,
+                                identity_review_codes: set[str] | None = None) -> None:
     """Never advance the public catalog on widespread quote loss."""
     day = session_date.isoformat()
     items = catalog["items"]
@@ -4156,7 +4159,7 @@ def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
         raise RuntimeError(f"Refusing catalog publication: less than 95% current closes for {day}")
     if len(fresh) * 100 < universe_size * 90:
         raise RuntimeError(f"Refusing catalog publication: less than 90% universe coverage for {day}")
-    lost = prior - fresh
+    lost = prior - fresh - (identity_review_codes or set())
     if (previous or {}).get("market_data_date") == day and any(
         row["code"] in lost and row.get("quote_date") == day
         for row in previous["items"]
@@ -4183,6 +4186,30 @@ def write_sync_metrics_artifact(path: str | Path, report: dict[str, Any]) -> Non
     temporary.replace(output)
 
 
+def security_identity(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Evidence-based identity, never silently rebind existing symbol history."""
+    previous_edinet = previous.get("known_edinet_code") or previous.get("edinet_code")
+    previous_isin = previous.get("known_isin") or previous.get("isin")
+    new_edinet = current.get("edinet_code")
+    new_isin = current.get("isin")
+    matches = bool((previous_edinet and previous_edinet == new_edinet)
+                   or (previous_isin and previous_isin == new_isin))
+    differs = bool((previous_edinet and new_edinet and previous_edinet != new_edinet)
+                   or (previous_isin and new_isin and previous_isin != new_isin))
+    # After a listing interruption, EDINET alone identifies an issuer but
+    # cannot prove that this is the same tradable security. Require matching ISIN.
+    same_security_after_gap = bool(previous_isin and previous_isin == new_isin)
+    blocked = (previous.get("identity_status") == "review_required" or differs
+               or (previous.get("status") == "inactive" and not same_security_after_gap))
+    return {
+        "identity_status": "review_required" if blocked else "verified" if matches else "unverified",
+        "known_edinet_code": previous_edinet or new_edinet,
+        "known_isin": previous_isin or new_isin,
+        "edinet_code": new_edinet,
+        "isin": new_isin,
+    }
+
+
 def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], session_date: date,
                     source_fetched_at: str | None = None) -> list[dict[str, Any]]:
     old = read_json(client, bucket, object_key("universe", "current.json")) or {}
@@ -4203,7 +4230,8 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
             "jpx_reit_source_url": entry.get("jpx_reit_source_url") or previous.get("jpx_reit_source_url"),
             "status": "active",
             "name": entry.get("name") or previous.get("name"),
-            "edinet_code": entry.get("edinet_code"),
+            **security_identity(previous, entry),
+            **({"identity_status": "review_required"} if entry.get("identity_status") == "review_required" else {}),
             "listing_checked_at": source_fetched_at,
             "first_seen": previous.get("first_seen") or session_date.isoformat(),
             "last_seen": session_date.isoformat(),
@@ -4239,11 +4267,15 @@ def attach_listing_master(catalog: dict[str, Any], universe_rows: list[dict[str,
             "listing_checked_at": row.get("listing_checked_at"),
             "listing_source": source,
             "edinet_code": row.get("edinet_code"),
+            "isin": row.get("isin"),
+            "identity_status": row.get("identity_status", "unverified"),
             "security_type": row.get("security_type"),
             "quote_status": "available" if quote.get("price") is not None else "unavailable",
         })
     catalog["listing_metadata_version"] = 1
     catalog["listing_master"] = master
+    catalog["identity_review_codes"] = sorted(row["code"] for row in master
+                                               if row["identity_status"] == "review_required")
 
 
 def publication_exit_code(failures: dict[str, str], unavailable: set[str]) -> int:
@@ -4375,7 +4407,40 @@ def run(
     )
     if refresh_company_info:
         print("Manual full-universe mode: forcing yfinance Ticker.get_info() for every active security.", flush=True)
-    securities = [row["security_code_display"] for row in fetched]
+    # One existing index read per daily collection, not per symbol: old issuer
+    # financial records may already establish a conflict on first metadata upgrade.
+    issuer_index = read_json(client, bucket, object_key("issuer_dividends", "current.json"))
+    if issuer_index is not None and not isinstance(issuer_index.get("items"), dict):
+        raise RuntimeError("Cannot verify issuer identity: invalid IRBANK dividend index")
+    issuer_items = (issuer_index or {}).get("items", {})
+    # Apply the same identity evidence before any per-symbol Yahoo/R2 collection.
+    prior_blocked = set((prior_manifest or {}).get("identity_review_codes", []))
+    for security in fetched:
+        code = security["security_code_display"]
+        security.update(security_identity(old_status.get(code, {}), security))
+        issuer_item = issuer_items.get(code) or {}
+        edinet_mismatch = (issuer_item.get("edinet_code") and security.get("edinet_code")
+                           and issuer_item["edinet_code"] != security["edinet_code"])
+        isin_mismatch = (issuer_item.get("isin") and security.get("isin")
+                         and issuer_item["isin"] != security["isin"])
+        if (code in prior_blocked or edinet_mismatch or isin_mismatch
+                or issuer_item.get("universe_identity_status") in {"conflict", "unverified"}):
+            security["identity_status"] = "review_required"
+    identity_review_codes = {row["security_code_display"] for row in fetched
+                             if row.get("identity_status") == "review_required"}
+    # Keep an existing committed generation visible for healthy codes, but
+    # quarantine a proven identity conflict immediately even if later quote coverage fails.
+    if isinstance(prior_manifest, dict) and identity_review_codes:
+        prior_blocked = set(prior_manifest.get("identity_review_codes", []))
+        known_blocked = sorted(prior_blocked | identity_review_codes)
+        if set(known_blocked) != prior_blocked:
+            if read_json(client, bucket, manifest_key) != prior_manifest:
+                raise RuntimeError("Catalog manifest changed before issuer quarantine")
+            prior_manifest = {**prior_manifest, "identity_review_codes": known_blocked,
+                              "identity_review_revision": hashlib.sha256("\n".join(known_blocked).encode()).hexdigest()}
+            put_json_if_changed(client, bucket, manifest_key, prior_manifest)
+    securities = [row["security_code_display"] for row in fetched
+                  if row["security_code_display"] not in identity_review_codes]
     security_by_code = {row["security_code_display"]: row for row in fetched}
     results: dict[str, dict[str, Any]] = {}
     failures: dict[str, str] = {}
@@ -4610,7 +4675,7 @@ def run(
         processed_items=processed_items, failures=failures,
     )
     try:
-        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched))
+        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched), identity_review_codes)
     except RuntimeError as exc:
         save_run_metrics("rejected_coverage", rejection=str(exc))
         raise
@@ -4703,8 +4768,12 @@ def run(
                                if isinstance(value, str)
                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:-[0-9a-f]{32})?", value)
                                and date_value(value[:10]) is not None)
+    review_codes = sorted(set(catalog.get("identity_review_codes", []))
+                          | set((prior_manifest or {}).get("identity_review_codes", [])))
     put_json_if_changed(client, bucket, manifest_key, {
         "schema_version": 1, "active_generation": generation,
+        "identity_review_codes": review_codes,
+        "identity_review_revision": hashlib.sha256("\n".join(review_codes).encode()).hexdigest(),
         "previous_active_generations": list(dict.fromkeys(previous_active))[:8],
         "generated_at": iso_now(), "source": "Yahoo Finance via yfinance",
         "yfinance_version": yf.__version__,

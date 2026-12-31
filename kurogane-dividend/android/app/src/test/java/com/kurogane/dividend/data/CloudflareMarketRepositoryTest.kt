@@ -305,6 +305,18 @@ class CloudflareMarketRepositoryTest {
         assertNull(cache.get("new"))
     }
 
+    @Test fun issuerConflictRejectsEvenUnexpectedPriceAndDividendInResponse() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(200, """{"code":"7203","name":"Conflicting issuer",
+            "identity_status":"review_required","listing_status":"active","market_price":{"close":9999},
+            "dividend":{"annual_dps":123},"dividend_status":"available"}""")), urls)
+        val stock = repo.getSecurity("7203")!!
+        assertEquals("review_required", stock.identityStatus)
+        assertNull(stock.marketPrice)
+        assertNull(stock.annualDividendPerShare)
+        assertEquals(1, urls.size)
+    }
+
     @Test fun explicitInactiveDetailNeverUsesStaleCatalogFallback() = runBlocking {
         val urls = mutableListOf<String>()
         val repo = repository(mutableListOf(

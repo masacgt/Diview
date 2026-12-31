@@ -227,7 +227,7 @@ fun StockDetailScreen(
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
-            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" -> 0.0
+            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" && resolvedSecurity?.identityStatus != "review_required" -> 0.0
             else -> holding.dps
         }
         val calculatedYield = com.kurogane.dividend.model.PortfolioMath.yieldPercent(dps, price)
@@ -933,6 +933,9 @@ fun StockDetailScreen(
                     "inactive" -> "取得元の銘柄一覧からは外れています（上場廃止は未確認）"
                     "unknown" -> "銘柄の掲載状態は未確認です"
                     else -> null
+                }
+                if (security?.identityStatus == "review_required") {
+                    StatusMessage("銘柄コードの識別情報が変更された可能性があります。保有・取引履歴と手動データを保持し、新しい市場データとの結合を停止しています。要確認。")
                 }
                 status?.let { StatusMessage(if (checkedAt != null) "$it　確認日: $checkedAt" else it) }
                 if (security?.quoteStatus == "unavailable") {
