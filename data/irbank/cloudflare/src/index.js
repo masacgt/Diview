@@ -1639,7 +1639,16 @@ async function readV2DividendEvents(env, code, years) {
     return readV2Json(env, key);
   }));
   if (documents.every(document => !document)) return null;
-  return documents.flatMap(document => Array.isArray(document?.records) ? document.records : []);
+  const validDocuments = documents.map((document, index) => ({
+    year: years[index], document,
+  })).filter(({ year, document }) => Array.isArray(document?.records)
+    && document.records.every(event => /^\d{4}-\d{2}-\d{2}$/.test(String(event?.date || ''))
+      && Number(String(event.date).slice(0, 4)) === year && finiteNumber(event.amount) > 0));
+  return {
+    records: documents.flatMap(document => Array.isArray(document?.records) ? document.records : []),
+    verifiedYears: validDocuments.map(({ year }) => year),
+    invalidYears: years.filter((year, index) => documents[index] && !validDocuments.some(value => value.year === year)),
+  };
 }
 
 async function readV2SplitEvents(env, code, years) {
@@ -2987,7 +2996,7 @@ export default {
           const basisCurrent = isCurrentDividendBasis(dividendBasis, current);
           const sourceEvents = basisFresh
             ? dividendBasis.records.filter(event => years.includes(Number(String(event?.date || '').slice(0, 4))))
-            : v2Events;
+            : v2Events?.records;
           const storedHistoryStatus = current?.field_status?.dividend_history
             || (sourceEvents ? (sourceEvents.length > 0 ? 'available' : 'empty') : 'not_fetched');
           const estimatedHistoryEvent = estimatedEventsBySymbol.get(symbol);
@@ -2995,6 +3004,26 @@ export default {
             ? dividendBasis.status || 'review_required'
             : estimatedHistoryEvent && ['empty', 'not_fetched'].includes(storedHistoryStatus)
               ? 'available' : storedHistoryStatus;
+          // Partition existence or explicit successful dated observation is evidence.
+          // A symbol-wide 'available'/'empty' status alone does not cover omitted years.
+          const actionHistory = current?.action_history;
+          const coverageStart = String(actionHistory?.coverage_start || '');
+          const coverageEnd = String(actionHistory?.coverage_end || '');
+          const verifiedEventYears = ['available', 'empty'].includes(storedHistoryStatus)
+            && ['available', 'empty'].includes(historyStatus)
+            ? years.filter(year => !(v2Events?.invalidYears || []).includes(year)
+              && (!basisFresh || (sourceEvents.filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
+                .every(event => /^\d{4}-\d{2}-\d{2}$/.test(String(event?.date || '')) && finiteNumber(event.amount) > 0)
+                && (v2Events?.records || []).filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
+                .every(raw => sourceEvents.some(event => event.date === raw.date))))
+              && ((v2Events?.verifiedYears || []).includes(year)
+              || (actionHistory?.status === 'success'
+                && /^\d{4}-\d{2}-\d{2}$/.test(coverageStart)
+                && /^\d{4}-\d{2}-\d{2}$/.test(coverageEnd)
+                && coverageStart <= (requestedYears == null ? [cutoff, `${year}-01-01`].sort().at(-1) : `${year}-01-01`)
+                && coverageEnd >= [asOf, `${year}-12-31`].sort()[0]
+                && !v2Events?.records.some(event => Number(String(event?.date || '').slice(0, 4)) === year))))
+            : [];
           const calendarExDate = String(current?.calendar?.ex_dividend_date || '');
           const rawUpcoming = finiteNumber(current?.statistics?.exDividendDate);
           const statisticsExDate = rawUpcoming ? new Date(rawUpcoming * 1000).toISOString().slice(0, 10) : null;
@@ -3071,6 +3100,7 @@ export default {
             return {
               symbol,
               history_status: conflictingDates ? 'review_required_conflicting_same_date_values' : historyStatus,
+              verified_event_years: conflictingDates ? [] : verifiedEventYears,
               ...(rawEventYears == null ? {} : { requested_event_years: requestedYears }),
               amount_basis: basisCurrent ? dividendBasis.amount_basis
                 : current?.dividend?.event_amount_basis || 'yfinance_split_adjusted_assumption',
@@ -3084,6 +3114,7 @@ export default {
           return {
             symbol,
             history_status: historyStatus,
+            verified_event_years: verifiedEventYears,
             ...(rawEventYears == null ? {} : { requested_event_years: requestedYears }),
             months: [], events: [], upcoming_event: upcomingEvent,
           };

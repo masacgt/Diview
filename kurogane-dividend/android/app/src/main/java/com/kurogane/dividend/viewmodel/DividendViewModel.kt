@@ -1010,16 +1010,25 @@ class DividendViewModel @JvmOverloads constructor(
                 android.util.Log.w("CloudflareMarket", "配当月の取得に失敗しました", result.exceptionOrNull())
                 continue
             }
-            val monthsBySymbol = result.getOrThrow().monthsBySymbol
-            val eventsBySymbol = result.getOrThrow().eventsBySymbol
+            val history = result.getOrThrow()
             for (symbol in batch) {
-                val months = monthsBySymbol[symbol]
-                recordFetchOutcome("dividend_fetch_attempt_at_$symbol", months == null)
-                if (months == null) continue
-                storeDividendMonths(symbol, months, today)
-                dividendEventStore.storeDividendEvents(symbol, eventsBySymbol[symbol].orEmpty())
-                dividendEventStore.storeUpcomingDividendEvent(symbol, result.getOrThrow().upcomingEventsBySymbol[symbol])
-                marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
+                val months = history.monthsBySymbol[symbol]
+                val status = history.historyStatusBySymbol[symbol]
+                val verified = history.verifiedEventYearsBySymbol[symbol].orEmpty()
+                val asOf = history.asOf
+                val recentYears = setOf(asOf.year, asOf.minusDays(365).year)
+                val complete = months != null && authoritativeHistoryStatus(status) && verified.containsAll(recentYears)
+                recordFetchOutcome("dividend_fetch_attempt_at_$symbol", !complete)
+                if (months == null || !authoritativeHistoryStatus(status)) continue
+                val events = history.eventsBySymbol[symbol].orEmpty()
+                dividendEventStore.storeDividendEvents(symbol, events, verified.intersect(recentYears), recentOnly = true)
+                if (complete) {
+                    storeDividendMonths(symbol, months, today)
+                    dividendEventStore.storeUpcomingDividendEvent(symbol, history.upcomingEventsBySymbol[symbol])
+                    marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
+                } else {
+                    history.upcomingEventsBySymbol[symbol]?.let { dividendEventStore.storeUpcomingDividendEvent(symbol, it) }
+                }
                 applyDividendMonths(symbol, effectiveDividendMonths(symbol))
             }
         }
@@ -1064,7 +1073,7 @@ class DividendViewModel @JvmOverloads constructor(
                 val fetchedKey = "dividend_year_events_fetched_jst_${normalized}_$year"
                 val attemptKey = "dividend_year_events_attempt_at_${normalized}_$year"
                 marketPreferences.getString(fetchedKey, null) != today &&
-                    now - marketPreferences.getLong(attemptKey, 0L) >= 30_000L
+                    now - marketPreferences.getLong(attemptKey, 0L) >= 15 * 60_000L
             }
             val allYearsFetched = years.all { year ->
                 marketPreferences.getString("dividend_year_events_fetched_jst_${normalized}_$year", null) == today
@@ -1092,73 +1101,66 @@ class DividendViewModel @JvmOverloads constructor(
             if (months == null) {
                 return@withLock false
             }
-            // A partial historical-year response does not describe the full recent month window.
-            val selectedMonths = com.kurogane.dividend.model.DividendMonthResolver.monthsFromResponse(
-                cachedDividendMonths(normalized), months, dueYears, LocalDate.now(ZoneId.of("Asia/Tokyo"))
-            )
-            storeDividendMonths(normalized, selectedMonths, today)
-            applyDividendMonths(normalized, effectiveDividendMonths(normalized))
-
-            var fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+            // Acknowledgement is not evidence of coverage. Only explicitly verified
+            // years may replace existing records or be marked fetched.
+            var fetchedEvents = emptyList<CloudflareDividendEvent>()
             var fetchedYears = emptySet<Int>()
-            var yearFetchFailed = false
+            val status = history.historyStatusBySymbol[normalized]
+            val verified = history.verifiedEventYearsBySymbol[normalized].orEmpty()
+            val asOf = history.asOf
+            val recentYears = setOf(asOf.year, asOf.minusDays(365).year)
+            val completeRecent = dueYears.isEmpty() && authoritativeHistoryStatus(status) &&
+                verified.containsAll(recentYears)
             if (dueYears.isNotEmpty()) {
                 val acknowledgedYears = history.requestedEventYearsBySymbol[normalized]?.toSet()
                 if (acknowledgedYears == dueYears.toSet()) {
-                    val historyStatus = history.historyStatusBySymbol[normalized] ?: "not_fetched"
-                    if (fetchedEvents.isEmpty() && historyStatus in setOf("not_fetched", "failed", "unavailable")) {
-                        yearFetchFailed = true
-                    } else {
-                        fetchedYears = dueYears.toSet()
+                    if (authoritativeHistoryStatus(status)) {
+                        fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+                        fetchedYears = verified.intersect(dueYears.toSet())
                     }
                 } else {
-                    // Older deployed Workers ignore event_years. Fall back to their supported single-year query.
+                    // Legacy Workers ignore event_years. Keep their single-year query
+                    // compatible, but never assume omitted coverage or erase cached history.
                     val yearlyResults = supervisorScope {
                         dueYears.map { year ->
-                            async {
-                                year to runCatchingCancellable {
-                                    marketRepository.fetchDividendMonths(listOf(normalized), eventYear = year)
-                                }
-                            }
+                            async { year to runCatchingCancellable {
+                                marketRepository.fetchDividendMonths(listOf(normalized), eventYear = year)
+                            } }
                         }.awaitAll()
                     }
-                    val successfulResults = yearlyResults.mapNotNull { (year, yearResult) ->
-                        val yearHistory = yearResult.getOrNull() ?: return@mapNotNull null
-                        val events = yearHistory.eventsBySymbol[normalized].orEmpty()
-                        val status = yearHistory.historyStatusBySymbol[normalized] ?: "not_fetched"
-                        if (events.isEmpty() && status in setOf("not_fetched", "failed", "unavailable")) {
-                            null
-                        } else {
-                            year to yearHistory
-                        }
+                    val validResults = yearlyResults.mapNotNull { (year, result) ->
+                        val row = result.getOrNull() ?: return@mapNotNull null
+                        if (!authoritativeHistoryStatus(row.historyStatusBySymbol[normalized])) null else year to row
                     }
-                    fetchedYears = successfulResults.map { it.first }.toSet()
-                    fetchedEvents = successfulResults.flatMap { (_, yearHistory) ->
-                        yearHistory.eventsBySymbol[normalized].orEmpty()
+                    fetchedYears = validResults.filter { (year, row) ->
+                        year in row.verifiedEventYearsBySymbol[normalized].orEmpty()
+                    }.map { it.first }.toSet()
+                    fetchedEvents = validResults.flatMap { (year, row) ->
+                        row.eventsBySymbol[normalized].orEmpty().filter { it.date.year == year }
                     }
-                    yearFetchFailed = fetchedYears.size != dueYears.size
                 }
-            } else {
-                val historyStatus = history.historyStatusBySymbol[normalized] ?: "not_fetched"
-                if (fetchedEvents.isEmpty() && historyStatus in setOf("not_fetched", "failed", "unavailable")) {
-                    return@withLock false
+                if (fetchedYears.isNotEmpty() || fetchedEvents.isNotEmpty()) {
+                    dividendEventStore.storeDividendEvents(normalized, fetchedEvents, fetchedYears)
                 }
+            } else if (authoritativeHistoryStatus(status)) {
+                fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+                dividendEventStore.storeDividendEvents(normalized, fetchedEvents,
+                    verified.intersect(recentYears), recentOnly = true)
             }
-
-            if (dueYears.isEmpty()) {
-                dividendEventStore.storeDividendEvents(normalized, fetchedEvents)
-            } else if (fetchedYears.isNotEmpty()) {
-                dividendEventStore.storeDividendEvents(normalized, fetchedEvents, fetchedYears)
+            if (completeRecent) {
+                storeDividendMonths(normalized, months, today)
+                dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
+            } else if (authoritativeHistoryStatus(status)) {
+                history.upcomingEventsBySymbol[normalized]?.let { dividendEventStore.storeUpcomingDividendEvent(normalized, it) }
             }
-            // Newly fetched history can fill an empty month list without inventing events.
             applyDividendMonths(normalized, effectiveDividendMonths(normalized))
-            dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
             val successEditor = marketPreferences.edit()
-                .putString("dividend_events_fetched_jst_$normalized", today)
+            if (completeRecent) successEditor.putString("dividend_events_fetched_jst_$normalized", today)
             fetchedYears.forEach { year ->
                 successEditor.putString("dividend_year_events_fetched_jst_${normalized}_$year", today)
             }
             successEditor.apply()
+            val yearFetchFailed = dueYears.any { it !in fetchedYears }
 
             !yearFetchFailed && years.all { year ->
                 marketPreferences.getString("dividend_year_events_fetched_jst_${normalized}_$year", null) == today
@@ -1432,8 +1434,8 @@ class DividendViewModel @JvmOverloads constructor(
         }
     }
 
-    fun saveDividendHistoryOverrides(code: String, overrides: List<DividendHistoryOverride>) {
-        val normalized = normalizeJapaneseSecurityCode(code)
+    fun saveDividendHistoryOverrides(code: String, editedYears: Set<Int>, overrides: List<DividendHistoryOverride>) {
+        val normalized = PortfolioMath.normalizeCode(code).removeSuffix(".T")
         if (!normalized.matches(Regex("[A-Z0-9]{4,5}"))) return
         val valid = overrides.distinctBy { it.year }.filter { row ->
             row.year in 1900..2100 && (row.hasStockPriceOverride || row.hasAnnualDividendOverride) &&
@@ -1442,7 +1444,8 @@ class DividendViewModel @JvmOverloads constructor(
         }.sortedBy { it.year }
         _dividendHistoryOverrides.update { current ->
             current.toMutableMap().apply {
-                if (valid.isEmpty()) remove(normalized) else put(normalized, valid)
+                val merged = mergeDividendHistoryOverrides(current[normalized].orEmpty(), editedYears, valid)
+                if (merged.isEmpty()) remove(normalized) else put(normalized, merged)
             }
         }
         viewModelScope.launch {

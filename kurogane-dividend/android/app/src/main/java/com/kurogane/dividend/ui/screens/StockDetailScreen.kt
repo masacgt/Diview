@@ -3145,7 +3145,7 @@ fun StockDetailScreen(
                         hasAnnualDividendOverride = dividendChanged
                     )
                 }
-                viewModel.saveDividendHistoryOverrides(normalizedDividendCode, overrides)
+                viewModel.saveDividendHistoryOverrides(normalizedDividendCode, editedRows.map { it.year }.toSet(), overrides)
                 showDividendHistoryEditor = false
             }
         )

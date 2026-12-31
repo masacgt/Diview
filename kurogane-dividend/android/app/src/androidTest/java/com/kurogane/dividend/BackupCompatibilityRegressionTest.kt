@@ -194,7 +194,11 @@ class BackupCompatibilityRegressionTest {
     private val benefits = mapOf("1306" to listOf(ShareholderBenefit("検証優待", "1000")))
     private val excludedCodes = setOf("1306", "AAPL")
     private val climate = mapOf("1306" to StockClimate.DEFENSIVE)
-    private val history = mapOf("1306" to listOf(DividendHistoryOverride(2025, 1000.0, 80.0, true, true)))
+    private val history = mapOf(
+        "1306" to listOf(DividendHistoryOverride(2025, 1000.0, 80.0, true, true)),
+        "9202" to listOf(DividendHistoryOverride(2024, 1234.0, 12.0, true, true)),
+        "92025" to listOf(DividendHistoryOverride(2025, 2345.0, null, true, true))
+    )
 
     private fun saveOverrides(store: LocalImportStore) {
         store.saveShareholderBenefits(benefits)

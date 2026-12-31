@@ -282,7 +282,8 @@ data class CloudflareDividendMonths(
     val eventsBySymbol: Map<String, List<CloudflareDividendEvent>> = emptyMap(),
     val upcomingEventsBySymbol: Map<String, CloudflareUpcomingDividendEvent> = emptyMap(),
     val historyStatusBySymbol: Map<String, String> = emptyMap(),
-    val requestedEventYearsBySymbol: Map<String, List<Int>> = emptyMap()
+    val requestedEventYearsBySymbol: Map<String, List<Int>> = emptyMap(),
+    val verifiedEventYearsBySymbol: Map<String, Set<Int>> = emptyMap()
 )
 
 data class CloudflareDividendEvent(
@@ -1000,6 +1001,15 @@ class CloudflareMarketRepository(
                 put(symbol, (0 until years.length()).mapNotNull { years.optInt(it, -1).takeIf { year -> year >= 1900 } })
             }
         }
+        val verifiedEventYearsBySymbol = buildMap {
+            for (index in 0 until rows.length()) {
+                val row = rows.optJSONObject(index) ?: continue
+                val symbol = row.optString("symbol").trim().uppercase(java.util.Locale.ROOT)
+                if (symbol !in requested) continue
+                val years = row.optJSONArray("verified_event_years") ?: continue
+                put(symbol, (0 until years.length()).mapNotNull { years.optInt(it, -1).takeIf { year -> year >= 1900 } }.toSet())
+            }
+        }
         val monthsBySymbol = buildMap {
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
@@ -1016,7 +1026,7 @@ class CloudflareMarketRepository(
         }
         CloudflareDividendMonths(
             asOf, monthsBySymbol, eventsBySymbol, upcomingEventsBySymbol,
-            historyStatusBySymbol, requestedEventYearsBySymbol
+            historyStatusBySymbol, requestedEventYearsBySymbol, verifiedEventYearsBySymbol
         )
     }
 

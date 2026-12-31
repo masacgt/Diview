@@ -52,4 +52,14 @@ class DvmBackupImporterTest {
             DvmBackupImporter.parse("not-a-backup.dvm", ByteArray(40))
         }
     }
+
+    @Test fun securityClassHistoryKeepsFiveDigitIdentityAcrossBackupRoundTrip() {
+        val history = mapOf(
+            "9202" to listOf(DividendHistoryOverride(2024, 100.0, 20.0, true, true)),
+            "92025" to listOf(DividendHistoryOverride(2025, 200.0, null, true, true))
+        )
+        val exported = DvmBackupExporter.exportExtras(emptyMap(), emptyMap(), history)
+        val preview = DvmBackupImporter.parse(DvmBackupKind.DIVIEW_EXTRAS.fileName, exported)
+        assertEquals(history, preview.extras.dividendHistoryOverrides)
+    }
 }

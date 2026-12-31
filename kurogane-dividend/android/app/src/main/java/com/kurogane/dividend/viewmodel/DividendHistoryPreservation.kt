@@ -1,0 +1,30 @@
+package com.kurogane.dividend.viewmodel
+
+import com.kurogane.dividend.data.DividendHistoryOverride
+import com.kurogane.dividend.data.CloudflareDividendEvent
+
+/** A save/reset in the editor is scoped to its displayed years, not all history. */
+internal fun mergeDividendHistoryOverrides(
+    existing: List<DividendHistoryOverride>, editedYears: Set<Int>, edited: List<DividendHistoryOverride>
+): List<DividendHistoryOverride> =
+    (existing.filter { it.year !in editedYears } + edited.filter { it.year in editedYears })
+        .distinctBy { it.year }.sortedBy { it.year }
+
+internal fun authoritativeHistoryStatus(status: String?) = status == "available" || status == "empty"
+
+internal fun mergeFetchedDividendEvents(
+    existing: List<CloudflareDividendEvent>,
+    incoming: List<CloudflareDividendEvent>,
+    verifiedYears: Set<Int>,
+    recentCutoff: java.time.LocalDate? = null
+): List<CloudflareDividendEvent> {
+    fun replaceable(date: java.time.LocalDate) = date.year in verifiedYears &&
+        (recentCutoff == null || !date.isBefore(recentCutoff))
+    val conflictingYears = incoming.groupBy { it.date }.filterValues { rows ->
+        rows.map { it.amountPerShare }.distinct().size > 1
+    }.keys.map { it.year }.toSet()
+    val retained = existing.filterNot { replaceable(it.date) && it.date.year !in conflictingYears }
+    val retainedDates = retained.map { it.date }.toSet()
+    return (retained + incoming.filter { it.date.year !in conflictingYears && (replaceable(it.date) || it.date !in retainedDates) })
+        .distinctBy { it.date to it.amountPerShare }.sortedBy { it.date }
+}

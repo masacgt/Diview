@@ -212,7 +212,7 @@ object DvmBackupImporter {
                         (dividend != null && (!dividend.isFinite() || dividend < 0 || !PortfolioMath.validMoney(dividend)))) return@mapNotNull null
                     DividendHistoryOverride(row.optInt("year"), price, dividend, hasPrice, hasDividend)
                 }.distinctBy { it.year }.sortedBy { it.year }
-                if (code.matches(Regex("[A-Z0-9]{4}") ) && rows.isNotEmpty()) put(code, rows)
+                if (code.matches(Regex("[A-Z0-9]{4,5}") ) && rows.isNotEmpty()) put(code, rows)
             }
         }
         val watchlist = if (!root.has("watchlist")) null else parseWatchlist(

@@ -1180,6 +1180,7 @@ test('dividend-months returns sorted recent observed months from R2 for each req
     {
       symbol: '7203.T',
       history_status: 'available',
+      verified_event_years: [],
       amount_basis: 'yfinance_split_adjusted_assumption',
       months: [...new Set([Number(today.slice(5, 7)), Number(recentDate.slice(5, 7))])].sort((a, b) => a - b),
       events: [
@@ -1188,7 +1189,7 @@ test('dividend-months returns sorted recent observed months from R2 for each req
       ],
       upcoming_event: null,
     },
-    { symbol: 'MSFT', history_status: 'not_fetched', months: [], events: [], upcoming_event: null }
+    { symbol: 'MSFT', history_status: 'not_fetched', verified_event_years: [], months: [], events: [], upcoming_event: null }
   ]);
 });
 
@@ -1958,4 +1959,34 @@ test('notification storage failure never turns a saved feedback receipt into fai
   const response = await worker.fetch(request(payload()), env);
   assert.equal(response.status, 201);
   assert.equal((await response.json()).accepted, true);
+});
+test('dividend event verification distinguishes partitions, omitted years and confirmed empty coverage', async () => {
+  const today = japanToday();
+  const year = Number(today.slice(0, 4));
+  const older = year - 2;
+  const prior = year - 1;
+  const symbol = '7203.T';
+  const base = `market/yfinance/v2/securities/${symbol}`;
+  const env = dividendEnvironment(new Map([
+    [`${base}/current.json`, {
+      field_status: { dividend_history: 'available' },
+      action_history: { status: 'success', coverage_start: `${year}-01-01`, coverage_end: today },
+    }],
+    [`${base}/dividends/${older}.json`, { records: [{ date: `${older}-09-30`, amount: 25 }] }],
+    [`${base}/dividends/${prior}.json`, { records: [{ date: 'invalid', amount: 20 }] }],
+  ]));
+  const response = await worker.fetch(new Request(
+    `https://example.com/api/v1/dividend-months?symbols=${symbol}&event_years=${older},${prior},${year}`
+  ), env);
+  const item = (await response.json()).items[0];
+  assert.deepEqual(item.verified_event_years, [older, year]);
+  assert.equal(item.events.length, 1);
+  const unavailable = dividendEnvironment(new Map([
+    [`${base}/current.json`, { field_status: { dividend_history: 'review_required' } }],
+    [`${base}/dividends/${older}.json`, { records: [{ date: `${older}-09-30`, amount: 25 }] }],
+  ]));
+  const conflict = await worker.fetch(new Request(
+    `https://example.com/api/v1/dividend-months?symbols=${symbol}&event_years=${older},${year}`
+  ), unavailable);
+  assert.deepEqual((await conflict.json()).items[0].verified_event_years, []);
 });
