@@ -62,5 +62,6 @@ class DeletionUndoQueueTest {
         assertFalse(recorded.copy(taxFreeShares = 40).matchesDeletionConfirmation(recorded))
         assertFalse(recorded.copy(id = "other").matchesDeletionConfirmation(recorded))
         assertFalse(recorded.copy(acquisitionJpyBasis = null).matchesDeletionConfirmation(recorded))
+        assertFalse(recorded.copy(usWithholdingEnabled = !recorded.usWithholdingEnabled).matchesDeletionConfirmation(recorded))
     }
 }

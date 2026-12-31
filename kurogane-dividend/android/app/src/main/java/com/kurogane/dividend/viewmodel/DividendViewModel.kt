@@ -1299,14 +1299,16 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun awaitRestoration() { restoration.await() }
 
-    private fun updatePortfolio(next: List<Holding>, forceNewHoldingData: Boolean = false) {
+    private fun updatePortfolio(next: List<Holding>, forceNewHoldingData: Boolean = false, scheduleNewHoldingData: Boolean = true) {
         if (next == _holdings.value) return
-        val previouslyHeldCodes = _holdings.value.asSequence()
-            .filter { it.shares > 0 }
-            .map { normalizedSecurityCode(it.code) }
-            .toSet()
-        val newlyHeld = next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
-            .distinctBy { normalizedSecurityCode(it.code) }
+        val newlyHeld = if (scheduleNewHoldingData) {
+            val previouslyHeldCodes = _holdings.value.asSequence()
+                .filter { it.shares > 0 }
+                .map { normalizedSecurityCode(it.code) }
+                .toSet()
+            next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
+                .distinctBy { normalizedSecurityCode(it.code) }
+        } else emptyList()
         hasRestoredLocalHoldings = true
         val prices = marketQuoteCache.readCachedPrices()
         val dividends = marketQuoteCache.readCachedDividendsPerShare()
@@ -2774,7 +2776,7 @@ class DividendViewModel @JvmOverloads constructor(
     fun undoDeletion(token: Long): Boolean {
         val item = deletionUndoQueue.consume(token) ?: return false
         val restored = !deletionUndoResetting && when (item) {
-            is DeletedPortfolioItem.Held -> restoreHoldingAt(item.holding, item.originalIndex)
+            is DeletedPortfolioItem.Held -> restoreHoldingAt(item.holding, item.originalIndex, scheduleNewHoldingData = false)
             is DeletedPortfolioItem.Watched -> watchlistEditor.restoreWatchlistStock(item.stock, item.originalIndex)
         }
         if (restored) _deletionUndoRestorations.tryEmit(item)
@@ -2792,14 +2794,14 @@ class DividendViewModel @JvmOverloads constructor(
 
     fun restoreHolding(holding: Holding): Boolean = restoreHoldingAt(holding, null)
 
-    private fun restoreHoldingAt(holding: Holding, originalIndex: Int?): Boolean {
+    private fun restoreHoldingAt(holding: Holding, originalIndex: Int?, scheduleNewHoldingData: Boolean = true): Boolean {
         if (!restoration.isCompleted || holdingsLoadFailed || deletionUndoResetting) return false
         if (!PortfolioMath.hasValidMoneyBasis(holding.category, holding.currency) ||
             !listOf(holding.price, holding.acqPrice, holding.dps).all(PortfolioMath::validMoney)) return false
         if (_holdings.value.any { it.id == holding.id || it.code.equals(holding.code, true) ||
                 (it.category == Category.JAPAN && holding.category == Category.JAPAN && normalizedSecurityCode(it.code) == normalizedSecurityCode(holding.code)) }) return false
         val current = _holdings.value
-        updatePortfolio(current.toMutableList().apply { add(originalIndex?.coerceIn(0, size) ?: size, holding) })
+        updatePortfolio(current.toMutableList().apply { add(originalIndex?.coerceIn(0, size) ?: size, holding) }, scheduleNewHoldingData = scheduleNewHoldingData)
         return true
     }
 

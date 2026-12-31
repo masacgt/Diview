@@ -75,4 +75,5 @@ internal class DeletionUndoQueue(
 internal fun Holding.matchesDeletionConfirmation(expected: Holding): Boolean =
     id == expected.id && code.equals(expected.code, true) && category == expected.category && currency == expected.currency &&
         shares == expected.shares && acqPrice == expected.acqPrice && accountType == expected.accountType &&
-        taxFreeShares == expected.taxFreeShares && acquisitionJpyBasis == expected.acquisitionJpyBasis
+        taxFreeShares == expected.taxFreeShares && acquisitionJpyBasis == expected.acquisitionJpyBasis &&
+        (category != com.kurogane.dividend.model.Category.US || usWithholdingEnabled == expected.usWithholdingEnabled)

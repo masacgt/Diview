@@ -43,10 +43,11 @@ class DeletionUndoDeviceTest {
     @Before fun prepare() = seedReviewPortfolio(app)
     @After fun cleanup() { compose.runOnIdle { models.clear() }; app.cleanUp() }
 
-    private fun model(): DividendViewModel {
+    private fun model(marketAttempts: java.util.concurrent.atomic.AtomicInteger? = null): DividendViewModel {
         lateinit var vm: DividendViewModel
         compose.runOnIdle {
             vm = DividendViewModel(app, false, CloudflareMarketRepository("https://example.com") {
+                marketAttempts?.incrementAndGet()
                 throw IOException("offline deletion fixture")
             }, notificationScheduler = { _, _ -> })
             models.put("deletion-undo", vm)
@@ -179,6 +180,22 @@ class DeletionUndoDeviceTest {
             assertEquals(newer, vm.holdings.value.single { it.code == "7203" })
         }
         assertEquals(7, vm.holdings.value.single { it.code == "7203" }.shares)
+    }
+
+    @Test fun undoOnlyRestoresLocalDataAndDoesNotScheduleNewHoldingMarketFetch() {
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val vm = model(attempts)
+        val original = vm.holdings.value.single { it.code == "7203" }
+        val baseline = attempts.get()
+        compose.runOnIdle { assertNotNull(vm.deleteHoldingWithUndo(original)) }
+        val token = vm.pendingDeletionUndo.value.single().token
+        compose.waitUntil(10_000) { store.loadHoldings()!!.none { it.id == original.id } }
+        compose.runOnIdle { assertTrue(vm.undoDeletion(token)) }
+        compose.waitUntil(10_000) { store.loadHoldings()!!.any { it.id == original.id } }
+        // Allow any incorrectly enqueued market coroutine to start; all transport is fake/offline.
+        Thread.sleep(1_000)
+        assertEquals(baseline, attempts.get())
+        assertEquals(original.id, vm.holdings.value.single { it.code == original.code }.id)
     }
 
     @Test fun staleConfirmationIsRejectedAndResetInvalidatesQueuedUndo() {
