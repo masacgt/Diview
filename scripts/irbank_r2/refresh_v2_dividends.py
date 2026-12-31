@@ -35,6 +35,8 @@ DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "diview-irbank-v2-dividends-curre
 EDINET_CODE_RE = re.compile(r"^[EG]\d{5}$")
 SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
 FORECAST_TITLE_RE = re.compile(r"配当|分配|決算|業績|運用状況|dividend|distribution|earnings|results|forecast", re.IGNORECASE)
+DIVIDEND_TITLE_RE = re.compile(r"配当|分配|dividend|distribution", re.IGNORECASE)
+FORECAST_WORD_RE = re.compile(r"予想|予測|forecast|outlook|guidance", re.IGNORECASE)
 FORECAST_CORRECTION_TITLE_RE = re.compile(r"訂正|修正|変更|correction|revision|amend", re.IGNORECASE)
 MAX_DISCLOSURE_LIST_PAGES = 10
 MAX_FORECAST_DOCUMENTS = 8
@@ -450,6 +452,12 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
             if len(inspected_doc_ids) >= MAX_FORECAST_DOCUMENTS:
                 return finish(None, None, "review_required", "candidate_document_limit")
             inspected_doc_ids.append(doc_id)
+            title = str(row.get("title") or "")
+            is_dividend_document = DIVIDEND_TITLE_RE.search(title) is not None
+            is_dividend_correction = is_dividend_document and FORECAST_CORRECTION_TITLE_RE.search(title) is not None
+            is_dividend_update = is_dividend_correction or (
+                is_dividend_document and FORECAST_WORD_RE.search(title) is not None
+            )
             try:
                 document = request_json(
                     f"{API_BASE}/disclosures/{doc_id}?include=meta,xbrl_facts", token, budget=budget
@@ -459,6 +467,8 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                     if cached_doc_id:
                         return finish(None, None, "review_required",
                                       "newer_candidate_document_missing_before_cached_forecast")
+                    if is_dividend_update:
+                        return finish(None, None, "review_required", "dividend_candidate_document_missing")
                     continue
                 raise
 
@@ -470,6 +480,9 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                 if cached_doc_id:
                     return finish(None, document.get("attribution"), "review_required",
                                   "newer_candidate_xbrl_missing_before_cached_forecast")
+                if is_dividend_update:
+                    return finish(None, document.get("attribution"), "review_required",
+                                  "dividend_candidate_xbrl_missing")
             has_distribution_element = _has_distribution_element(document)
             has_forecast_fact = _has_forecast_distribution_fact(document)
             distribution_element_docs += int(has_distribution_element)
@@ -481,12 +494,6 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                 resolution = "explicit_zero_forecast" if value == 0 else "forecast_available"
                 return finish(forecast, document.get("attribution"), resolution)
 
-            title = str(row.get("title") or "")
-            is_dividend_correction = (
-                FORECAST_CORRECTION_TITLE_RE.search(title) is not None
-                and re.search(r"配当|分配|dividend|distribution", title, re.IGNORECASE) is not None
-            )
-            is_dividend_document = re.search(r"配当|分配|dividend|distribution", title, re.IGNORECASE) is not None
             if has_forecast_fact or is_dividend_correction or (has_distribution_element and is_dividend_document):
                 return finish(None, document.get("attribution"), "review_required",
                               "unparseable_forecast_or_correction_document")

@@ -4,12 +4,14 @@ import unittest
 import os
 import sys
 import tempfile
-from datetime import date, datetime, timezone
-from io import BytesIO
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from refresh_v2_dividends import (
+    ApiFailure,
     DEFAULT_R2_KEY,
     DIVIDEND_SHARD_MANIFEST_KEY,
     DIVIDEND_SHARD_ROOT,
@@ -21,7 +23,9 @@ from refresh_v2_dividends import (
     parse_forecast,
     prepare_dividend_index_shards,
 )
-from refresh_v2_dividend_batch import is_due, publish_index, update_forecast, main as batch_main
+from refresh_v2_dividend_batch import (
+    code_order, forecast_period_state, is_due, may_retry, publish_index, update_forecast, main as batch_main,
+)
 from refresh_v2_dividends import main as full_refresh_main
 from refresh_v2_dividend_yields import main as yield_refresh_main
 import run_irbank_forecast_daily as forecast_daily
@@ -45,6 +49,153 @@ class FakeR2Client:
         value = self.objects[Key]
         return {"Body": BytesIO(value if isinstance(value, bytes) else json_bytes(value))}
 
+
+class IrbankBatchPriorityTests(unittest.TestCase):
+    def run_batch(self, items, *, cap, remaining, forecast, actual=None, cursor="1000",
+                  forecasts_only=False, usage_attempts=1):
+        catalog = [{"code": code, "edinet_code": "E00001"} for code in items]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.json"
+            output = Path(directory) / "output.json"
+            source.write_text(json.dumps({"items": items, "batch_sync": {"next_code": cursor}}), encoding="utf-8")
+            args = ["batch", "--input", str(source), "--output", str(output), "--max-api-requests", str(cap)]
+            if forecasts_only:
+                args.append("--forecasts-only")
+
+            def usage(url, token, *, budget):
+                for _ in range(usage_attempts):
+                    budget.consume(url)
+                return {"remaining": remaining}
+
+            with (
+                patch.dict(os.environ, {"IRBANK_API_KEY": "test"}),
+                patch.object(sys, "argv", args),
+                patch("refresh_v2_dividend_batch.refresh.load_catalog", return_value=catalog),
+                patch("refresh_v2_dividend_batch.refresh.request_json", side_effect=usage),
+                patch("refresh_v2_dividend_batch.refresh.fetch_latest_forecast", side_effect=forecast),
+                patch("refresh_v2_dividend_batch.refresh.fetch_dividend_record", side_effect=actual) as fetch_actual,
+                redirect_stdout(StringIO()),
+            ):
+                status = batch_main()
+            if actual is None:
+                fetch_actual.assert_not_called()
+            return status, json.loads(output.read_text(encoding="utf-8"))
+
+    def test_partial_priority_scan_keeps_prior_forecast_and_does_not_starve_regular_cursor(self):
+        today = datetime.now(timezone.utc)
+        checked = (today - timedelta(days=1)).isoformat()
+        old = {"status": "available", "period_end": "2000-03-31", "annual_dps_current_share_basis": 90}
+        items = {
+            "1000": {"forecast_status": "empty", "forecast_audit_version": 1,
+                     "forecast_checked_at": "2000-01-01T00:00:00Z"},
+            "1001": {"forecast_status": "empty", "forecast_audit_version": 1,
+                     "forecast_checked_at": "2000-01-01T00:00:00Z"},
+            "9000": {"forecast_status": "available", "forecast_audit_version": 1,
+                     "forecast_checked_at": checked, "forecast": old},
+        }
+        calls = []
+
+        def forecast(code, actual, token, *, budget, audit, cached_forecast):
+            calls.append(code)
+            for _ in range(20 if code == "9000" else 18):
+                budget.consume("https://example.test/disclosure")
+            audit.update(resolution="no_matching_disclosure")
+            return None, None
+
+        # 79 calls after usage: priority 19 (stops midway), leaving 60
+        # for the normal rotation. Both of the first two issuers advance.
+        status, result = self.run_batch(
+            items, cap=80, remaining=150, forecast=forecast, forecasts_only=True,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, ["9000", "1000", "1001", "9000"])
+        sync = result["batch_sync"]
+        self.assertEqual(sync["last_run_priority_requests"], 19)
+        self.assertEqual(sync["last_run_request_count_including_usage"], 76)
+        self.assertEqual(sync["last_run_forecast_updates"], 3)
+        self.assertIsNone(result["items"]["9000"]["forecast"])
+        self.assertEqual(result["items"]["9000"]["previous_forecast"], old)
+
+    def test_low_quota_counts_usage_retries_and_refreshes_actuals_without_losing_deferred_cursor(self):
+        checked = datetime.now(timezone.utc).isoformat()
+        items = {"1000": {"forecast_status": "not_requested", "actual_status": "empty",
+                          "actual_checked_at": checked},
+                 "1001": {"forecast_status": "not_requested"},
+                 "1002": {"forecast_status": "not_requested"}}
+        refreshes = []
+
+        def actual(security, token, fiscal_year, *, budget):
+            budget.consume("https://example.test/actual")
+            refreshes.append(security["code"])
+            return security["code"], {"actual_status": "empty", "actual": None}
+
+        def forecast(*_args, **_kwargs):
+            self.fail("Insufficient quota should not start an 18-request forecast scan")
+
+        status, result = self.run_batch(
+            items, cap=200, remaining=4, forecast=forecast, actual=actual, usage_attempts=2,
+        )
+        sync = result["batch_sync"]
+        self.assertEqual(status, 0)
+        self.assertEqual(refreshes, ["1001", "1002"])
+        self.assertEqual(sync["last_run_request_count_including_usage"], 4)
+        self.assertEqual(sync["last_run_priority_requests"], 0)
+        self.assertEqual(sync["next_code"], "1000")
+        self.assertEqual(sync["pending_forecast_count"], 3)
+
+    def test_priority_failure_keeps_active_observation_and_is_not_retried_in_regular_pass(self):
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        old = {"status": "available", "period_end": "2099-03-31", "annual_dps_current_share_basis": 90}
+        calls = []
+
+        def forecast(code, actual, token, *, budget, audit, cached_forecast):
+            budget.consume("https://example.test/disclosure")
+            calls.append(code)
+            raise ApiFailure(503, "https://example.test/disclosure")
+
+        status, result = self.run_batch(
+            {"1000": {"forecast_status": "available", "forecast_audit_version": 1,
+                      "forecast_checked_at": yesterday, "forecast": old,
+                      "forecast_last_error": "http_503", "forecast_last_attempt_at": yesterday}},
+            cap=200, remaining=200, forecast=forecast, forecasts_only=True,
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(calls, ["1000"])
+        self.assertEqual(result["items"]["1000"]["forecast"], old)
+        self.assertEqual(result["items"]["1000"]["forecast_status"], "available")
+        self.assertEqual(result["items"]["1000"]["forecast_checked_at"], yesterday)
+        self.assertEqual(result["batch_sync"]["pending_forecast_count"], 1)
+        self.assertEqual(result["batch_sync"]["unresolved_forecast_count"], 1)
+        self.assertFalse(result["batch_sync"]["coverage_complete"])
+
+    def test_priority_fetch_uses_new_actual_for_forecast_even_when_regular_cursor_is_elsewhere(self):
+        calls = []
+        fresh_actual = {"annual_dps": 100}
+
+        def actual(security, token, fiscal_year, *, budget):
+            calls.append(("actual", security["code"]))
+            budget.consume("https://example.test/actual")
+            return security["code"], {"actual_status": "available", "actual": fresh_actual}
+
+        def forecast(code, actual, token, *, budget, audit, cached_forecast):
+            calls.append(("forecast", code))
+            self.assertEqual(actual, fresh_actual)
+            budget.consume("https://example.test/disclosure")
+            audit.update(resolution="no_matching_disclosure")
+            return None, None
+
+        checked = datetime.now(timezone.utc).isoformat()
+        items = {"1000": {"actual_status": "empty", "actual_checked_at": checked,
+                          "forecast_status": "empty", "forecast_checked_at": checked, "forecast_audit_version": 1},
+                 "9000": {"forecast_status": "not_requested"}}
+        status, result = self.run_batch(items, cap=200, remaining=200, forecast=forecast, actual=actual)
+        self.assertEqual(status, 0)
+        self.assertEqual(calls, [("actual", "9000"), ("forecast", "9000")])
+        self.assertEqual(result["batch_sync"]["last_run_priority_requests"], 2)
+        self.assertEqual(result["batch_sync"]["next_code"], "1000")
+
+    def test_removed_cursor_resumes_at_next_code_instead_of_resetting(self):
+        self.assertEqual(code_order(["1000", "1002", "1003"], "1001"), ["1002", "1003", "1000"])
 
 class IrbankForecastParsingTests(unittest.TestCase):
     def test_forecast_disclosure_pagination_stops_at_configured_page_limit(self):
@@ -178,11 +329,69 @@ class IrbankForecastParsingTests(unittest.TestCase):
     def test_reit_forecast_is_due_after_first_forecast_period_and_empty_is_rechecked(self):
         item = {"edinet_code": "G04516", "forecast_status": "available",
                 "forecast_audit_version": 1,
-                "forecast_checked_at": "2027-02-27T00:00:00Z", "forecast": {"first_period_end": "2027-02-28"}}
+                "forecast_checked_at": "2027-02-27T00:00:00Z",
+                "forecast": {"first_period_end": "2027-02-28", "period_end": "2027-08-31"}}
         self.assertFalse(is_due(item, "forecast", None, datetime(2027, 2, 27, 12, tzinfo=timezone.utc), 60))
         self.assertTrue(is_due(item, "forecast", None, datetime(2027, 2, 27, 16, tzinfo=timezone.utc), 60))
         item.update(forecast_status="empty", forecast=None, forecast_checked_at="2027-02-01T00:00:00Z")
         self.assertTrue(is_due(item, "forecast", None, datetime(2027, 2, 8, tzinfo=timezone.utc), 60))
+
+    def test_equity_forecast_period_expiry_at_tokyo_midnight_overrides_recent_check(self):
+        before = datetime(2027, 3, 30, 14, 59, tzinfo=timezone.utc)
+        after = before + timedelta(minutes=1)
+        item = {
+            "forecast_status": "available", "forecast_audit_version": 1,
+            "forecast_checked_at": before.isoformat(),
+            "forecast": {"period_end": "2027-03-31", "annual_dps_current_share_basis": 0},
+        }
+        self.assertFalse(is_due(item, "forecast", None, before, 60))
+        self.assertTrue(is_due(item, "forecast", None, after, 60))
+        self.assertEqual(forecast_period_state(item, after), "expired")
+        item["forecast"]["period_end"] = None
+        self.assertEqual(forecast_period_state(item, after), "invalid")
+
+    def test_transient_source_review_is_rechecked_early_but_unavailable_is_not_zero(self):
+        now = datetime(2027, 3, 10, tzinfo=timezone.utc)
+        old = {"status": "available", "annual_dps_current_share_basis": 90}
+        item = {"forecast": old, "forecast_status": "available", "edinet_code": "E12345"}
+        update_forecast(item, None, None, now.isoformat(), {
+            "resolution": "review_required",
+            "evidence": {"reason": "dividend_candidate_document_missing"},
+        })
+        self.assertIsNone(item["forecast"])
+        self.assertEqual(item["previous_forecast"], old)
+        self.assertEqual(item["forecast_resolution"], "review_required")
+        self.assertFalse(is_due(item, "forecast", None, now + timedelta(days=6), 60))
+        self.assertTrue(is_due(item, "forecast", None, now + timedelta(days=7), 60))
+        item["forecast_audit_evidence"]["reason"] = "candidate_document_limit"
+        self.assertFalse(is_due(item, "forecast", None, now + timedelta(days=7), 60))
+
+    def test_recent_success_does_not_mask_failure_but_same_day_retry_is_suppressed(self):
+        failed = datetime(2027, 3, 10, 14, 58, tzinfo=timezone.utc)
+        item = {"forecast_status": "empty", "forecast_audit_version": 1,
+                "forecast_checked_at": (failed - timedelta(days=1)).isoformat(),
+                "forecast_last_attempt_at": failed.isoformat(), "forecast_last_error": "http_503"}
+        self.assertTrue(is_due(item, "forecast", None, failed, 60))
+        self.assertFalse(may_retry(item, "forecast", failed + timedelta(minutes=1)))
+        self.assertTrue(may_retry(item, "forecast", failed + timedelta(minutes=2)))
+
+    def test_missing_new_dividend_disclosure_blocks_old_forecast_without_cached_reference(self):
+        listing = {"disclosures": [
+            {"doc_id": "new", "title": "配当予想の修正", "disclosed_at": "2026-10-20T00:00:00Z"},
+            {"doc_id": "old", "title": "決算短信", "disclosed_at": "2026-10-19T00:00:00Z"},
+        ]}
+        for response, reason in (
+            (ApiFailure(404, "https://example.test/disclosure"), "dividend_candidate_document_missing"),
+            ({"meta": {"doc_id": "new"}}, "dividend_candidate_xbrl_missing"),
+        ):
+            with self.subTest(reason=reason):
+                audit = {}
+                with patch("refresh_v2_dividends.request_json", side_effect=[listing, response]) as request:
+                    result, _ = fetch_latest_forecast("7203", None, "test", as_of=date(2026, 10, 28), audit=audit)
+                self.assertIsNone(result)
+                self.assertEqual(audit["resolution"], "review_required")
+                self.assertEqual(audit["evidence"]["reason"], reason)
+                self.assertEqual(request.call_count, 2)
 
     def test_reit_forecast_combines_two_reported_periods_including_excess_distributions(self):
         document = {

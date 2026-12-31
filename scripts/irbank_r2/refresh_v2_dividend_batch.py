@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -19,6 +20,16 @@ DEFAULT_R2_KEY = "market/yfinance/v2/issuer_dividends/current.json"
 DEFAULT_OUTPUT = Path.home() / ".cache" / "diview-irbank-v2-dividend-batch.json"
 MAX_DAILY_REQUESTS = 200
 FORECAST_AUDIT_VERSION = 1
+JST = timezone(timedelta(hours=9))
+FORECAST_RECHECK_DAYS = 7
+PRIORITY_BUDGET_DIVISOR = 4
+TRANSIENT_FORECAST_REVIEW_REASONS = {
+    "candidate_documents_unavailable",
+    "newer_candidate_document_missing_before_cached_forecast",
+    "newer_candidate_xbrl_missing_before_cached_forecast",
+    "dividend_candidate_document_missing",
+    "dividend_candidate_xbrl_missing",
+}
 MAX_DISCLOSURE_LIST_PAGES = refresh.MAX_DISCLOSURE_LIST_PAGES
 MAX_FORECAST_DOCUMENTS = refresh.MAX_FORECAST_DOCUMENTS
 MAX_FORECAST_REQUESTS = MAX_DISCLOSURE_LIST_PAGES + MAX_FORECAST_DOCUMENTS
@@ -71,33 +82,121 @@ def initialize_checked_at(item: dict[str, Any], kind: str, generated_at: Any,
     return reference
 
 
+def forecast_period_state(item: dict[str, Any], now: datetime) -> str | None:
+    """Distinguish an expired forecast from a record with unusable period metadata."""
+    forecast = item.get("forecast")
+    if item.get("forecast_status") != "available":
+        return None
+    if not isinstance(forecast, dict):
+        return "invalid"
+    raw_end = forecast.get("period_end")
+    raw_first = forecast.get("first_period_end")
+    needs_first = forecast.get("amount_basis") == "reit_two_period_forecast_including_excess_distributions"
+    try:
+        end = date.fromisoformat(str(raw_end))
+        first = date.fromisoformat(str(raw_first)) if needs_first or raw_first else None
+    except ValueError:
+        return "invalid"
+    if end.isoformat() != raw_end or (first is not None and (first.isoformat() != raw_first or first >= end)):
+        return "invalid"
+    return "expired" if (first or end) <= now.astimezone(JST).date() else "current"
+
+
+def forecast_waiting_for_source(item: dict[str, Any]) -> bool:
+    evidence = item.get("forecast_audit_evidence")
+    reason = evidence.get("reason") if isinstance(evidence, dict) else None
+    return item.get("forecast_resolution") == "xbrl_missing" or (
+        item.get("forecast_resolution") == "review_required"
+        and isinstance(reason, str) and reason in TRANSIENT_FORECAST_REVIEW_REASONS
+    )
+
+
 def is_due(item: dict[str, Any], kind: str, generated_at: Any, now: datetime,
            refresh_days: int) -> bool:
-    if kind == "forecast" and item.get("forecast_audit_version") != FORECAST_AUDIT_VERSION:
+    if item.get(f"{kind}_last_error"):
+        return True
+    if kind == "forecast" and (
+        item.get("forecast_audit_version") != FORECAST_AUDIT_VERSION
+        or forecast_period_state(item, now) in ("expired", "invalid")
+    ):
         return True
     checked = initialize_checked_at(item, kind, generated_at, now)
     if checked is None:
         return True
-    if kind == "forecast" and isinstance(item.get("forecast"), dict):
-        first_period_end = item["forecast"].get("first_period_end")
-        if first_period_end:
-            try:
-                if date.fromisoformat(str(first_period_end)) <= now.astimezone(timezone(timedelta(hours=9))).date():
-                    return True
-            except ValueError:
-                return True
-    if kind == "forecast" and str(item.get("edinet_code") or "").startswith("G") and item.get("forecast_status") == "empty":
-        return now - checked >= timedelta(days=min(refresh_days, 7))
+    if kind == "forecast" and (
+        forecast_waiting_for_source(item)
+        or (str(item.get("edinet_code") or "").startswith("G") and item.get("forecast_status") == "empty")
+    ):
+        refresh_days = min(refresh_days, FORECAST_RECHECK_DAYS)
     return now - checked >= timedelta(days=refresh_days)
+
+
+def may_retry(item: dict[str, Any], kind: str, now: datetime) -> bool:
+    """An outstanding error is still due, but is not retried on the same JST day."""
+    attempted = parse_time(item.get(f"{kind}_last_attempt_at"))
+    return not item.get(f"{kind}_last_error") or attempted is None or (
+        attempted.astimezone(JST).date() < now.astimezone(JST).date()
+    )
+
+
+def priority_codes(items: dict[str, dict[str, Any]], ordered: list[str],
+                   generated_at: Any, now: datetime, refresh_days: int,
+                   *, forecasts_only: bool) -> list[tuple[str, bool, bool]]:
+    # Start with forecasts at their period boundary, then failures, then initial
+    # checks. Within each tier, repeated attempts move behind older attempts.
+    candidates = []
+    for code in ordered:
+        item = items[code]
+        period_state = forecast_period_state(item, now)
+        forecast_retry = bool(item.get("forecast_last_error")) or forecast_waiting_for_source(item)
+        forecast_initial = item.get("forecast_audit_version") != FORECAST_AUDIT_VERSION
+        forecast_urgent = period_state in ("expired", "invalid") or forecast_retry or forecast_initial
+        forecast_due = (forecast_urgent and is_due(item, "forecast", generated_at, now, refresh_days)
+                        and may_retry(item, "forecast", now))
+        actual_due = (not forecasts_only and is_due(item, "actual", generated_at, now, refresh_days)
+                      and may_retry(item, "actual", now))
+        actual_retry = actual_due and bool(item.get("actual_last_error"))
+        if not forecast_due and not actual_retry:
+            continue
+        tier = 0 if forecast_due and period_state == "expired" else (
+            1 if actual_retry or forecast_retry or period_state == "invalid" else 2
+        )
+        timestamps = [
+            parse_time(item.get(f"{kind}_{field}"))
+            for kind in (("forecast",) if forecast_due else ("actual",))
+            for field in ("last_attempt_at", "checked_at")
+        ]
+        last_try = max((value for value in timestamps if value), default=datetime.min.replace(tzinfo=timezone.utc))
+        candidates.append((tier, last_try, code, actual_due, forecast_due))
+    candidates.sort(key=lambda row: row[:2])
+    return [(code, actual_due, forecast_due) for _, _, code, actual_due, forecast_due in candidates]
+
+
+class PriorityBudget:
+    """Reserve most of the existing quota for the regular issuer rotation."""
+    def __init__(self, parent: refresh.RequestBudget):
+        self.parent = parent
+        self.start_used = parent.used
+        self.allowance = parent.remaining // PRIORITY_BUDGET_DIVISOR
+
+    @property
+    def remaining(self) -> int:
+        return min(self.parent.remaining, max(0, self.allowance - self.used))
+
+    @property
+    def used(self) -> int:
+        return self.parent.used - self.start_used
+
+    def consume(self, url: str) -> None:
+        if not self.remaining:
+            raise refresh.RequestBudgetExceeded("IRBANK priority allowance reached")
+        self.parent.consume(url)
 
 
 def code_order(codes: list[str], next_code: Any) -> list[str]:
     if not codes:
         return []
-    try:
-        start = codes.index(str(next_code).upper())
-    except ValueError:
-        start = 0
+    start = bisect_left(codes, str(next_code or "").upper()) % len(codes)
     return codes[start:] + codes[:start]
 
 
@@ -271,15 +370,15 @@ def main() -> int:
 
     # The usage lookup is counted as one of the daily requests to keep the cap
     # safe even if IRBANK includes this endpoint in its quota.
-    usage = refresh.request_json(f"{refresh.API_BASE}/usage", token)
+    usage_budget = refresh.RequestBudget(args.max_api_requests)
+    usage = refresh.request_json(f"{refresh.API_BASE}/usage", token, budget=usage_budget)
     try:
         quota_remaining = max(0, int(usage.get("remaining")))
     except (TypeError, ValueError):
         raise ValueError("IRBANK usage response has no valid remaining request count")
-    # Reserve one slot for the usage lookup itself. This is conservative if
-    # IRBANK excludes that endpoint from its daily quota.
+    # Count every usage lookup attempt, even if IRBANK treats it as free.
     budget_limit = min(args.max_api_requests, quota_remaining)
-    budget = refresh.RequestBudget(budget_limit, used=1)
+    budget = refresh.RequestBudget(budget_limit, used=max(1, usage_budget.used))
 
     items = {
         str(code).upper(): dict(item)
@@ -309,18 +408,7 @@ def main() -> int:
     rotating = code_order(codes, sync.get("next_code"))
     if not rotating:
         raise ValueError("IRBANK catalog contains no valid security codes")
-    today_utc = datetime.now(timezone.utc).date()
-    retry_codes = [
-        code for code in rotating
-        if any(
-            items[code].get(f"{kind}_last_error")
-            and (last_attempt := parse_time(items[code].get(f"{kind}_last_attempt_at"))) is not None
-            and last_attempt.date() < today_utc
-            for kind in ("actual", "forecast")
-        )
-    ]
-    retry_set = set(retry_codes)
-    ordered = retry_codes + [code for code in rotating if code not in retry_set]
+    ordered = rotating
     target_codes = list(dict.fromkeys(code.strip().upper() for code in args.forecast_codes.split(",") if code.strip()))
     if target_codes:
         unknown = set(target_codes) - set(codes)
@@ -337,17 +425,94 @@ def main() -> int:
     actual_updates = 0
     forecast_updates = 0
     forecast_cache_reuses = 0
-    codes_touched = 0
+    touched_codes: set[str] = set()
+    actual_attempted: set[str] = set()
+    forecast_attempted: set[str] = set()
+    first_deferred_code = None
     next_code = ordered[0]
     stopped_for_budget = False
     security_by_code = {str(row["code"]).upper(): row for row in securities}
 
-    for index, code in enumerate(ordered):
+    def refresh_actual(code: str, request_budget: refresh.RequestBudget | PriorityBudget) -> bool:
+        nonlocal failures, actual_updates
         security = security_by_code[code]
         item = items[code]
-        actual_due = (not target_codes and not args.forecasts_only
-                      and is_due(item, "actual", generated_at, now, args.refresh_days))
-        forecast_due = bool(target_codes) or is_due(item, "forecast", generated_at, now, args.refresh_days)
+        try:
+            _, fetched = refresh.fetch_dividend_record(
+                security, token, args.from_fiscal_year, budget=request_budget
+            )
+        except refresh.RequestBudgetExceeded:
+            return False
+        except Exception as error:
+            if isinstance(error, refresh.ApiFailure) and error.status == 404 and not isinstance(item.get("actual"), dict):
+                fetched = {"code": code, "name": str(security.get("name") or code),
+                           "edinet_code": security.get("edinet_code"), "actual_status": "empty", "actual": None}
+            else:
+                failures += 1
+                record_failure(item, "actual", error, attempted_at)
+                record_batch_failure(failure_class_counts, failure_samples,
+                                     code=code, kind="actual", error=error)
+                actual_attempted.add(code)
+                return True
+        update_actual(item, fetched, attempted_at)
+        actual_updates += 1
+        actual_attempted.add(code)
+        return True
+
+    def refresh_forecast(code: str, forecast_budget: refresh.RequestBudget | PriorityBudget) -> bool:
+        nonlocal failures, forecast_updates, forecast_cache_reuses
+        item = items[code]
+        try:
+            forecast_audit: dict[str, Any] = {}
+            forecast, attribution = refresh.fetch_latest_forecast(
+                code, item.get("actual"), token, budget=forecast_budget, audit=forecast_audit,
+                cached_forecast=item.get("forecast"),
+            )
+            forecast_cache_reuses += int(bool(
+                (forecast_audit.get("evidence") or {}).get("cached_document_reused")
+            ))
+            update_forecast(item, forecast, attribution, attempted_at, forecast_audit)
+            forecast_updates += 1
+        except refresh.RequestBudgetExceeded:
+            # No successful check took place. Let the regular rotation or
+            # next run retry rather than publishing a misleading empty result.
+            return False
+        except Exception as error:
+            # Preserve the previous observation on transport/API failures.
+            failures += 1
+            record_failure(item, "forecast", error, attempted_at)
+            record_batch_failure(failure_class_counts, failure_samples,
+                                 code=code, kind="forecast", error=error)
+        forecast_attempted.add(code)
+        return True
+
+    priority_budget = PriorityBudget(budget)
+    if not target_codes:
+        for code, actual_due, forecast_due in priority_codes(
+            items, rotating, generated_at, now, args.refresh_days, forecasts_only=args.forecasts_only,
+        ):
+            if priority_budget.remaining < int(actual_due) + (MAX_FORECAST_REQUESTS if forecast_due else 0):
+                # A one-call actual retry can still use the leftover quota.
+                continue
+            touched_codes.add(code)
+            # Use the newly fetched actual first for split normalization.
+            if actual_due and not refresh_actual(code, priority_budget):
+                break
+            if forecast_due and priority_budget.remaining >= MAX_FORECAST_REQUESTS:
+                if not refresh_forecast(code, priority_budget):
+                    break
+
+    priority_requests_used = priority_budget.used
+
+    for index, code in enumerate(ordered):
+        item = items[code]
+        actual_due = (code not in actual_attempted and not target_codes and not args.forecasts_only
+                      and is_due(item, "actual", generated_at, now, args.refresh_days)
+                      and may_retry(item, "actual", now))
+        forecast_due = code not in forecast_attempted and (
+            bool(target_codes) or (is_due(item, "forecast", generated_at, now, args.refresh_days)
+                                   and may_retry(item, "forecast", now))
+        )
         after_code = ordered[(index + 1) % len(ordered)]
         if not actual_due and not forecast_due:
             next_code = after_code
@@ -357,91 +522,47 @@ def main() -> int:
             next_code = code
             stopped_for_budget = True
             break
-        if not actual_due and forecast_due and budget.remaining < MAX_FORECAST_REQUESTS:
-            next_code = code
-            stopped_for_budget = True
-            break
-        codes_touched += 1
 
         if actual_due:
-            try:
-                _, fetched = refresh.fetch_dividend_record(
-                    security, token, args.from_fiscal_year, budget=budget
-                )
-                update_actual(item, fetched, attempted_at)
-                actual_updates += 1
-            except refresh.RequestBudgetExceeded:
+            touched_codes.add(code)
+            if not refresh_actual(code, budget):
                 next_code = code
                 stopped_for_budget = True
                 break
-            except refresh.ApiFailure as error:
-                if error.status == 404 and not isinstance(item.get("actual"), dict):
-                    update_actual(item, {
-                        "code": code,
-                        "name": str(security.get("name") or code),
-                        "edinet_code": security.get("edinet_code"),
-                        "actual_status": "empty",
-                        "actual": None,
-                    }, attempted_at)
-                    actual_updates += 1
-                else:
-                    failures += 1
-                    record_failure(item, "actual", error, attempted_at)
-                    record_batch_failure(failure_class_counts, failure_samples,
-                                         code=code, kind="actual", error=error)
-            except Exception as error:
-                failures += 1
-                record_failure(item, "actual", error, attempted_at)
-                record_batch_failure(failure_class_counts, failure_samples,
-                                     code=code, kind="actual", error=error)
 
-        # Forecast extraction may use a disclosure-list call plus as many as
-        # eight document calls. Start it only when the whole current policy's
-        # worst-case allowance remains; request retries are still hard-capped.
-        forecast_due = bool(target_codes) or is_due(item, "forecast", generated_at, now, args.refresh_days)
+        # Keep the first deferred forecast as the next cursor. Leftover
+        # requests below the forecast reservation can still refresh actuals.
         if forecast_due:
             if budget.remaining < MAX_FORECAST_REQUESTS:
-                next_code = code
-                stopped_for_budget = True
-                break
-            try:
-                forecast_audit: dict[str, Any] = {}
-                forecast, attribution = refresh.fetch_latest_forecast(
-                    code, item.get("actual"), token, budget=budget, audit=forecast_audit,
-                    cached_forecast=item.get("forecast"),
-                )
-                forecast_cache_reuses += int(bool(
-                    (forecast_audit.get("evidence") or {}).get("cached_document_reused")
-                ))
-                update_forecast(item, forecast, attribution, attempted_at, forecast_audit)
-                forecast_updates += 1
-            except refresh.RequestBudgetExceeded:
-                next_code = code
-                stopped_for_budget = True
-                break
-            except refresh.ApiFailure as error:
-                # A missing disclosure endpoint is not a successful empty forecast.
-                # Preserve any previously fetched forecast for review and retry.
-                failures += 1
-                record_failure(item, "forecast", error, attempted_at)
-                record_batch_failure(failure_class_counts, failure_samples,
-                                     code=code, kind="forecast", error=error)
-            except Exception as error:
-                failures += 1
-                record_failure(item, "forecast", error, attempted_at)
-                record_batch_failure(failure_class_counts, failure_samples,
-                                     code=code, kind="forecast", error=error)
+                first_deferred_code = first_deferred_code or code
+            else:
+                touched_codes.add(code)
+                if not refresh_forecast(code, budget):
+                    next_code = code
+                    stopped_for_budget = True
+                    break
 
         next_code = after_code
         if budget.remaining == 0:
             stopped_for_budget = True
             break
 
+    if first_deferred_code is not None:
+        next_code = first_deferred_code
+        stopped_for_budget = True
     if not stopped_for_budget:
         next_code = ordered[0]
     if target_codes:
         next_code = rotating[0]
 
+    codes_touched = len(touched_codes)
+    unresolved_forecast = sum(
+        items[code].get("forecast_resolution") in ("review_required", "xbrl_missing", "xbrl_item_missing")
+        or bool(items[code].get("forecast_last_error"))
+        or forecast_period_state(items[code], now) == "invalid"
+        for code in codes
+    )
+    expired_forecast = sum(forecast_period_state(items[code], now) == "expired" for code in codes)
     # Pending counts are a lower bound: a forecast can require multiple
     # disclosure-document calls, while every pending item needs at least one.
     pending_actual, pending_forecast = count_pending(items, codes, generated_at, now, args.refresh_days)
@@ -479,7 +600,7 @@ def main() -> int:
     if not stopped_for_budget and not target_codes:
         old_cycle += 1
     sync.update({
-        "policy": "round_robin_irbank_dividend_and_forecast",
+        "policy": "round_robin_irbank_dividend_and_forecast_with_bounded_priority",
         "actual_processing_enabled": not args.forecasts_only,
         "daily_request_limit": args.max_api_requests,
         "refresh_interval_days": args.refresh_days,
@@ -505,6 +626,9 @@ def main() -> int:
         "last_run_forecast_cache_reuses": forecast_cache_reuses,
         "last_run_forecast_detail_calls_saved": forecast_cache_reuses,
         "last_run_codes_touched": codes_touched,
+        "last_run_priority_requests": priority_requests_used,
+        "unresolved_forecast_count": unresolved_forecast,
+        "expired_forecast_count": expired_forecast,
         "last_run_failures": failures,
         "last_run_failure_class_counts": failure_class_counts,
         "quota_remaining_at_start": quota_remaining,
@@ -543,6 +667,9 @@ def main() -> int:
         "forecast_complete": completed_forecast,
         "actual_pending": pending_actual,
         "forecast_pending": pending_forecast,
+        "forecast_unresolved": unresolved_forecast,
+        "forecast_expired": expired_forecast,
+        "priority_requests": priority_requests_used,
         "minimum_requests_remaining": minimum_requests_remaining,
         "minimum_days_remaining_at_200_per_day": minimum_days_remaining,
         "target_date": target_date,
