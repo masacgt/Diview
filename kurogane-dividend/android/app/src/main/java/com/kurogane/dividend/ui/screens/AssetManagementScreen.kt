@@ -804,8 +804,8 @@ fun AssetManagementScreen(
                     val annualDividendChange = latestDividendChange?.let {
                         holding.shares * it / holding.priceUnit * holding.currencyFactor
                     }
-                    val payoutMonthSummary = remember(holding.dividendMonths) {
-                        holding.dividendMonths.sorted()
+                    val payoutMonthSummary = remember(holding.dividendMonths, holding.isNoDividendConfirmed) {
+                        if (holding.isNoDividendConfirmed) "無配" else holding.dividendMonths.sorted()
                             .joinToString("・") { "${it}月" }
                             .ifEmpty { "配当月未取得" }
                     }
@@ -1042,7 +1042,7 @@ fun AssetManagementScreen(
                                         )
                                         HoldingMetricDivider()
                                         HoldingMetricTile(
-                                            label = resources.getString(R.string.asset_management_label_32),
+                                            label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                             value = annualDividendValue,
                                             detail = payoutMonthSummary,
                                             modifier = Modifier.weight(1f)
@@ -1083,7 +1083,7 @@ fun AssetManagementScreen(
                                     )
                                     HoldingMetricDivider()
                                     HoldingMetricTile(
-                                        label = resources.getString(R.string.asset_management_label_32),
+                                        label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                         value = annualDividendValue,
                                         detail = payoutMonthSummary,
                                         modifier = Modifier.weight(1f)

@@ -215,6 +215,12 @@ test('REIT search and quotes prefer a valid issuer forecast and use Yahoo when i
     period_end: '2099-08-31', first_period_end: '2099-02-28', fiscal_year: 2099,
     amount_basis: 'reit_two_period_forecast_including_excess_distributions' };
   index.items['8984'].forecast_status = 'available';
+  const incomplete = await (await worker.fetch(new Request('https://example.com/api/v1/security-search?q=8984'), f.env)).json();
+  assert.equal(incomplete.items[0].annual_dividend_per_share, 6040);
+  index.items['8984'].forecast.components = [
+    { period_end: '2099-02-28', reported_dps: 3500, current_share_basis_dps: 3500 },
+    { period_end: '2099-08-31', reported_dps: 3610, current_share_basis_dps: 3610 },
+  ];
   for (const path of ['/api/v1/security-search?q=8984', '/api/v1/live-quotes?codes=8984']) {
     const body = await (await worker.fetch(new Request(`https://example.com${path}`), f.env)).json();
     assert.equal(body.items[0].annual_dividend_per_share, 7110, path);

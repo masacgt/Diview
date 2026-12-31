@@ -6,6 +6,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FinancialDataTest {
+    @Test fun interimDoesNotReplaceAnnualReferenceOrAdjustedHistory() {
+        val root = JSONObject("""{"security":{"code":"0001"}, "issuer_dividends":{
+            "annual_reference":{"year":2026,"amount":42,"unit":"jpy_per_share"},
+            "forecast":{"components":[{"period":"second_quarter"}],"annual_dps_current_share_basis":10,
+                "field_units":{"annual_dps_current_share_basis":"jpy_per_share"}},
+            "historical_references":[{"year":2025,"amount":2.85714286,"unit":"jpy_per_share"}]}}""")
+        val data = FinancialData.parse(root, "0001")
+        assertNull(data.forecastAnnualDividend)
+        assertEquals(42.0, data.annualReference!!, 0.0)
+        assertEquals(2.85714286, data.fiscalHistoryReferences.getValue(2025), 1e-8)
+        assertTrue(data.dividends.isEmpty())
+    }
+
+    @Test fun unverifiedCalendarAmountsAreNotUsedWithPresentShares() {
+        val root = JSONObject("""{"dividends":{"history_basis":"calendar_year_observed_distributions",
+            "share_basis_status":"unverified_incomplete_corporate_action_history",
+            "records":[{"calendar_year":2023,"calendar_year_distribution_per_share":240000000,
+            "field_units":{"calendar_year_distribution_per_share":"jpy_per_share"}}]}}""")
+        root.put("security", JSONObject().put("code", "8303"))
+        assertTrue(FinancialData.parse(root, "8303").dividends.isEmpty())
+        root.getJSONObject("dividends").remove("share_basis_status")
+        assertEquals(1, FinancialData.parse(root, "8303").dividends.size)
+    }
+
     @Test fun confirmedNoDividendWithEmptySuccessfulHistoriesUsesOnlyKnownCompletedPeriods() {
         fun fixture(status: String = "empty", current: String = "no_dividend", issuerStatus: String = "empty") = JSONObject("""{
           "security":{"code":"6721"},

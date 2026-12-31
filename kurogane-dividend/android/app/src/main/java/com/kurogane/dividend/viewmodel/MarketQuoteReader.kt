@@ -87,18 +87,6 @@ internal class MarketQuoteReader(private val marketPreferences: SharedPreference
         }.toSet()
     }.getOrDefault(emptySet()) }
 
-    fun resolveNoDividendStatus(
-        code: String,
-        quoteDps: Double?,
-        existingStatus: Boolean,
-        noDividendCodes: Set<String>,
-        knownStatusCodes: Set<String>
-    ): Boolean = when {
-        quoteDps?.let { it > 0.0 } == true -> false
-        code in knownStatusCodes -> code in noDividendCodes
-        else -> existingStatus || code in noDividendCodes
-    }
-
     private companion object {
         val CACHED_SECURITY_CODE = Regex("[A-Z0-9.\\-]{1,16}")
     }

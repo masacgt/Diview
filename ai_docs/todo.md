@@ -1,5 +1,7 @@
 # Todo
 
+- [x] S20版 42f67421c とフェーズ1〜8の f6f6fcaf1 を統合。JDK 17で単体302件、Worker 155件、Pixel 6 API 35で再実行14件が成功。S20版と統合版で同条件の9画面33枚が一致した。
+
 - [x] フェーズ7〜8。DividendViewModelから5責務を分離。JDK 17で単体298件、Pixel 6 API 35で再試験を含め68件成功。6a6181f33と9画面33枚のPNGが同一。S20の別ID版で33枚撮影、操作・保存10件成功。
 
 - [x] 年間配当・資産管理の画面分割、月別配当の一括集計、ウォッチリストの重複並べ替え解消。JDK 17で単体296件（旧計算との一致を含む）、Pixel 6 API 35で両テーマ・検索・並び順保持・株価再取得の4件が成功。
@@ -8,6 +10,10 @@
 - [x] Androidの初期36銘柄・税率共通化と銘柄詳細4分割。JDK 17で単体293件とPixel 6 API 35の画面4件が成功し、初期値と順序を移動前の定義と照合した。
 - [x] S20で配当履歴編集の分割情報再試行とブックマークの追加・解除をReleaseAuditRegressionTestとAssetDataRefreshTestで確認。
 - [ ] 実機で配当履歴の手入力・保存と分析カードの個別操作を確認する。
+
+- [x] 2026-12-31 株数基準の統一・過去配当の復帰・年間予想と中間額と参考値の区別。Worker 59件、Android 76件が通過し、S20と一時AVDで13銘柄の2025・2026期および年間グラフを照合。8303は2024・2025期とも2.86円、2027期は42円参考。
+- [ ] 開示補完表の改訂・失効を継続確認し、配信側の年額取得が安定した時点で重複を解消する。
+
 - [x] 2026-12-17 株価同期・起動時更新のローカル検証。同期185件、API154件、JVM289件。Pixel 6/API35で対象7件と、Watchlist・銘柄詳細の前日比一致を合成データで確認。
 - [x] 2026-12-19 JST PR #71の本番反映を確認。Worker 8d587222、同期50415990661で12/18終値4,407件を公開し、API 35の再起動で同日再公開後の7203が一覧・詳細とも3,314円、+41円で一致した。
 - [ ] 次回の平日定期実行で起動遅延、重複抑止、Yahooデータなしと障害の内訳、翌朝の回復判定と旧版互換性を確認する。
@@ -2479,3 +2485,11 @@ Reports（Git外、`C:\Codex\r2-d1-ownership-audit-20261106`）:
 - [x] Hosted API 26 connected tests passed on commit `f81e4181`. Hosted API 35 initially had one failure in `AssetManagementPerformanceTest.searchSurvivesRestorationAndMonthFilteringStillShowsTheEmptyState`; the same test passed locally on API 35. Its hosted retry stopped before tests because Maven Central returned HTTP 429 for Gradle dependencies.
 - [x] Made that UI test wait for and assert the restored search query before scrolling to its keyed row. The targeted test passed locally on the API 35 AVD (1/1) with Microsoft OpenJDK 17.0.20.1. This changes test synchronization only.
 - [x] Pushed the UI-test synchronization update in commit `139e24da`. Hosted Android run `44666884783`, attempt 2, passed on this HEAD: build, unit tests, lint, and unsigned release artifacts succeeded; API 26 reported 151 tests, 0 failures, 0 errors, 10 skipped; API 35 reported 151 tests, 0 failures, 0 errors, 9 skipped. Worker CI and YFinance tests also passed; YFinance publication/sync jobs were skipped. No production D1/R2 write, migration dispatch, or Worker deploy occurred.
+
+- [x] 2026-12-30 日本たばこ産業の配当グラフ。Worker 884333f7とStockDetailScreen更新後、S20で2024期194円、2025期234円、2026期予想272円を確認。
+- [x] S20資産管理の全13銘柄を照合。唯一未取得の8953を再取得し、5口30,000円、アプリ再起動後の合計1,854,600円が個別合算と一致。
+
+- [x] 2026-12-31 S20 配当履歴・無配・再取得。Worker bc99dacf、契約7→8自動更新、JDK 17の75テスト成功、APK 35c2b615一致。保有13件の詳細と資産管理、分析の年額1,854,600円、監視6件を確認。8095の2026期は権利日計、8303は過去年の合算対象外。
+- [ ] 8303の分割・併合の全履歴が揃ったら過去分の換算と再集計を検証する。
+
+- [x] 2026-12-31 Pixel 6 API 35。13銘柄の配当を再取得し、8306のHTTP 503は再試行で回復。DividendViewModelで株価応答の配当不明時も有効な会社予想0円を参照。追加修正後は6721の無配を監視・資産・詳細で、税引前1,854,600円を資産・分析で確認。JDK 17の75テスト成功、APK 639e4c87一致。数量はS20と同じ、取得単価・口座はテスト値。

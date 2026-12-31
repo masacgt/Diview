@@ -35,6 +35,7 @@ internal fun StockDetailHeader(
     isOwnedHolding: Boolean,
     isBookmarked: Boolean,
     fiscalMonth: Int?,
+    hasAnnualReference: Boolean,
     topCardForecastDps: Double?,
     topCardDps: Double,
     topCardDpsUnavailable: Boolean,
@@ -224,6 +225,7 @@ internal fun StockDetailHeader(
                         Text(
                             when {
                                 currentHolding.category == com.kurogane.dividend.model.Category.FUND -> stringResource(R.string.stock_detail_label)
+                                hasAnnualReference -> "年間実績（参考）"
                                 topCardForecastDps != null -> stringResource(R.string.stock_detail_label_forecast_dps)
                                 else -> stringResource(R.string.stock_detail_label_2)
                             },
@@ -231,7 +233,7 @@ internal fun StockDetailHeader(
                             fontSize = AppTextSize.dense
                         )
                         Text(
-                            if (topCardDpsUnavailable) "未取得" else stringResource(
+                            if (topCardNoDividendConfirmed) "無配" else if (topCardDpsUnavailable) "未取得" else stringResource(
                                 R.string.add_holding_1_s_2_s_2,
                                 currentHolding.currency,
                                 com.kurogane.dividend.model.formatFinancialAmountDisplay(topCardDps)

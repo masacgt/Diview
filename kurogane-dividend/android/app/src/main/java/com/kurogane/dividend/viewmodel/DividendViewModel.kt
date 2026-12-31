@@ -515,6 +515,12 @@ class DividendViewModel @JvmOverloads constructor(
             else -> fallback
         }
 
+    private fun publishedDps(code: String, quote: Double?): Double? {
+        val data = _financialData.value[normalizedSecurityCode(code)] ?: return quote
+        if (!data.issuerIsKnownEquity) return quote
+        return com.kurogane.dividend.model.AnnualDividendResolver.publishedAnnual(data) ?: quote
+    }
+
     private fun runtimeHolding(
         holding: Holding,
         cachedPrices: Map<String, Double> = quoteReader.readCachedPrices(),
@@ -526,8 +532,8 @@ class DividendViewModel @JvmOverloads constructor(
     ): Holding {
         val code = holding.code.uppercase(java.util.Locale.ROOT)
         val price = cachedPrices[code] ?: holding.price
-        val quoteDps = cachedDividendsPerShare[code]
-        val noDividendConfirmed = quoteReader.resolveNoDividendStatus(
+        val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
+        val noDividendConfirmed = resolveNoDividendStatus(
             code, quoteDps, holding.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
         )
         val dps = resolveAnnualDividend(quoteDps, noDividendConfirmed, code in cachedDividendStatusCodes) {
@@ -560,6 +566,7 @@ class DividendViewModel @JvmOverloads constructor(
             holding,
             com.kurogane.dividend.model.AnnualDividendResolver.forecast(
                 holding.category, _financialData.value[code], dividendEventsFor(code), upcomingDividendEventFor(code),
+                hasPublishedDividend = holding.hasKnownAnnualDividend,
                 isJreit = !holding.isNoDividendConfirmed && com.kurogane.dividend.model.isJreitProduct(holding.category,
                     _securityCategoryCache.value.entries[normalizeJapaneseSecurityCode(code)]?.category,
                     com.kurogane.dividend.data.JpxFundMarketMaster.market(getApplication(), code))
@@ -594,8 +601,8 @@ class DividendViewModel @JvmOverloads constructor(
             if (normalizedOnlyCode != null && normalizedSecurityCode(stock.code) != normalizedOnlyCode) return@map stock
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = cachedPrices[code] ?: stock.price
-            val quoteDps = cachedDividendsPerShare[code]
-            val noDividendConfirmed = quoteReader.resolveNoDividendStatus(
+            val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
+            val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
             )
             val dps = resolveAnnualDividend(quoteDps, noDividendConfirmed, code in cachedDividendStatusCodes) {
@@ -904,7 +911,7 @@ class DividendViewModel @JvmOverloads constructor(
             list.map { stock ->
                 if (yahooSymbol(stock) == symbol) stock.copy(
                     payoutMonths = months,
-                    payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
+                    payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
                 ) else stock
             }
         }
@@ -923,7 +930,7 @@ class DividendViewModel @JvmOverloads constructor(
                 effectiveDividendMonths(symbol)
             } ?: emptyList()
             stock.copy(payoutMonths = months,
-                payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
+                payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
         } }
     }
 
@@ -2371,6 +2378,22 @@ class DividendViewModel @JvmOverloads constructor(
             }
     }
 
+    private fun resolveNoDividendStatus(
+        code: String,
+        quoteDps: Double?,
+        existingStatus: Boolean,
+        noDividendCodes: Set<String>,
+        knownStatusCodes: Set<String>
+    ): Boolean = when {
+        quoteDps?.let { it > 0.0 } == true -> false
+        // An unknown quote does not cancel an explicit zero from an active issuer forecast.
+        com.kurogane.dividend.model.AnnualDividendResolver.issuerForecast(
+            _financialData.value[normalizedSecurityCode(code)], LocalDate.now(ZoneId.of("Asia/Tokyo"))
+        ) == 0.0 -> true
+        code in knownStatusCodes -> code in noDividendCodes
+        else -> existingStatus || code in noDividendCodes
+    }
+
     private fun applyCachedPrices() = applyPrices(
         quoteReader.readCachedPrices(), quoteReader.readCachedDividendsPerShare(), quoteReader.readCachedNoDividendCodes(),
         quoteReader.readCachedDividendStatusCodes(), quoteReader.readCachedYieldRates(), quoteReader.readCachedYfinanceYieldRates()
@@ -2393,8 +2416,8 @@ class DividendViewModel @JvmOverloads constructor(
         _watchlist.update { list -> list.map { stock ->
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = prices[code] ?: stock.price
-            val quoteDps = dividendsPerShare[code]
-            val noDividendConfirmed = quoteReader.resolveNoDividendStatus(
+            val quoteDps = publishedDps(code, dividendsPerShare[code])
+            val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, noDividendCodes, knownStatusCodes
             )
             val dps = resolveAnnualDividend(quoteDps, noDividendConfirmed, code in knownStatusCodes) {
@@ -2705,7 +2728,7 @@ class DividendViewModel @JvmOverloads constructor(
             }
             watchedResult.onSuccess { restored ->
                 _watchlist.value = (restored ?: _watchlist.value).map {
-                    it.copy(payoutMonths = emptyList(), payoutTiming = "配当月未取得")
+                    it.copy(payoutMonths = emptyList(), payoutTiming = if (it.isNoDividendConfirmed) "無配" else "配当月未取得")
                 }
             }.onFailure {
                 watchlistLoadFailed = true
@@ -2756,6 +2779,16 @@ class DividendViewModel @JvmOverloads constructor(
                     marketPreferences.getLong("startup_fetch_attempt_at", 0L),
                     marketPreferences.getString("startup_fetch_attempt_jst", null))
                 if (!startupRefreshDue) {
+                    // A same-day app update can invalidate the payload without changing price freshness.
+                    launch {
+                        val codes = (_holdings.value.filter { it.category == Category.JAPAN && it.shares > 0 }.map { it.code } +
+                            _watchlist.value.filter { it.category == "jp" }.map { it.code })
+                            .map { normalizeJapaneseSecurityCode(it) }.distinct()
+                            .filter { marketPreferences.getInt("financial_contract_version_$it", 0) < FINANCIAL_PAYLOAD_VERSION }
+                        for (batch in codes.chunked(4)) coroutineScope {
+                            batch.map { code -> async { runCatchingCancellable { fetchFinancialData(code) } } }.awaitAll()
+                        }
+                    }
                     launch { refreshMarketPricesIfDue(onStartup = true, pricesOnly = true) }
                     return@launch
                 }
@@ -2780,7 +2813,7 @@ class DividendViewModel @JvmOverloads constructor(
         const val MAX_PRICE_RETRY_AFTER_SECONDS = 7L * 24L * 60L * 60L
         const val IRBANK_DIVIDEND_CACHE_VERSION = 3
         const val QUOTE_CHANGE_CONTRACT_VERSION = 1
-        const val FINANCIAL_PAYLOAD_VERSION = 7
+        const val FINANCIAL_PAYLOAD_VERSION = 9
         const val FINANCIAL_REVISION_CACHE_MILLIS = 60_000L
         const val STOCK_ANALYSIS_PAYLOAD_VERSION = 3
         val WATCHLIST_SORT_CRITERIA = setOf("ach", "yield", "price", "code")

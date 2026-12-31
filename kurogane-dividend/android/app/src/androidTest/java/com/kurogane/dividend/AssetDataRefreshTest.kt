@@ -686,7 +686,7 @@ class AssetDataRefreshTest {
         compose.onAllNodesWithText("0.00%（無配）").assertCountEquals(0)
     }
 
-    private fun assertDecemberForecast(vm: DividendViewModel, code: String) {
+    private fun assertEventsPreserveConfirmedZero(vm: DividendViewModel, code: String) {
         val today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
         val decemberEnd = today.withMonth(12).withDayOfMonth(31)
         val held = vm.holdings.value.first { it.code == code }
@@ -697,9 +697,9 @@ class AssetDataRefreshTest {
         assertEquals(60.0, requireNotNull(com.kurogane.dividend.model.AnnualDividendResolver.eventForecast(
             events, upcoming, decemberEnd.minusDays(1)
         )), 0.0)
-        val isExDate = today == decemberEnd
-        assertEquals(if (isExDate) 0.0 else 60.0, held.dps, 0.0)
-        assertEquals(isExDate, held.isNoDividendConfirmed)
+        // An event estimate must never override an explicit no-dividend quote.
+        assertEquals(0.0, held.dps, 0.0)
+        assertTrue(held.isNoDividendConfirmed)
     }
 
     @Test fun eventForecastRefreshesEvenWhenHoldingAlreadyHasDividendMonths() {
@@ -715,7 +715,7 @@ class AssetDataRefreshTest {
         editor.commit()
         fill(vm)
         for (code in listOf("7203", "2914")) {
-            assertDecemberForecast(vm, code)
+            assertEventsPreserveConfirmedZero(vm, code)
         }
     }
 
@@ -724,13 +724,13 @@ class AssetDataRefreshTest {
         eventForecast = true
         val vm = model()
         fill(vm)
-        assertDecemberForecast(vm, "7203")
+        assertEventsPreserveConfirmedZero(vm, "7203")
         compose.setContent { KuroganeDividendTheme { StockDetailScreen("7203", vm) } }
         val year = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).year
         val label = "${year}期"
         compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(label))
         val bar = compose.onNode(hasClickAction() and hasAnyDescendant(hasText(label)), useUnmergedTree = true)
-        bar.assert(hasAnyDescendant(hasText("¥未取得")))
+        bar.assert(hasAnyDescendant(hasText("無配")))
         bar.assert(!hasAnyDescendant(hasText("予想")))
     }
 

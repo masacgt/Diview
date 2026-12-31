@@ -7,6 +7,30 @@ import org.junit.Test
 import java.time.LocalDate
 
 class AnnualDividendResolverTest {
+    @Test fun closedFiscalReferenceRequiresBothRecordMonthsAndNoIssuerResult() {
+        val data = financial(null).copy(period = "2025/11",
+            issuerDividends = listOf(IssuerFiscalYearDividend(2025, 18.0, null)))
+        val dates = listOf("2026-05-29", "2026-11-30").map { LocalDate.parse(it) }
+        val items = dates.map { CloudflareDividendEvent(it.minusDays(1), 9.0, recordDate = it) }
+        fun total(rows: List<CloudflareDividendEvent>, f: FinancialData = data, date: LocalDate = LocalDate.of(2026,12,30)) =
+            AnnualDividendResolver.completedFiscalEventReference(f, 2026, rows, date)
+        assertEquals(18.0, total(items)!!, 0.0)
+        assertNull(total(items.take(1)))
+        assertNull(total(items + items))
+        assertNull(total(items, date = dates.last()))
+        assertNull(total(items, data.copy(issuerIsKnownEquity = false)))
+        assertNull(total(items, data.copy(issuerDividends = data.issuerDividends + IssuerFiscalYearDividend(2026, 20.0, null))))
+    }
+
+    @Test fun periodEndIsInclusiveAndReferenceDoesNotDisplacePublishedDividend() {
+        val end = LocalDate.of(2026, 12, 31)
+        val data = financial(272.0, 2026, 136.0).copy(forecastPeriodEnd = end, yahooDividendFetchedDate = end)
+        assertEquals(272.0, AnnualDividendResolver.forecast(Category.JAPAN, data, emptyList(), null, end, hasPublishedDividend = true)!!, 0.0)
+        assertNull(AnnualDividendResolver.issuerForecast(data, end.plusDays(1)))
+        assertEquals(0.0, AnnualDividendResolver.issuerForecast(data.copy(forecastAnnualDividend = 0.0), end)!!, 0.0)
+        assertNull(AnnualDividendResolver.forecast(Category.JAPAN, data.copy(forecastAnnualDividend = null), emptyList(), null, end, hasPublishedDividend = true))
+    }
+
     private val today = LocalDate.of(2026, 10, 27)
     private val events = listOf(CloudflareDividendEvent(LocalDate.of(2026, 3, 1), 30.0))
     private val upcoming = CloudflareUpcomingDividendEvent(LocalDate.of(2026, 12, 1))
