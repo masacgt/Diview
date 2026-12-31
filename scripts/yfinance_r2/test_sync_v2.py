@@ -2554,6 +2554,35 @@ class DailySyncRecoveryTests(TestCase):
             self.assertEqual(report["requested_session_date"], self.DAY.isoformat())
             self.assertEqual([row["code"] for row in report["top_level_failures"]], ["1019", self.FAILED_CODE])
 
+    def test_generation_and_advice_are_prepared_before_the_manifest_and_mirrors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, _, _ = self.prepare(Path(temporary), lambda *_: None)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            manifest_key = sync.object_key("manifest.json")
+            active = store.documents[manifest_key]["active_generation"]
+            generation_key = sync.object_key("catalog", "generations", active + ".json")
+            mirror_key = sync.object_key("catalog", "current.json")
+            self.assertEqual(store.documents[generation_key], store.documents[mirror_key])
+            self.assertEqual(len(calls), 20)
+            publication_keys = {
+                sync.object_key("universe", "current.json"),
+                generation_key,
+                sync.object_key("derived", "income_advice", "current.json"),
+                manifest_key,
+                sync.object_key("publications", "current.json"),
+                mirror_key,
+                sync.object_key("schedules", "current.json"),
+            }
+            self.assertEqual([key for key in store.writes if key in publication_keys], [
+                sync.object_key("universe", "current.json"),
+                generation_key,
+                sync.object_key("derived", "income_advice", "current.json"),
+                manifest_key,
+                sync.object_key("publications", "current.json"),
+                mirror_key,
+                sync.object_key("schedules", "current.json"),
+            ])
+
     def test_manifest_write_failure_keeps_committed_catalog_readable(self):
         with tempfile.TemporaryDirectory() as temporary:
             store, calls, _, previous = self.prepare(Path(temporary), lambda *_: None)
