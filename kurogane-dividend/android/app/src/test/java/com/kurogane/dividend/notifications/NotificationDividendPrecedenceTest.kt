@@ -1,11 +1,14 @@
 package com.kurogane.dividend.notifications
 
+import com.kurogane.dividend.data.CloudflareMarketQuote
+import com.kurogane.dividend.data.CloudflarePriceCatalogSnapshot
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.WatchlistStock
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 import java.time.LocalDate
 
 class NotificationDividendPrecedenceTest {
@@ -97,5 +100,33 @@ class NotificationDividendPrecedenceTest {
         }
         assertEquals(0, fetches)
         assertEquals(0, saves)
+    }
+
+    @Test fun existingRetryFetchesOnlyOtherEligibleCodeOncePerAttempt() = runBlocking {
+        val other = stock.copy(code = "8306")
+        val blocked = holding.copy(dps = 0.0, isNoDividendConfirmed = true)
+        val codes = NotificationPolicy.priceAlertCodes(listOf(stock, other), listOf(blocked))
+        assertEquals(listOf("8306"), codes)
+        var fetches = 0
+        var saves = 0
+        var cache = emptyMap<String, CachedNotificationPrice>()
+        val refresh = PriceNotificationRefresh({ cache }, { requested, expectedDate ->
+            assertEquals(listOf("8306"), requested)
+            assertEquals(date, expectedDate)
+            if (++fetches == 1) throw IOException("synthetic transient failure")
+            CloudflarePriceCatalogSnapshot(mapOf("8306" to CloudflareMarketQuote(1000.0, null,
+                quoteDate = date.toString())), date.toString())
+        }, { snapshot ->
+            saves++
+            cache = snapshot.quotes.mapValues { CachedNotificationPrice(it.value.price, it.value.quoteDate!!) }
+            true
+        })
+        assertTrue(refresh.run(codes, date, true) { true }.retry)
+        val recovered = refresh.run(codes, date, true) { true }
+        assertFalse(recovered.retry)
+        assertEquals(setOf("8306"), recovered.quotes.keys)
+        assertFalse(refresh.run(codes, date, true) { true }.retry)
+        assertEquals(2, fetches)
+        assertEquals(1, saves)
     }
 }
