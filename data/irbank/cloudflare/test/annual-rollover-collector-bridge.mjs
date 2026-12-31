@@ -14,7 +14,7 @@ test('collector bytes cross the financial route with a frozen JST clock', async 
   const responses = [];
   t.mock.timers.enable({ apis: ['Date'], now: new Date(snapshots[0].utc) });
   for (const snapshot of snapshots) {
-    t.mock.timers.setTime(new Date(snapshot.utc));
+    t.mock.timers.setTime(Date.parse(snapshot.utc));
     const f = marketReadFixture(snapshot.code);
     f.documents.clear(); // NO hand-seeded market data from the Worker test factory.
     for (const [key, raw] of Object.entries(snapshot.documents)) {
@@ -58,3 +58,4 @@ test('collector bytes cross the financial route with a frozen JST clock', async 
   }
   writeFileSync(output, JSON.stringify({ responses }), 'utf8');
 });
+
