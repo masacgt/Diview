@@ -774,21 +774,11 @@ def load_recent_year_records(client: Any, bucket: str, symbol: str, family: str,
     # These years are newer than the 10-year archive cutoff, so archive keys
     # cannot contain valid rows and should not be requested on every daily run.
     years = set(range(as_of.year - 2, as_of.year + 1))
-    if family != "splits":
-        return load_year_records(client, bucket, symbol, family, years, include_archive=False)
-    # Split events are sparse. List once and fetch only existing recent annual
-    # partitions instead of requesting three mostly absent objects per symbol.
-    prefix = object_key("securities", safe_symbol(symbol), family) + "/"
-    expected = {prefix + f"{year}.json" for year in years}
-    present: set[str] = set()
-    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        present.update(item["Key"] for item in page.get("Contents", []) if item.get("Key") in expected)
-    records: list[dict[str, Any]] = []
-    for key in sorted(present):
-        document = read_json(client, bucket, key)
-        if document:
-            records.extend(row for row in document.get("records", []) if isinstance(row, dict))
-    return records
+    # Three exact known annual objects, including sparse split histories.
+    # Bounded GETs trade at most three Class B reads for a prefix Class A LIST.
+    # Missing-object responses are handled by the existing cached reader;
+    # operational failures still propagate rather than masquerading as absence.
+    return load_year_records(client, bucket, symbol, family, years, include_archive=False)
 
 
 def preserve_profile_timestamp_if_unchanged(
