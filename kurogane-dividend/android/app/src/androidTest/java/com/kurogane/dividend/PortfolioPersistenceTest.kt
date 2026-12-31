@@ -92,6 +92,7 @@ class PortfolioPersistenceTest {
         assertEquals(original.id, saved.id)
         assertEquals(0, saved.effectiveTaxFreeShares)
         assertEquals(100, saved.shares)
+        assertEquals(75.0, saved.dps, 0.0)
         assertEquals(saved.dps * 100 * (1.0 - DividendTax.JAPAN_RATE), saved.getEffectiveAnnualDividend("net"), 0.001)
         assertEquals(listOf(override), store.loadDividendHistoryOverrides().getValue("7203"))
         instrumentation.runOnMainSync {

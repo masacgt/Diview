@@ -253,6 +253,7 @@ class PendingDeviceOperationsTest {
         assertEquals(original.getValue(code).id, edited.id)
         assertEquals(newNisa + newTaxable, edited.shares)
         assertEquals(newNisa, edited.effectiveTaxFreeShares)
+        assertEquals(75.0, edited.dps, 0.0)
         assertEquals(edited.dps * (newNisa + newTaxable * (1.0 - com.kurogane.dividend.model.DividendTax.JAPAN_RATE)),
             edited.getEffectiveAnnualDividend("net"), 0.001)
         restored.filter { it.code != code }.forEach { assertEquals(original.getValue(it.code), it) }
