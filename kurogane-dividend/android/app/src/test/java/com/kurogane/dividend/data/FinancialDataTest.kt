@@ -384,6 +384,60 @@ class FinancialDataTest {
         assertEquals(1, incomplete.covered)
         assertEquals(2, incomplete.expected)
     }
+    @Test fun portfolioCompletedYearMarkerKeepsUnknownAndPendingDistinctFromActual() {
+        val h = Holding("id", "7203", "Synthetic", "Sector", "Market", Category.JAPAN,
+            1000.0, shares = 100, acqPrice = 1000.0, dps = 30.0, yieldRate = 3.0, yoc = 3.0,
+            nextPayoutTiming = "", nextPayoutAmount = "", dividendMonths = emptyList(),
+            dividendType = "", accountType = "", dailyChange = "", isPositive = true)
+        for (year in 2026..2028) {
+            fun parse(status: String?, amount: Double?): FinancialData {
+                val root = JSONObject().put("security", JSONObject().put("code", "7203"))
+                val dividend = JSONObject().put("history_basis", "calendar_year_observed_distributions")
+                if (status != null) dividend.put("completed_calendar_year", JSONObject().put("year", year).put("status", status))
+                val records = org.json.JSONArray()
+                records.put(JSONObject().put("calendar_year", year - 1)
+                    .put("calendar_year_distribution_per_share", 20).put("field_units", JSONObject()
+                        .put("calendar_year_distribution_per_share", "jpy_per_share")))
+                if (amount != null) records.put(JSONObject().put("calendar_year", year)
+                    .put("calendar_year_distribution_per_share", amount).put("field_units", JSONObject()
+                        .put("calendar_year_distribution_per_share", "jpy_per_share")))
+                root.put("dividends", dividend.put("records", records))
+                return FinancialData.parse(root, "7203")
+            }
+            fun point(data: FinancialData) = DividendHistory.calculate(listOf(h), mapOf(h.code to data),
+                (year - 1)..year, "gross").also { assertEquals(2000.0, it.first().amount!!, 0.0) }.last()
+            val pending = point(parse("pending", null))
+            assertNull(pending.amount)
+            assertEquals(1, pending.pending)
+            val oldWorker = point(parse(null, null))
+            assertNull(oldWorker.amount)
+            assertEquals(0, oldWorker.pending)
+            val ambiguousZero = point(parse("unverified", 0.0))
+            assertNull(ambiguousZero.amount)
+            assertEquals(0, ambiguousZero.covered)
+            val actual = point(parse("available", 35.0))
+            assertEquals(3500.0, actual.amount!!, 0.0)
+            assertEquals(0, actual.pending)
+            val zero = point(parse("available", 0.0))
+            assertEquals(0.0, zero.amount!!, 0.0)
+            assertEquals(1, zero.covered)
+        }
+    }
+
+    @Test fun financialYearCheckUsesJstAndDoesNotRepeatAnAttemptWithinYear() {
+        for (year in 2026..2028) {
+            val at = java.time.Instant.parse("$year-12-31T15:00:00Z").toEpochMilli()
+            assertEquals(year, FinancialRolloverPolicy.year(at - 1))
+            assertEquals(year + 1, FinancialRolloverPolicy.year(at))
+            assertFalse(FinancialRolloverPolicy.needsNewYearCheck(at - 1, "$year-12-31", "$year-12-31"))
+            assertTrue(FinancialRolloverPolicy.needsNewYearCheck(at, "$year-12-31", "$year-12-31"))
+            assertFalse(FinancialRolloverPolicy.needsNewYearCheck(at, "$year-12-31", "${year + 1}-01-01"))
+        }
+        val leap = java.time.Instant.parse("2028-02-29T14:59:59Z").toEpochMilli()
+        assertEquals(2028, FinancialRolloverPolicy.year(leap))
+        assertFalse(FinancialRolloverPolicy.needsNewYearCheck(leap, "2028-02-28", "2028-02-28"))
+    }
+
     @Test fun zeroDividendRecordCountsAsCoveredAndMissingHoldingsAreExcluded() {
         val zeroDocument = document()
         zeroDocument.getJSONObject("dividends").getJSONArray("records").put(

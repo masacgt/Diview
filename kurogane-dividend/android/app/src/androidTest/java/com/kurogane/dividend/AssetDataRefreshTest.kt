@@ -42,6 +42,8 @@ class AssetDataRefreshTest {
     @Volatile private var emptyFinancial = false
     @Volatile private var missingPrice = false
     @Volatile private var forecastDps: Double? = null
+    @Volatile private var rolloverFinancialBody: String? = null
+    @Volatile private var rolloverRevision: String? = null
     @Volatile private var quoteNoDividend = false
     @Volatile private var quoteUnknown = false
     @Volatile private var eventForecast = false
@@ -63,7 +65,8 @@ class AssetDataRefreshTest {
         refreshOnStart: Boolean = false,
         notificationWatchlistCodes: List<String>? = null,
         priceClock: () -> Long = System::currentTimeMillis,
-        elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime
+        elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime,
+        financialClock: () -> Long = System::currentTimeMillis
     ): DividendViewModel {
         seedReviewPortfolio(app)
         notificationWatchlistCodes?.let { codes ->
@@ -98,6 +101,10 @@ class AssetDataRefreshTest {
                 override fun getInputStream(): ByteArrayInputStream {
                     val code = url.path.substringAfterLast('/')
                     val body = when {
+                        url.path == "/api/v1/financial-data/revision" && rolloverRevision != null ->
+                            """{"revision":"$rolloverRevision"}"""
+                        url.path == "/api/v1/financial-data/7203" && rolloverFinancialBody != null ->
+                            rolloverFinancialBody!!
                         url.path.contains("financial-data") && forecastDps != null ->
                             """{"security":{"code":"$code"},"issuer_dividends":{"forecast":{"annual_dps_current_share_basis":$forecastDps,"fiscal_year":2027,"field_units":{"annual_dps_current_share_basis":"jpy_per_share"}}}}"""
                         url.path.contains("financial-data") -> if (emptyFinancial) """{"security":{"code":"$code"}}""" else
@@ -157,7 +164,7 @@ class AssetDataRefreshTest {
         lateinit var vm: DividendViewModel
         compose.runOnIdle {
             vm = DividendViewModel(app, refreshOnStart, repository, notificationScheduler = { _, _ -> },
-                priceClock = priceClock, elapsedClock = elapsedClock)
+                priceClock = priceClock, elapsedClock = elapsedClock, financialClock = financialClock)
             models.put("vm", vm)
         }
         runBlocking { vm.awaitRestoration() }
@@ -464,6 +471,128 @@ class AssetDataRefreshTest {
         compose.waitUntil(10_000) { requests.isNotEmpty() }
         compose.waitForIdle()
         assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
+    }
+
+    @Test fun globalPortfolioChartRolloverShowsPendingThenActualWithoutRepeatedFetch() {
+        val realNow = System.currentTimeMillis()
+        seedStartupRefreshFixture(realNow, PriceRefreshPolicy.japanDate(realNow))
+        val midnight = java.time.Instant.parse("2026-12-31T15:00:00Z").toEpochMilli()
+        val now = java.util.concurrent.atomic.AtomicLong(midnight - 1)
+        fun document(status: String?, actual: Double?): String {
+            val root = org.json.JSONObject().put("security", org.json.JSONObject().put("code", "7203"))
+            val dividends = org.json.JSONObject().put("history_basis", "calendar_year_observed_distributions")
+            if (status != null) dividends.put("completed_calendar_year",
+                org.json.JSONObject().put("year", 2026).put("status", status))
+            val records = org.json.JSONArray()
+            fun row(year: Int, value: Double) = org.json.JSONObject().put("calendar_year", year)
+                .put("calendar_year_distribution_per_share", value).put("field_units", org.json.JSONObject()
+                    .put("calendar_year_distribution_per_share", "jpy_per_share"))
+            records.put(row(2025, 20.0))
+            if (actual != null) records.put(row(2026, actual))
+            return root.put("dividends", dividends.put("records", records)).toString()
+        }
+        rolloverFinancialBody = document("pending", null)
+        rolloverRevision = "aaaaaaaaaaaaaaaa"
+        prefs.edit().putString("financial_7203", document(null, null))
+            .putString("financial_date_7203", "2026-12-31")
+            .putString("financial_fetch_attempt_jst_7203", "2026-12-31")
+            .putLong("financial_fetch_attempt_at_7203", now.get())
+            .putString("financial_server_revision_7203", rolloverRevision).commit()
+        val vm = model(refreshOnStart = true, financialClock = now::get)
+        val holdings = vm.holdings.value.filter { it.code == "7203" }
+        compose.setContent {
+            KuroganeDividendTheme {
+                com.kurogane.dividend.ui.screens.CompoundingSimulationSection(
+                    vm, holdings, "gross", 7500.0, 200000.0, false, null, true
+                )
+            }
+        }
+        compose.waitForIdle()
+        val path = "/api/v1/financial-data/7203"
+        val before = requests.count { it == path }
+        now.set(midnight)
+        lateinit var check: kotlinx.coroutines.Job
+        compose.runOnIdle {
+            vm.setForegroundPriceActive(true)
+            check = vm.refreshForegroundFinancialYear()
+        }
+        runBlocking { check.join() }
+        compose.waitUntil(10_000) { vm.financialData.value["7203"]?.completedCalendarYear?.status == "pending" }
+        assertEquals(2027, vm.financialCalendarYear.value)
+        assertEquals(before + 1, requests.count { it == path })
+        compose.onNodeWithText(app.getString(R.string.dividend_history_pending)).assertExists()
+        val pending = com.kurogane.dividend.model.DividendHistory.calculate(
+            holdings, vm.financialData.value, 2026..2026, "gross"
+        ).single()
+        assertNull(pending.amount)
+        assertEquals(1, pending.pending)
+        compose.runOnIdle { check = vm.refreshForegroundFinancialYear() }
+        runBlocking { check.join() }
+        assertEquals(before + 1, requests.count { it == path })
+
+        now.addAndGet(61_000L) // normal shared financial-revision TTL
+        rolloverFinancialBody = document("available", 35.0)
+        rolloverRevision = "bbbbbbbbbbbbbbbb"
+        assertNotNull(runBlocking { vm.fetchFinancialData("7203") })
+        compose.waitUntil(10_000) { vm.financialData.value["7203"]?.completedCalendarYear?.status == "available" }
+        val actual = com.kurogane.dividend.model.DividendHistory.calculate(
+            holdings, vm.financialData.value, 2026..2026, "gross"
+        ).single()
+        assertEquals(3500.0, actual.amount!!, 0.0)
+        assertEquals(0, actual.pending)
+        compose.onAllNodesWithText(app.getString(R.string.dividend_history_pending)).assertCountEquals(0)
+        assertEquals(before + 2, requests.count { it == path })
+
+        // Restart from the persisted completed response. The special rollover
+        // check must not load the symbol again in the same year.
+        compose.runOnIdle { models.clear() }
+        val reopened = model(refreshOnStart = true, financialClock = now::get)
+        compose.runOnIdle {
+            reopened.setForegroundPriceActive(true)
+            check = reopened.refreshForegroundFinancialYear()
+        }
+        runBlocking { check.join() }
+        assertEquals(before + 2, requests.count { it == path })
+        assertEquals("available", reopened.financialData.value["7203"]?.completedCalendarYear?.status)
+    }
+
+    @Test fun yearRolloverFailurePreservesHistoryAndNormalRetryCooldown() {
+        val realNow = System.currentTimeMillis()
+        seedStartupRefreshFixture(realNow, PriceRefreshPolicy.japanDate(realNow))
+        val midnight = java.time.Instant.parse("2027-12-31T15:00:00Z").toEpochMilli()
+        val now = java.util.concurrent.atomic.AtomicLong(midnight)
+        val old = """{"security":{"code":"7203"},"dividends":{"history_basis":"calendar_year_observed_distributions",
+          "records":[{"calendar_year":2026,"calendar_year_distribution_per_share":20,
+          "field_units":{"calendar_year_distribution_per_share":"jpy_per_share"}}]}}"""
+        rolloverFinancialBody = old
+        prefs.edit().putString("financial_7203", old)
+            .putString("financial_date_7203", "2027-12-31")
+            .putString("financial_fetch_attempt_jst_7203", "2027-12-31")
+            .putLong("financial_fetch_attempt_at_7203", midnight - 1).commit()
+        failFinancialCode = "7203"
+        val vm = model(refreshOnStart = true, financialClock = now::get)
+        lateinit var check: kotlinx.coroutines.Job
+        compose.runOnIdle {
+            vm.setForegroundPriceActive(true)
+            check = vm.refreshForegroundFinancialYear()
+        }
+        runBlocking { check.join() }
+        val path = "/api/v1/financial-data/7203"
+        assertEquals(1, requests.count { it == path })
+        assertTrue(prefs.contains("financial_fetch_failure_7203"))
+        assertEquals(old, prefs.getString("financial_7203", null))
+        assertEquals(20.0, vm.financialData.value["7203"]!!.dividends.single().dps, 0.0)
+        compose.runOnIdle { check = vm.refreshForegroundFinancialYear() }
+        runBlocking { check.join() }
+        assertEquals(1, requests.count { it == path })
+        now.addAndGet(MarketFetchPolicy.FAILURE_RETRY_MILLIS - 1)
+        runBlocking { vm.fetchFinancialData("7203") }
+        assertEquals(1, requests.count { it == path })
+        failFinancialCode = null
+        now.addAndGet(2L)
+        assertNotNull(runBlocking { vm.fetchFinancialData("7203") })
+        assertEquals(2, requests.count { it == path })
+        assertFalse(prefs.contains("financial_fetch_failure_7203"))
     }
 
     @Test fun sameDayStartupMigratesStaleFinancialPayloadOnlyOncePerSecurity() {

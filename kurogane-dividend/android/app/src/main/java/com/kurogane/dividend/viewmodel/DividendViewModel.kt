@@ -159,7 +159,8 @@ class DividendViewModel @JvmOverloads constructor(
     private val marketRepository: CloudflareMarketRepository = CloudflareMarketRepository(),
     private val notificationScheduler: (Context, NotificationSettings) -> Unit = NotificationScheduler::sync,
     private val priceClock: () -> Long = System::currentTimeMillis,
-    private val elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime
+    private val elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val financialClock: () -> Long = System::currentTimeMillis
 ) : AndroidViewModel(application) {
 
     private val displaySettings = DisplaySettings(
@@ -167,6 +168,9 @@ class DividendViewModel @JvmOverloads constructor(
         onSaveFailure = { _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed) }
     )
     private val marketPreferences = application.getSharedPreferences("cloudflare_market_cache", Context.MODE_PRIVATE)
+    private val _financialCalendarYear = MutableStateFlow(com.kurogane.dividend.data.FinancialRolloverPolicy.year(financialClock()))
+    val financialCalendarYear = _financialCalendarYear.asStateFlow()
+    private var foregroundFinancialJob: Job? = null
     private val securityCategoryMutex = Mutex()
     private val securityCategoryAttempts = mutableMapOf<String, Long>()
     private val _securityCategoryCache = MutableStateFlow(
@@ -607,7 +611,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     private suspend fun fetchOwnedFinancialData(normalized: String, force: Boolean, generation: Long): FinancialData? {
         if (generation != dataGeneration.get()) return null
-        val today = PriceRefreshPolicy.japanDate(System.currentTimeMillis())
+        val today = PriceRefreshPolicy.japanDate(financialClock())
         val contractVersionKey = "financial_contract_version_$normalized"
         val contractAttemptVersionKey = "financial_contract_attempt_version_$normalized"
         val requiresContractRefresh = marketPreferences.getInt(contractVersionKey, 0) < FINANCIAL_PAYLOAD_VERSION
@@ -630,6 +634,13 @@ class DividendViewModel @JvmOverloads constructor(
             && marketPreferences.getInt(contractAttemptVersionKey, 0) >= FINANCIAL_PAYLOAD_VERSION
             && marketPreferences.getString(attemptDateKey, null) == today
         val previousFailure = fetchFailed(attemptKey) || marketPreferences.contains(failureKey)
+        val cachedOn = marketPreferences.getString("financial_date_$normalized", null)
+        val heldDomestic = _holdings.value.any {
+            it.category == Category.JAPAN && it.shares > 0 && normalizeJapaneseSecurityCode(it.code) == normalized
+        }
+        val rolloverDue = heldDomestic && !previousFailure && com.kurogane.dividend.data.FinancialRolloverPolicy.needsNewYearCheck(
+            financialClock(), cachedOn, marketPreferences.getString(attemptDateKey, null)
+        )
         if (!previousFailure && useFinancialDailyCache(force, requiresRefresh,
                 marketPreferences.getString("financial_date_$normalized", null) == today)) {
             _financialData.value[normalized]?.let { return it }
@@ -644,9 +655,9 @@ class DividendViewModel @JvmOverloads constructor(
                 return cached
             }
         }
-        val now = System.currentTimeMillis()
+        val now = financialClock()
         // Explicit retry bypasses both successful daily cache and attempt throttling.
-        if (!force && !revisionRefreshDue && !MarketFetchPolicy.shouldFetch(
+        if (!force && !revisionRefreshDue && !rolloverDue && !MarketFetchPolicy.shouldFetch(
                 now, marketPreferences.getLong(attemptKey, 0L),
                 marketPreferences.getString(attemptDateKey, null)
                     ?: marketPreferences.getString("financial_date_$normalized", null), previousFailure
@@ -681,6 +692,13 @@ class DividendViewModel @JvmOverloads constructor(
         try {
             val document = financialSlots.withPermit { marketRepository.financialDocument(normalized) }
             if (document == null) {
+                // A rollover fetch returning no current document is not evidence that a
+                // previously confirmed historical aggregate was zero or deleted.
+                val prior = _financialData.value[normalized]
+                if (rolloverDue && prior != null && generation == dataGeneration.get()) {
+                    recordFetchOutcome(attemptKey, false)
+                    return prior
+                }
                 if (generation == dataGeneration.get()) {
                     marketPreferences.edit {
                         remove("financial_$normalized")
@@ -736,10 +754,10 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     private suspend fun currentFinancialRevision(): String? {
-        val now = System.currentTimeMillis()
+        val now = financialClock()
         if (now - financialRevisionCheckedAt in 0..FINANCIAL_REVISION_CACHE_MILLIS) return cachedFinancialRevision
         return financialRevisionMutex.withLock {
-            val checkedAt = System.currentTimeMillis()
+            val checkedAt = financialClock()
             if (checkedAt - financialRevisionCheckedAt in 0..FINANCIAL_REVISION_CACHE_MILLIS) {
                 return@withLock cachedFinancialRevision
             }
@@ -2071,6 +2089,35 @@ class DividendViewModel @JvmOverloads constructor(
                 }
             }
         }.also { foregroundPriceRefreshJob = it }
+    }
+
+    /** Reuse existing financial gate/backoff, without reloading the watchlist or full catalog. */
+    internal fun refreshForegroundFinancialYear(): Job {
+        foregroundFinancialJob?.takeIf { it.isActive }?.let { return it }
+        return viewModelScope.launch {
+            _financialCalendarYear.value = com.kurogane.dividend.data.FinancialRolloverPolicy.year(financialClock())
+            if (!refreshOnStart) return@launch
+            restoration.await()
+            if (!foregroundPriceActive) return@launch
+            val now = financialClock()
+            val codes = _holdings.value.filter { it.category == Category.JAPAN && it.shares > 0 }
+                .map { normalizeJapaneseSecurityCode(it.code) }.distinct()
+            val due = codes.filter { code ->
+                val key = "financial_fetch_attempt_at_$code"
+                val attemptDate = marketPreferences.getString("financial_fetch_attempt_jst_$code", null)
+                val failed = fetchFailed(key) || marketPreferences.contains("financial_fetch_failure_$code")
+                com.kurogane.dividend.data.FinancialRolloverPolicy.needsNewYearCheck(
+                    now, marketPreferences.getString("financial_date_$code", null), attemptDate
+                ) && (!failed || MarketFetchPolicy.shouldFetch(
+                    now, marketPreferences.getLong(key, 0L), attemptDate, true
+                ))
+            }
+            for (batch in due.chunked(4)) coroutineScope {
+                if (foregroundPriceActive) batch.map { code ->
+                    async { runCatchingCancellable { fetchFinancialData(code) } }
+                }.awaitAll()
+            }
+        }.also { foregroundFinancialJob = it }
     }
 
     internal fun nextForegroundPriceCheckAt(): Long {
