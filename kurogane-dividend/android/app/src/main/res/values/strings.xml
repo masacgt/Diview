@@ -352,7 +352,7 @@
     <string name="settings_label_10">"ⓘ  各証券会社CSVのダウンロード手順   保存データ上書き/追加"</string>
     <string name="settings_label_12">"CSVを端末に保存"</string>
     <string name="settings_label_13">"暗号化バックアップ（Googleドライブに保存）"</string>
-    <string name="settings_label_14">"CSVは端末に保存し、暗号化バックアップはGoogleドライブに保存します。どちらからもデータをインポートできます。"</string>
+    <string name="settings_label_14">"CSVは端末に保存します。暗号化バックアップは新規世代をGoogleドライブに保存し、復元時は毎回選択して内容を確認します。"</string>
     <string name="backup_csv_import_title">"CSVからインポート"</string>
     <string name="backup_csv_import_subtitle">"証券会社のCSVから銘柄を取り込みます"</string>
     <string name="backup_csv_export_subtitle">"保有銘柄をCSVファイルとして保存します"</string>
@@ -702,7 +702,7 @@
     <string name="csv_import_label">"証券CSVインポート"</string>
     <string name="csv_import_label_2">"Googleドライブからインポート"</string>
     <string name="csv_import_label_3">"CSVから"</string>
-    <string name="csv_import_label_4">"Googleドライブから"</string>
+    <string name="csv_import_label_4">"バックアップから"</string>
     <string name="csv_import_label_5">"保有数量"</string>
     <string name="csv_import_label_7">"口座区分"</string>
     <string name="csv_import_message_2">"取り込む銘柄を選択してください"</string>
@@ -1022,7 +1022,7 @@
     <string name="csv_broker_manual_selection">%1$sを選択中</string>
     <string name="dvm_drive_backup_subtitle">銘柄と編集データをGoogleドライブに保存します</string>
     <string name="dvm_drive_restore_title">Googleドライブからインポート</string>
-    <string name="dvm_drive_restore_subtitle">初回に選択すると、次回から保存済みのファイルを自動で読み込みます</string>
+    <string name="dvm_drive_restore_subtitle">毎回ファイルを選択し、復元内容を確認してから反映します</string>
     <string name="dvm_drive_import_not_remembered">読み込みました。ファイルのアクセス権を保存できなかったため、次回は再選択してください。</string>
     <string name="dvm_drive_backup_success">暗号化バックアップをGoogleドライブに保存しました。</string>
     <string name="dvm_drive_restore_success">Googleドライブから%1$d件の銘柄をインポートしました。</string>

@@ -608,10 +608,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                         viewModel.importCsvRows(rows, fields)
                                         navController.popBackStack()
                                     },
-                                    onImportDvm = { backups ->
-                                        viewModel.importDvmBackups(backups)
-                                        navController.popBackStack()
-                                    }
+                                    onPreviewDvm = { backups, source -> viewModel.previewDvmRestore(backups, source) },
+                                    onApplyDvm = { preview -> viewModel.applyDvmRestore(preview) },
+                                    hasPreRestoreRecovery = { viewModel.hasPreRestoreRecovery() },
+                                    onRecoverDvm = { viewModel.recoverPreviousDvmRestore() }
                                 )
                             }
                             composable("contact_feedback") {

@@ -201,7 +201,10 @@ fun SettingsScreen(
                             )
                             GoogleDvmBackupCard(
                                 action = GoogleDvmBackupAction.IMPORT,
-                                onImportDvm = { backups -> viewModel.importDvmBackups(backups) }
+                                onPreviewDvm = { backups, source -> viewModel.previewDvmRestore(backups, source) },
+                                onApplyDvm = { preview -> viewModel.applyDvmRestore(preview) },
+                                hasPreRestoreRecovery = { viewModel.hasPreRestoreRecovery() },
+                                onRecoverDvm = { viewModel.recoverPreviousDvmRestore() }
                             )
                         } else {
                             DataManagementActionButton(
