@@ -49,7 +49,12 @@ data class FinancialData(
     val yahooDividendFetchedDate: LocalDate? = null,
     val yahooDividendRateStatus: String? = null,
     val yahooDividendCurrentStatus: String? = null,
-    val noDividendFiscalYears: Set<Int> = emptySet()
+    val noDividendFiscalYears: Set<Int> = emptySet(),
+    val annualReference: Double? = null,
+    val referenceFiscalYear: Int? = null,
+    val fiscalHistoryReferences: Map<Int, Double> = emptyMap(),
+    val adjustedYears: Set<Int> = emptySet(),
+    val annualTargetMinimum: Double? = null
 ) {
     companion object {
         fun parse(root: JSONObject, expectedCode: String): FinancialData {
@@ -60,7 +65,24 @@ data class FinancialData(
             val calendarYearEvents = historyBasis == "calendar_year_observed_distributions"
             val dividendPayload = root.optJSONObject("dividends")
             val issuerDividendPayload = root.optJSONObject("issuer_dividends")
-            val forecastSource = issuerDividendPayload?.optJSONObject("forecast")
+            val forecastSource = issuerDividendPayload?.optJSONObject("forecast")?.takeIf { source ->
+                val components = source.optJSONArray("components")
+                val periods = (0 until (components?.length() ?: 0)).map { components?.optJSONObject(it)?.optString("period") }
+                (source.optString("status", "available") == "available") &&
+                    (periods.isEmpty() || "annual" in periods ||
+                        ("second_quarter" in periods && "year_end" in periods) ||
+                        (source.optString("amount_basis") == "reit_two_period_forecast_including_excess_distributions" && periods.size == 2))
+            }
+            val reference = issuerDividendPayload?.optJSONObject("annual_reference")?.takeIf {
+                it.optString("unit") == "jpy_per_share" && it.optInt("year") in 1900..2100
+            }
+            val historyReferences = issuerDividendPayload?.optJSONArray("historical_references")
+            val fiscalReferences = (0 until (historyReferences?.length() ?: 0)).mapNotNull { index ->
+                val row = historyReferences?.optJSONObject(index) ?: return@mapNotNull null
+                val year = row.optInt("year")
+                if (year !in 1900..2100 || row.optString("unit") != "jpy_per_share") return@mapNotNull null
+                row.number("amount")?.takeIf { it >= 0.0 }?.let { year to it }
+            }.toMap()
             val marketPayload = root.optJSONObject("market")
             val marketSummary = marketPayload?.optJSONObject("summary")
             val yahooForwardAnnualDividendRate = if (marketPayload?.optJSONObject("summary_field_units")
@@ -97,6 +119,7 @@ data class FinancialData(
             val issuerDividends = (0 until (issuerDividendRecords?.length() ?: 0))
                 .mapNotNull { issuerDividendRecords?.optJSONObject(it) }
                 .mapNotNull { row ->
+                    if (row.optBoolean("excluded_from_comparison")) return@mapNotNull null
                     val fiscalYear = row.optInt("fiscal_year", -1)
                     if (fiscalYear !in 1900..2100) return@mapNotNull null
                     val reportedDps = row.numberWithUnit("annual_dps", "jpy_per_share")?.takeIf { it >= 0 }
@@ -244,7 +267,12 @@ data class FinancialData(
                 yahooDividendFetchedDate = marketPayload?.optString("statistics_last_fetched_at")?.take(10)?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
                 yahooDividendRateStatus = marketPayload?.optString("statistics_dividend_rate_status")?.takeIf { it.isNotBlank() && it != "null" },
                 yahooDividendCurrentStatus = dividendPayload?.optJSONObject("current")?.optString("dividend_status")?.takeIf { it.isNotBlank() && it != "null" },
-                noDividendFiscalYears = noDividendFiscalYears)
+                noDividendFiscalYears = noDividendFiscalYears,
+                annualReference = reference?.number("amount")?.takeIf { it >= 0.0 && forecastAnnualDividend == null },
+                referenceFiscalYear = reference?.optInt("year"),
+                fiscalHistoryReferences = fiscalReferences,
+                annualTargetMinimum = reference?.number("target_minimum")?.takeIf { it > 0.0 },
+                adjustedYears = issuerDividends.filter { it.currentShareBasisDps != null }.map { it.fiscalYear }.toSet())
         }
     }
 }

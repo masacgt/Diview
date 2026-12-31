@@ -246,8 +246,10 @@ fun StockDetailScreen(
             resolvedSecurity?.hasDividendStatus == true -> resolvedSecurity?.isNoDividendConfirmed == true
             else -> holding.isNoDividendConfirmed
         }
-        val currentDps = resolvedSecurity?.annualDividendPerShare
+        val currentDps = com.kurogane.dividend.model.AnnualDividendResolver.publishedAnnual(financialData[holding.code])
+            ?: resolvedSecurity?.annualDividendPerShare
         val dps = when {
+            currentDps != null && currentDps > 0 -> currentDps
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
@@ -402,7 +404,9 @@ fun StockDetailScreen(
     val futureEventYear = com.kurogane.dividend.model.AnnualDividendResolver.futureEventChartYear(
         chartUpcomingDividend, currentCalendarDate, fiscalMonth, useFiscalChart
     )
-    val chartForecastYear = futureEventYear ?: currentCalendarYear
+    val chartForecastYear = financial?.forecastFiscalYear?.takeIf {
+        useFiscalChart && !isJreit && financial.forecastAnnualDividend != null && it >= currentCalendarYear
+    } ?: futureEventYear ?: currentCalendarYear
     val dividendHistoryYears = (chartForecastYear - 7..chartForecastYear).toList()
     val currentYearForecastDps = com.kurogane.dividend.model.AnnualDividendResolver.eventForecast(
         chartDividendEvents, chartUpcomingDividend, currentCalendarDate
@@ -431,7 +435,7 @@ fun StockDetailScreen(
         )?.let { year to it }
     }.toMap()
     val defaultDividendPeriods = dividendHistoryYears.map { year ->
-        val forecast = if (year == futureEventYear && !sourceDividendsByYear.containsKey(year)) {
+        val forecast = if (year == chartForecastYear && !sourceDividendsByYear.containsKey(year)) {
             val sameCalendarYear = financial?.issuerIsInvestmentFund != true ||
                 financial?.forecastFirstPeriodEnd?.year == financial?.forecastPeriodEnd?.year
             val issuerForecast = if (sameCalendarYear && !useJreitCalendarHistory)
@@ -440,19 +444,11 @@ fun StockDetailScreen(
             issuerForecast ?: (if (isJreit && !currentHolding.isNoDividendConfirmed)
                 com.kurogane.dividend.model.AnnualDividendResolver.jreitAnnualChartReference(financial, currentCalendarDate)
                 else null) ?: (if (useFiscalChart && !isJreit && !currentHolding.isNoDividendConfirmed)
-                com.kurogane.dividend.model.AnnualDividendResolver.equityAnnualChartReference(financial, year, chartUpcomingDividend, currentCalendarDate)
-                else null) ?: (if (year - 1 in observedFiscalTotals && !currentHolding.isNoDividendConfirmed &&
-                    financial?.forecastAnnualDividend == null && financial?.yahooDividendRateStatus != "failed")
-                    com.kurogane.dividend.model.AnnualDividendResolver.forecast(
-                        currentHolding.category, financial, emptyList(), null, currentCalendarDate)
-                    else null) ?: currentYearForecastDps.takeIf {
+                financial?.annualReference?.takeIf { year > (financial.referenceFiscalYear ?: 0) }
+                else null) ?: currentYearForecastDps.takeIf {
                     !useFiscalChart &&
                     (currentHolding.category == com.kurogane.dividend.model.Category.US || financial?.issuerIsKnownEquity == true) && year == currentCalendarYear
                 }
-        } else if (year == currentCalendarYear && useFiscalChart && !isJreit &&
-            !sourceDividendsByYear.containsKey(year)) {
-            // An issuer forecast remains valid after the last ex-dividend date.
-            com.kurogane.dividend.model.AnnualDividendResolver.issuerFiscalForecast(financial, year, currentCalendarDate)
         } else null
         val isForecast = forecast != null
         val confirmedNoDividend = 0.0.takeIf {
@@ -1125,6 +1121,7 @@ fun StockDetailScreen(
                                     Text(
                                         when {
                                             currentHolding.category == com.kurogane.dividend.model.Category.FUND -> stringResource(R.string.stock_detail_label)
+                                            financial?.annualReference != null -> "年間実績（参考）"
                                             topCardForecastDps != null -> stringResource(R.string.stock_detail_label_forecast_dps)
                                             else -> stringResource(R.string.stock_detail_label_2)
                                         },
@@ -1300,6 +1297,16 @@ fun StockDetailScreen(
                             }
                         }
 
+                        if (financial?.annualReference != null && !isJreit) {
+                            val target = financial.annualTargetMinimum?.let {
+                                "　年間目標 " + com.kurogane.dividend.model.formatFinancialAmountDisplay(it) + "円以上"
+                            }.orEmpty()
+                            Text("年間予想未確認　${financial.referenceFiscalYear}期実績を参考表示$target",
+                                color = OnSurfaceVariant, fontSize = AppTextSize.dense)
+                        }
+                        if (financial?.adjustedYears?.isNotEmpty() == true) {
+                            Text("分割・併合を反映した現在の1株あたりの金額です。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
+                        }
                         if (dividendShareBasisUnverified) {
                             Text(
                                 "株式分割・併合履歴が不完全なため、過去の1株配当額の基準は未確認です。",
@@ -1331,7 +1338,11 @@ fun StockDetailScreen(
                                 val prefix = currentHolding.currency
                                 val bars = history.map { point ->
                                     val dps = point.annualDividend ?: observedFiscalTotals[point.year]
-                                    val dpsText = dps?.let { com.kurogane.dividend.model.formatFinancialAmountDisplay(it) } ?: "未取得"
+                                    val dpsText = dps?.let {
+                                        if (point.year in financial?.adjustedYears.orEmpty())
+                                            java.text.DecimalFormat("#,##0.##", java.text.DecimalFormatSymbols.getInstance(Locale.JAPAN)).format(it)
+                                        else com.kurogane.dividend.model.formatFinancialAmountDisplay(it)
+                                    } ?: "未取得"
                                     val fiscalPeriodLabel = if (isJreit || useFiscalChart || financial?.issuerDividends.orEmpty().isNotEmpty()) "${point.year}期" else "${point.year}年"
                                     Triple(
                                         fiscalPeriodLabel,
@@ -1427,15 +1438,24 @@ fun StockDetailScreen(
                                 ?.annualDividend
                             val monthlyAmounts = selectedYearMonthlyDividends.orEmpty()
                                 .joinToString("　") { (month, amount) ->
-                                    "${month}月${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(amount)}/株"
+                                    val kind = when {
+                                        !useFiscalChart || isJreit || fiscalMonth == null -> ""
+                                        month == fiscalMonth -> "期末"
+                                        (month + 5) % 12 + 1 == fiscalMonth -> "中間"
+                                        else -> ""
+                                    }
+                                    "${month}月$kind${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(amount)}/株"
                                 }
-                            val interimAndYearEnd = if (useFiscalChart && !isJreit)
+                            val interimAndYearEnd = if (useFiscalChart && !isJreit && financial?.annualReference == null)
                                 com.kurogane.dividend.model.AnnualDividendResolver.equityInterimAndYearEndReference(
                                     financial, year, selectedForecastDps, chartDividendEvents, chartUpcomingDividend, currentCalendarDate
                                 ) else null
                             val knownDividendMonths = viewModel.cachedDividendMonthsFor(currentHolding.category, currentHolding.code)
                                 ?: currentHolding.dividendMonths
                             val selectedYearAmount = when {
+                                selectedForecastDps != null && financial?.annualReference != null ->
+                                    "年間予想未確認・直近実績 " + currentHolding.currency +
+                                        com.kurogane.dividend.model.formatFinancialAmountDisplay(selectedForecastDps) + "/株（参考）"
                                 !isJreit && monthlyAmounts.isBlank() && dividendPeriods.any { it.year == year && it.annualDividend == 0.0 } -> "無配"
                                 interimAndYearEnd != null -> "中間配当 ${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(interimAndYearEnd.first)}　期末配当予想 ${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(interimAndYearEnd.second)}"
                                 useJreitCalendarHistory && monthlyAmounts.isNotBlank() -> monthlyAmounts
@@ -1469,8 +1489,8 @@ fun StockDetailScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1.35f),
                                     textAlign = TextAlign.End,
-                                    maxLines = if (interimAndYearEnd != null) 2 else 1,
-                                    softWrap = interimAndYearEnd != null,
+                                    maxLines = 3,
+                                    softWrap = true,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }

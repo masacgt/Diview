@@ -518,6 +518,12 @@ class DividendViewModel @JvmOverloads constructor(
             else -> fallback
         }
 
+    private fun publishedDps(code: String, quote: Double?): Double? {
+        val data = _financialData.value[normalizedSecurityCode(code)] ?: return quote
+        if (!data.issuerIsKnownEquity) return quote
+        return com.kurogane.dividend.model.AnnualDividendResolver.publishedAnnual(data) ?: quote
+    }
+
     private fun runtimeHolding(
         holding: Holding,
         cachedPrices: Map<String, Double> = readCachedPrices(),
@@ -529,7 +535,7 @@ class DividendViewModel @JvmOverloads constructor(
     ): Holding {
         val code = holding.code.uppercase(java.util.Locale.ROOT)
         val price = cachedPrices[code] ?: holding.price
-        val quoteDps = cachedDividendsPerShare[code]
+        val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
         val noDividendConfirmed = resolveNoDividendStatus(
             code, quoteDps, holding.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
         )
@@ -598,7 +604,7 @@ class DividendViewModel @JvmOverloads constructor(
             if (normalizedOnlyCode != null && normalizedSecurityCode(stock.code) != normalizedOnlyCode) return@map stock
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = cachedPrices[code] ?: stock.price
-            val quoteDps = cachedDividendsPerShare[code]
+            val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
             val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
             )
@@ -3287,7 +3293,7 @@ class DividendViewModel @JvmOverloads constructor(
         _watchlist.update { list -> list.map { stock ->
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = prices[code] ?: stock.price
-            val quoteDps = dividendsPerShare[code]
+            val quoteDps = publishedDps(code, dividendsPerShare[code])
             val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, noDividendCodes, knownStatusCodes
             )
@@ -3778,7 +3784,7 @@ class DividendViewModel @JvmOverloads constructor(
         val CACHED_SECURITY_CODE = Regex("[A-Z0-9.\\-]{1,16}")
         const val IRBANK_DIVIDEND_CACHE_VERSION = 3
         const val QUOTE_CHANGE_CONTRACT_VERSION = 1
-        const val FINANCIAL_PAYLOAD_VERSION = 8
+        const val FINANCIAL_PAYLOAD_VERSION = 9
         const val FINANCIAL_REVISION_CACHE_MILLIS = 60_000L
         const val STOCK_ANALYSIS_PAYLOAD_VERSION = 3
         val WATCHLIST_SORT_CRITERIA = setOf("ach", "yield", "price", "code")

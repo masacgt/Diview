@@ -2683,6 +2683,15 @@ private fun CompoundingSimulationSection(
                         Text(stringResource(R.string.annual_dividend_text_40), color = OnSurface, fontSize = AppTextSize.dense)
                     }
                 }
+                val referenceHoldings = holdings.filter { it.shares > 0 && financialData[it.code]?.annualReference != null }
+                if (referenceHoldings.isNotEmpty()) {
+                    Text("年間予想を確認できない銘柄は、直近の年間実績を参考に集計しています。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                }
+                val restored = holdings.filter { h -> financialData[h.code]?.fiscalHistoryReferences?.keys?.any { it in currentYear-4 until currentYear } == true }
+                if (restored.isNotEmpty()) {
+                    val codes = if (isPrivacyActive) "一部銘柄" else restored.map { it.code }.distinct().joinToString("、")
+                    Text("${codes}の暦年データがない年は、分割・併合調整後の決算期実績を参考に集計しています。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                }
                 val excludedCodes = holdings.filter { holding ->
                     holding.shares > 0 && holding.category == com.kurogane.dividend.model.Category.JAPAN &&
                         financialData[holding.code]?.dividendShareBasisStatus == "unverified_incomplete_corporate_action_history"

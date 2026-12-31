@@ -9,6 +9,10 @@ import java.time.ZoneId
 
 /** The forecast used by both the Stock Detail top card and portfolio calculations. */
 object AnnualDividendResolver {
+    /** Only annual disclosures or the comparable previous result, never an interim event. */
+    fun publishedAnnual(financial: FinancialData?, today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo"))): Double? =
+        issuerForecast(financial, today) ?: financial?.annualReference?.takeIf { it.isFinite() && it >= 0.0 }
+
     /** A J-REIT calendar history is only used as a whole-series fallback. */
     fun useJreitCalendarHistory(isJreit: Boolean, financial: FinancialData?): Boolean =
         isJreit && financial?.dividendHistoryBasis == "calendar_year_observed_distributions" &&
@@ -135,6 +139,8 @@ object AnnualDividendResolver {
         if (category == Category.FUND) return null
         val knownEquity = category == Category.US || financial?.issuerIsKnownEquity == true
         issuerForecast(financial, today)?.let { return it }
+        if (category == Category.JAPAN && !isJreit && financial?.issuerIsKnownEquity == true &&
+            (financial.annualReference != null || financial.issuerDividends.isNotEmpty() || financial.yahooDividendCurrentStatus == "no_dividend")) return null
         // A secondary estimate must not displace the published annual amount or confirmed zero.
         if (category == Category.JAPAN && hasPublishedDividend && !isJreit) return null
         return eventForecast(events, upcoming, today)?.takeIf { knownEquity && it.isFinite() && it >= 0.0 }

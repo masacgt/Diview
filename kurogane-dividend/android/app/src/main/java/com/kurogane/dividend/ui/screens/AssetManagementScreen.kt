@@ -1175,7 +1175,7 @@ fun AssetManagementScreen(
                                         )
                                         HoldingMetricDivider()
                                         HoldingMetricTile(
-                                            label = resources.getString(R.string.asset_management_label_32),
+                                            label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                             value = annualDividendValue,
                                             detail = payoutMonthSummary,
                                             modifier = Modifier.weight(1f)
@@ -1216,7 +1216,7 @@ fun AssetManagementScreen(
                                     )
                                     HoldingMetricDivider()
                                     HoldingMetricTile(
-                                        label = resources.getString(R.string.asset_management_label_32),
+                                        label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                         value = annualDividendValue,
                                         detail = payoutMonthSummary,
                                         modifier = Modifier.weight(1f)

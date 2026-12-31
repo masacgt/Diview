@@ -331,6 +331,7 @@ fun WatchlistScreen(
     val feedbackView = LocalView.current
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val watchlist by viewModel.watchlist.collectAsStateWithLifecycle()
+    val dividendFinancials by viewModel.financialData.collectAsStateWithLifecycle()
     val publishedQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
     val incomeAdviceCatalog by viewModel.incomeAdviceCatalog.collectAsStateWithLifecycle()
     val incomeAdviceFetchFailed by viewModel.incomeAdviceFetchFailed.collectAsStateWithLifecycle()
@@ -1506,7 +1507,8 @@ fun WatchlistScreen(
                                         ) {
                                             Icon(Icons.Default.Savings, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(12.dp))
                                             Text(
-                                                stringResource(R.string.watchlist_text_17 , stock.currency, com.kurogane.dividend.model.formatFinancialAmountDisplay(stock.dps)),
+                                                (if (dividendFinancials[stock.code]?.annualReference != null) "参考 " else "") +
+                                                    stringResource(R.string.watchlist_text_17 , stock.currency, com.kurogane.dividend.model.formatFinancialAmountDisplay(stock.dps)),
                                                 color = PrimaryEmerald,
                                                 fontSize = AppTextSize.dense,
                                                 fontWeight = FontWeight.Bold,
