@@ -1113,4 +1113,7 @@
     <string name="search_results_unverified">検索結果を確認できません</string>
     <string name="search_error_with_reference">%1$s\n表示中の候補は参考情報です。</string>
     <string name="watchlist_readiness_unavailable">判定未確認</string>
+    <string name="watchlist_metric_coverage">確認済み %1$d/%2$d銘柄</string>
+    <string name="watchlist_target_unavailable">買場目安: %1$s</string>
+    <string name="watchlist_dps_unavailable">1株配当 %1$s</string>
 </resources>

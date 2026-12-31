@@ -44,7 +44,8 @@ data class CandidateStock(
     val yieldRate: String,
     val cat: String,
     val isHigh: Boolean,
-    val isNoDividendConfirmed: Boolean = false
+    val isNoDividendConfirmed: Boolean = false,
+    val quoteNote: String? = null
 )
 
 private fun formatCandidatePrice(price: Double?, code: String): String? = price
@@ -67,7 +68,8 @@ internal fun candidateWithCachedQuote(candidate: CandidateStock, quote: Cloudfla
         price = formatCandidatePrice(quote?.price, candidate.code) ?: "株価未取得",
         yieldRate = formatCandidateYield(yieldValue, noDividend),
         isHigh = !noDividend && (yieldValue?.let { it >= 3.0 } ?: false),
-        isNoDividendConfirmed = noDividend
+        isNoDividendConfirmed = noDividend,
+        quoteNote = if (quote == null) "参考候補" else if (formatCandidatePrice(quote.price, candidate.code) == null) "保存情報・株価未取得" else quote.quoteDate?.let { "保存株価 $it" } ?: "保存情報・基準日未確認"
     )
 }
 
@@ -130,14 +132,9 @@ fun SearchSheet(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("all") }
     val resultListState = rememberLazyListState()
-    var remoteCandidates by remember { mutableStateOf<List<CandidateStock>?>(null) }
-    var lastQuery by remember { mutableStateOf<String?>(null) }
-    var fallbackQuotes by remember { mutableStateOf<Map<String, CloudflareSearchQuote>>(emptyMap()) }
     if (!visible) return
     val dismissSearch = {
         resultListState.requestScrollToItem(0)
-        remoteCandidates = null
-        lastQuery = null
         searchQuery = ""
         selectedCategory = "all"
         onDismiss()
@@ -157,7 +154,7 @@ fun SearchSheet(
         )
     }
 
-    var isSearching by remember { mutableStateOf(false) }
+    var isSearching by remember { mutableStateOf(normalizeStockSearchText(searchQuery.trim()).isNotEmpty()) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var retryCount by remember { mutableIntStateOf(0) }
     var recentCandidates by remember { mutableStateOf(loadRecentSearches(context)) }
@@ -185,7 +182,7 @@ fun SearchSheet(
         }
     }
 
-    fun candidatesFor(hits: List<CloudflareSearchHit>?, searchQuotes: Map<String, CloudflareSearchQuote>) = hits?.map { hit ->
+    fun candidatesFor(hits: List<CloudflareSearchHit>?, searchQuotes: Map<String, CloudflareSearchQuote>, cached: Boolean = false) = hits?.map { hit ->
                 val local = candidates.firstOrNull { it.code.equals(hit.code, ignoreCase = true) }
                 val quote = searchQuotes[hit.code.uppercase(java.util.Locale.ROOT)]
                 val priceValue = quote?.price ?: hit.cachedPrice
@@ -198,16 +195,19 @@ fun SearchSheet(
                     hit.isNoDividendConfirmed
                 }
                 val yieldValue = annualDividend?.takeIf { it.isFinite() && it > 0.0 }?.let { dps ->
-                    priceValue?.takeIf { it > 0.0 }?.let { price -> dps / price * 100.0 }
+                    priceValue?.takeIf { it.isFinite() && it > 0.0 }?.let { price -> dps / price * 100.0 }
                 }?.takeIf { it.isFinite() && it in 0.0..100.0 }
                 val yieldRate = formatCandidateYield(yieldValue ?: if (noDividendConfirmed) 0.0 else null, noDividendConfirmed)
+                val priceDate = if (quote?.price != null) quote.quoteDate else hit.quoteDate
+                val quoteNote = if (price == null) { if (cached) "保存情報・株価未取得" else "株価未取得" } else priceDate?.let { if (cached) "保存株価 $it" else "株価基準日 $it" } ?: if (cached) "保存情報・基準日未確認" else "株価基準日未確認"
                 local?.copy(
                     name = hit.name,
                     desc = hit.industry?.let { "東証 • $it" } ?: local.desc,
                     price = price ?: "株価未取得",
                     yieldRate = yieldRate,
                     isHigh = !noDividendConfirmed && (yieldValue?.let { it >= 3.0 } ?: false),
-                    isNoDividendConfirmed = noDividendConfirmed
+                    isNoDividendConfirmed = noDividendConfirmed,
+                    quoteNote = quoteNote
                 ) ?: CandidateStock(
                     code = hit.code,
                     name = hit.name,
@@ -216,9 +216,20 @@ fun SearchSheet(
                     yieldRate = yieldRate,
                     cat = "jp",
                     isHigh = !noDividendConfirmed && (yieldValue?.let { it >= 3.0 } ?: false),
-                    isNoDividendConfirmed = noDividendConfirmed
+                    isNoDividendConfirmed = noDividendConfirmed,
+                    quoteNote = quoteNote
                 )
             }
+
+    // Only the UI position/query is retained. Reopen using repository-validated
+    // cache entries, never previously formatted prices from a prior generation.
+    val normalizedQuery = normalizeStockSearchText(searchQuery.trim())
+    var lastQuery by remember { mutableStateOf<String?>(normalizedQuery) }
+    var remoteCandidates by remember {
+        val cached = if (normalizedQuery.isEmpty()) emptyList() else onCachedSearch(normalizedQuery)
+        mutableStateOf(candidatesFor(cached, onCachedQuotes(cached.map { it.code }), cached = true)?.takeIf { it.isNotEmpty() })
+    }
+    var fallbackQuotes by remember { mutableStateOf<Map<String, CloudflareSearchQuote>>(emptyMap()) }
 
     LaunchedEffect(searchQuery, visible, retryCount) {
         isSearching = false
@@ -237,7 +248,7 @@ fun SearchSheet(
             fallbackQuotes = onCachedQuotes(candidates.filter { item ->
                 normalizeStockSearchText(item.code).contains(query) || normalizeStockSearchText(item.name).contains(query)
             }.map { it.code })
-            if (remoteCandidates == null) remoteCandidates = candidatesFor(cachedHits, onCachedQuotes(cachedHits.map { it.code }))?.takeIf { it.isNotEmpty() }
+            remoteCandidates = candidatesFor(cachedHits, onCachedQuotes(cachedHits.map { it.code }), cached = true)?.takeIf { it.isNotEmpty() }
             delay(350)
             val result = runCatchingCancellable { search(query) }
             searchError = result.exceptionOrNull()?.let { networkErrorMessage(resources, it) }
@@ -247,6 +258,12 @@ fun SearchSheet(
                 .distinct()
             val cachedQuotes = if (hits != null) onCachedQuotes(quotesNeeded) else emptyMap()
             if (hits != null) remoteCandidates = candidatesFor(hits, cachedQuotes)
+            else {
+                // A failed request may coincide with generation/TTL/issuer invalidation.
+                val currentCachedHits = onCachedSearch(query)
+                remoteCandidates = candidatesFor(currentCachedHits, onCachedQuotes(currentCachedHits.map { it.code }), cached = true)?.takeIf { it.isNotEmpty() }
+                fallbackQuotes = onCachedQuotes(fallbackQuotes.keys.toList())
+            }
             isSearching = false
             if (quotesNeeded.isNotEmpty()) {
                 val searchQuotes = runCatchingCancellable { loadQuotes(quotesNeeded) }.getOrDefault(emptyMap())
@@ -547,6 +564,9 @@ fun SearchSheet(
                                     color = OnSurfaceVariant,
                                     fontSize = AppTextSize.dense
                                 )
+                                stock.quoteNote?.let { note ->
+                                    Text(note, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                }
                             }
 
                             // Price and Yield

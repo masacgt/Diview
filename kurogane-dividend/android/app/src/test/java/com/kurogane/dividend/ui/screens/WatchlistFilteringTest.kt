@@ -72,6 +72,45 @@ class WatchlistFilteringTest {
         assertEquals(false, watchlistHasUnknownReadiness(stocks, "zero"))
     }
 
+    @Test
+    fun unknownAndQuarantinedValuesDoNotDiluteAverageOrTotals() {
+        val unknown = stock("unknown", "Unknown", dps = 0.0, price = 0.0)
+        val known = stock("known", "Known", dps = 4.0, price = 100.0)
+        val confirmedZero = known.copy(code = "zero", dps = 0.0, isNoDividendConfirmed = true)
+        val stale = known.copy(code = "7203", dps = 100.0, price = 500.0)
+        val aggregate = WatchlistKnownAggregate()
+        aggregate.add(watchlistKnownValues(unknown, false))
+        aggregate.add(watchlistKnownValues(stale, true))
+        assertEquals(null, aggregate.averageYield)
+        assertEquals(null, aggregate.totalInvestment)
+        assertEquals(null, aggregate.totalDividend)
+        aggregate.add(watchlistKnownValues(known, false))
+        aggregate.add(watchlistKnownValues(confirmedZero, false))
+        assertEquals(2.0, aggregate.averageYield)
+        assertEquals(20000.0, aggregate.totalInvestment)
+        assertEquals(400.0, aggregate.totalDividend)
+        val zeroOnly = WatchlistKnownAggregate().apply { add(watchlistKnownValues(confirmedZero, false)) }
+        assertEquals(0.0, zeroOnly.averageYield)
+        assertEquals(0.0, zeroOnly.totalDividend)
+        assertEquals(1, zeroOnly.yieldCount)
+        assertEquals(false, hasKnownWatchlistYield(unknown.copy(yfinanceYieldRate = 0.0)))
+        assertEquals(false, hasKnownWatchlistYield(known.copy(price = 1e20, yfinanceYieldRate = 4.0)))
+        assertEquals(2, aggregate.yieldCount)
+        assertEquals(2, aggregate.investmentCount)
+        assertEquals(2, aggregate.dividendCount)
+        assertEquals(true, watchlistHasUnknownReadiness(listOf(stale), "", setOf("7203")))
+    }
+
+    @Test
+    fun priceGapDoesNotUseUnknownInvalidOrQuarantinedPrices() {
+        val known = stock("known", "Known").copy(targetPrice = 80.0)
+        assertEquals(true, canCompareWatchlistTargetPrice(known, false))
+        assertEquals(false, canCompareWatchlistTargetPrice(known, true))
+        assertEquals(false, canCompareWatchlistTargetPrice(known.copy(price = 0.0), false))
+        assertEquals(false, canCompareWatchlistTargetPrice(known.copy(targetPrice = Double.NaN), false))
+        assertEquals(false, canCompareWatchlistTargetPrice(known.copy(price = 1e20), false))
+    }
+
     private fun stock(
         code: String,
         name: String,

@@ -72,9 +72,12 @@ import kotlinx.coroutines.withContext
 
 private class WatchlistDerivedMetrics(
     val currentYields: Map<String, Double>,
-    val averageYield: Double,
-    val currentUnitInvestment: Double,
-    val potentialDiv: Double,
+    val averageYield: Double?,
+    val currentUnitInvestment: Double?,
+    val potentialDiv: Double?,
+    val yieldCount: Int,
+    val investmentCount: Int,
+    val dividendCount: Int,
     val readyCount: Int,
     val japaneseCount: Int,
     val usCount: Int,
@@ -90,8 +93,9 @@ private class WatchlistDerivedMetricsCache {
         private val category: String,
         val currentYield: Double,
         private val readinessKnown: Boolean,
-        val unitInvestment: Double,
-        val potentialDiv: Double,
+        private val yieldKnown: Boolean,
+        private val noDividendConfirmed: Boolean,
+        val knownValues: WatchlistKnownValues,
         val isReady: Boolean,
         val japanese: Boolean,
         val us: Boolean,
@@ -104,10 +108,12 @@ private class WatchlistDerivedMetricsCache {
                 targetYield == stock.targetYield &&
                 currencyFactor == stock.currencyFactor &&
                 category == stock.category &&
-                readinessKnown == hasKnownReadiness(stock) && currentYield == stock.liveYield
+                readinessKnown == hasKnownReadiness(stock) && currentYield == stock.liveYield &&
+                yieldKnown == hasKnownWatchlistYield(stock) && noDividendConfirmed == stock.isNoDividendConfirmed
     }
 
     private var sourceStocks: List<WatchlistStock>? = null
+    private var sourceReviewCodes: Set<String> = emptySet()
     private var sourceResources: android.content.res.Resources? = null
     private var cachedMetrics: WatchlistDerivedMetrics? = null
     private var stockMetricsByCode: Map<String, StockMetrics> = emptyMap()
@@ -136,7 +142,6 @@ private class WatchlistDerivedMetricsCache {
             }
             else -> standardBadgeWidthCandidate = resources.getString(R.string.watchlist_badge_4)
         }
-        val unitShares = if (stock.category == "us") 1 else 100
         return StockMetrics(
             dps = stock.dps,
             price = stock.price,
@@ -145,8 +150,9 @@ private class WatchlistDerivedMetricsCache {
             category = stock.category,
             currentYield = currentYield,
             readinessKnown = hasKnownReadiness(stock),
-            unitInvestment = stock.price * unitShares * stock.currencyFactor,
-            potentialDiv = stock.dps * unitShares * stock.currencyFactor,
+            yieldKnown = hasKnownWatchlistYield(stock),
+            noDividendConfirmed = stock.isNoDividendConfirmed,
+            knownValues = watchlistKnownValues(stock, false),
             isReady = watchlistIsReady(stock, currentYield),
             japanese = stock.category == "jp",
             us = stock.category == "us",
@@ -158,18 +164,17 @@ private class WatchlistDerivedMetricsCache {
     @Synchronized
     fun get(
         stocks: List<WatchlistStock>,
-        resources: android.content.res.Resources
+        resources: android.content.res.Resources,
+        reviewCodes: Set<String>
     ): WatchlistDerivedMetrics {
-        if (sourceStocks === stocks && sourceResources === resources) {
+        if (sourceStocks === stocks && sourceResources === resources && sourceReviewCodes == reviewCodes) {
             return checkNotNull(cachedMetrics)
         }
 
         val nextStockMetrics = HashMap<String, StockMetrics>(stocks.size)
         val currentYields = HashMap<String, Double>(stocks.size)
         val badgeTexts = linkedSetOf<String>()
-        var yieldTotal = 0.0
-        var currentUnitInvestment = 0.0
-        var potentialDiv = 0.0
+        val aggregate = WatchlistKnownAggregate()
         var readyCount = 0
         var japaneseCount = 0
         var usCount = 0
@@ -184,10 +189,11 @@ private class WatchlistDerivedMetricsCache {
                 ?: createStockMetrics(stock, resources)
             nextStockMetrics[stock.code] = stockMetrics
             currentYields[stock.code] = stockMetrics.currentYield
-            yieldTotal += stockMetrics.currentYield
-            currentUnitInvestment += stockMetrics.unitInvestment
-            potentialDiv += stockMetrics.potentialDiv
-            if (stockMetrics.isReady) readyCount++
+            val requiresReview = com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes
+            if (!requiresReview) {
+                aggregate.add(stockMetrics.knownValues)
+                if (stockMetrics.isReady) readyCount++
+            }
             if (stockMetrics.japanese) japaneseCount++
             if (stockMetrics.us) usCount++
             stockMetrics.standardBadgeWidthCandidate?.let(badgeTexts::add)
@@ -205,15 +211,19 @@ private class WatchlistDerivedMetricsCache {
 
         val metrics = WatchlistDerivedMetrics(
             currentYields = currentYields,
-            averageYield = if (stocks.isEmpty()) 0.0 else yieldTotal / stocks.size,
-            currentUnitInvestment = currentUnitInvestment,
-            potentialDiv = potentialDiv,
+            averageYield = aggregate.averageYield,
+            currentUnitInvestment = aggregate.totalInvestment,
+            potentialDiv = aggregate.totalDividend,
+            yieldCount = aggregate.yieldCount,
+            investmentCount = aggregate.investmentCount,
+            dividendCount = aggregate.dividendCount,
             readyCount = readyCount,
             japaneseCount = japaneseCount,
             usCount = usCount,
             badgeWidthCandidates = badgeTexts.sorted()
         )
         sourceStocks = stocks
+        sourceReviewCodes = reviewCodes
         sourceResources = resources
         cachedMetrics = metrics
         stockMetricsByCode = nextStockMetrics
@@ -222,7 +232,8 @@ private class WatchlistDerivedMetricsCache {
 }
 
 private data class WatchlistMetricsSnapshot(
-    val stockCodes: List<String>,
+    val stocks: List<WatchlistStock>,
+    val reviewCodes: Set<String>,
     val metrics: WatchlistDerivedMetrics
 )
 
@@ -233,9 +244,12 @@ private data class WatchlistProjectionSnapshot(
 
 private val EmptyWatchlistDerivedMetrics = WatchlistDerivedMetrics(
     currentYields = emptyMap(),
-    averageYield = 0.0,
-    currentUnitInvestment = 0.0,
-    potentialDiv = 0.0,
+    averageYield = null,
+    currentUnitInvestment = null,
+    potentialDiv = null,
+    yieldCount = 0,
+    investmentCount = 0,
+    dividendCount = 0,
     readyCount = 0,
     japaneseCount = 0,
     usCount = 0,
@@ -309,21 +323,22 @@ fun WatchlistScreen(
     val localDataRestored by viewModel.localDataRestored.collectAsStateWithLifecycle()
     val watchlistMetricsCache = WatchlistDerivedMetricsCacheStore.forViewModel(viewModel)
     var watchlistMetricsSnapshot by remember(viewModel) { mutableStateOf<WatchlistMetricsSnapshot?>(null) }
-    LaunchedEffect(watchlist, resources) {
+    LaunchedEffect(watchlist, resources, reviewCodes) {
         val sourceStocks = watchlist
         val metrics = withContext(Dispatchers.Default) {
-            watchlistMetricsCache.get(sourceStocks, resources)
+            watchlistMetricsCache.get(sourceStocks, resources, reviewCodes)
         }
         if (viewModel.watchlist.value === sourceStocks) {
             watchlistMetricsSnapshot = WatchlistMetricsSnapshot(
-                stockCodes = sourceStocks.map { it.code },
+                stocks = sourceStocks,
+                reviewCodes = reviewCodes,
                 metrics = metrics
             )
         }
     }
     val watchlistCodes = remember(watchlist) { watchlist.map { it.code } }
     val displayedWatchlistMetrics = watchlistMetricsSnapshot
-        ?.takeIf { it.stockCodes == watchlistCodes }
+        ?.takeIf { it.stocks === watchlist && it.reviewCodes == reviewCodes }
     val hasWatchlistMetrics = displayedWatchlistMetrics != null
     val watchlistMetrics = displayedWatchlistMetrics
         ?.metrics
@@ -379,6 +394,7 @@ fun WatchlistScreen(
         onDismiss = { if (!isAddingWatchlist) showAddWatchlist = false },
         onSelectStock = { addWatchlist(it) },
         onSearch = viewModel::searchCloudflareSecurities,
+        onCachedSearch = viewModel::cachedCloudflareSearchMatches,
         onCachedQuotes = viewModel::cachedCloudflareSearchQuotes,
         onLoadQuotes = viewModel::loadCloudflareSearchQuotes
     )
@@ -556,7 +572,7 @@ fun WatchlistScreen(
 
     val badgeTextFor: (WatchlistStock) -> String = { stock ->
         val currentYield = watchlistMetrics.currentYields[stock.code]
-            ?: com.kurogane.dividend.model.PortfolioMath.yieldPercent(stock.dps, stock.price)
+            ?: stock.liveYield
         when {
             !hasKnownReadiness(stock) -> resources.getString(R.string.watchlist_readiness_unavailable)
             watchlistIsReady(stock, currentYield) -> resources.getString(R.string.watchlist_badge)
@@ -578,10 +594,7 @@ fun WatchlistScreen(
     }
     val badgeWidth = with(LocalDensity.current) { widestBadgeTextPx.toDp() } + 34.dp
 
-    val readyCount = (watchlistMetrics.readyCount - watchlist.count { stock ->
-        com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes &&
-            watchlistIsReady(stock, watchlistMetrics.currentYields[stock.code] ?: 0.0)
-    }).coerceAtLeast(0)
+    val readyCount = watchlistMetrics.readyCount
 
     Scaffold(
         containerColor = BackgroundDark,
@@ -657,15 +670,16 @@ fun WatchlistScreen(
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Text(stringResource(R.string.watchlist_text_4), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(stringResource(R.string.annual_dividend_text_70), fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold, color = OnSurface)
+                                if (currentUnitInvestment != null) Text(stringResource(R.string.annual_dividend_text_70), fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold, color = OnSurface)
                                 Text(
-                                    if (hasWatchlistMetrics) currencyFormat.format(currentUnitInvestment.toLong()) else "—",
+                                    if (hasWatchlistMetrics) currentUnitInvestment?.let { currencyFormat.format(it.toLong()) } ?: "未取得" else "—",
                                     fontSize = AppTextSize.metric,
                                     fontWeight = FontWeight.Bold,
                                     color = OnSurface,
                                     fontFamily = AppNumericFontFamily
                                 )
                             }
+                            if (hasWatchlistMetrics) Text(stringResource(R.string.watchlist_metric_coverage, watchlistMetrics.investmentCount, watchlist.size), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
@@ -692,15 +706,15 @@ fun WatchlistScreen(
                                     Text(stringResource(R.string.watchlist_text_5), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            if (hasWatchlistMetrics) String.format(java.util.Locale.JAPAN, "%.2f", averageYield) else "—",
+                                            if (hasWatchlistMetrics) averageYield?.let { String.format(java.util.Locale.JAPAN, "%.2f", it) } ?: "未取得" else "—",
                                             fontSize = AppTextSize.metric,
                                             fontWeight = FontWeight.Bold,
-                                            color = PrimaryEmerald,
+                                            color = if (averageYield != null) PrimaryEmerald else OnSurfaceVariant,
                                             fontFamily = AppNumericFontFamily
                                         )
-                                        Text(stringResource(R.string.annual_dividend_text_4), fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold, color = PrimaryEmerald)
+                                        if (averageYield != null) Text(stringResource(R.string.annual_dividend_text_4), fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold, color = PrimaryEmerald)
                                     }
-                                    Text(stringResource(R.string.watchlist_text_6), color = PrimaryEmerald, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
+                                    if (hasWatchlistMetrics) Text(stringResource(R.string.watchlist_metric_coverage, watchlistMetrics.yieldCount, watchlist.size), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                                 }
                             }
 
@@ -784,16 +798,17 @@ fun WatchlistScreen(
                                         }
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(stringResource(R.string.annual_dividend_text_70), fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold, color = OnSurface)
+                                        if (potentialDiv != null) Text(stringResource(R.string.annual_dividend_text_70), fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold, color = OnSurface)
                                         Text(
-                                            if (hasWatchlistMetrics) currencyFormat.format(potentialDiv.toLong()) else "—",
+                                            if (hasWatchlistMetrics) potentialDiv?.let { currencyFormat.format(it.toLong()) } ?: "未取得" else "—",
                                             fontSize = AppTextSize.metric,
                                             fontWeight = FontWeight.Bold,
                                             color = OnSurface,
                                             fontFamily = AppNumericFontFamily
                                         )
-                                        Text(stringResource(R.string.watchlist_text_8), fontSize = AppTextSize.dense, color = OnSurfaceVariant)
+                                        if (potentialDiv != null) Text(stringResource(R.string.watchlist_text_8), fontSize = AppTextSize.dense, color = OnSurfaceVariant)
                                     }
+                                    if (hasWatchlistMetrics) Text(stringResource(R.string.watchlist_metric_coverage, watchlistMetrics.dividendCount, watchlist.size), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                                 }
                             }
                         }
@@ -1039,7 +1054,7 @@ fun WatchlistScreen(
                 val status = when {
                     !localDataRestored -> R.string.list_state_loading
                     watchlist.isEmpty() -> R.string.watchlist_unregistered
-                    filterState == "ready" && watchlistHasUnknownReadiness(watchlist, searchQuery) ->
+                    filterState == "ready" && watchlistHasUnknownReadiness(watchlist, searchQuery, reviewCodes) ->
                         R.string.watchlist_readiness_unknown
                     else -> R.string.watchlist_filtered_empty
                 }
@@ -1072,8 +1087,7 @@ fun WatchlistScreen(
                     label = "watchlist-exit-alpha-${stock.code}"
                 )
                 val currentYield = watchlistMetrics.currentYields[stock.code]
-                    ?: stock.yfinanceYieldRate?.takeIf { it.isFinite() && it in 0.0..100.0 }
-                    ?: com.kurogane.dividend.model.PortfolioMath.yieldPercent(stock.dps, stock.price)
+                    ?: stock.liveYield
                 val requiresReview = com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes
                 val currentYieldLabel = if (requiresReview) "過去の参考利回り" else stringResource(R.string.stock_detail_text_4)
                 val currentYieldDisplay = if (!hasKnownWatchlistYield(stock)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
@@ -1083,9 +1097,12 @@ fun WatchlistScreen(
                 val useCompactYieldValue = LocalDensity.current.fontScale >= 1.8f
                 val isReached = !requiresReview && watchlistIsReady(stock, currentYield)
                 val isClose = !requiresReview && hasKnownReadiness(stock) && !isReached && (currentYield >= (stock.targetYield - 0.25))
-                val yieldAchievement = if (hasKnownReadiness(stock)) (currentYield / stock.targetYield * 100.0).coerceIn(0.0, 100.0) else 0.0
+                val readinessAvailable = !requiresReview && hasKnownReadiness(stock) && currentYield.isFinite()
+                val yieldAchievement = if (readinessAvailable) (currentYield / stock.targetYield * 100.0).coerceIn(0.0, 100.0) else 0.0
                 val targetPriceGap = kotlin.math.abs(stock.price - stock.targetPrice)
                 val targetPriceGapText = when {
+                    requiresReview -> "要確認"
+                    !canCompareWatchlistTargetPrice(stock, false) -> "未取得"
                     stock.price > stock.targetPrice -> resources.getString(R.string.watchlist_label_21, (stock.currency).toString(), com.kurogane.dividend.model.formatFinancialAmountDisplay(targetPriceGap))
                     stock.price < stock.targetPrice -> resources.getString(R.string.watchlist_label_22, (stock.currency).toString(), com.kurogane.dividend.model.formatFinancialAmountDisplay(targetPriceGap))
                     else -> resources.getString(R.string.watchlist_label_23)
@@ -1097,7 +1114,7 @@ fun WatchlistScreen(
                     StatusSuccess
                 } else if (isClose) {
                     StatusWarning
-                } else if (currentYield >= 4.0) {
+                } else if (hasKnownReadiness(stock) && currentYield >= 4.0) {
                     ChartPurple
                 } else {
                     OnSurfaceVariant // Slate
@@ -1325,7 +1342,7 @@ fun WatchlistScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    stringResource(R.string.add_holding_1_s_2_s_2 , stock.currency, com.kurogane.dividend.model.formatStockPriceDisplay(stock.price, stock.code)),
+                                    if (requiresReview) "要確認" else if (!hasWatchlistPrice(stock)) "未取得" else stringResource(R.string.add_holding_1_s_2_s_2 , stock.currency, com.kurogane.dividend.model.formatStockPriceDisplay(stock.price, stock.code)),
                                     fontWeight = FontWeight.Bold,
                                     color = OnSurface,
                                     fontSize = AppTextSize.body,
@@ -1334,7 +1351,7 @@ fun WatchlistScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 val published = publishedQuotes[com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code)]
                                     ?.takeIf { stock.category == "jp" && it.close == stock.price }
-                                val movement = if (stock.category == "jp") published?.movement() ?: "—" else stock.dailyChange
+                                val movement = if (requiresReview || !hasWatchlistPrice(stock)) "—" else if (stock.category == "jp") published?.movement() ?: "—" else stock.dailyChange
                                 Text(
                                     movement,
                                     fontWeight = FontWeight.Bold,
@@ -1370,7 +1387,7 @@ fun WatchlistScreen(
                                         Text(
                                             currentYieldDisplay,
                                             fontWeight = FontWeight.Bold,
-                                            color = if (stock.isReady) PrimaryEmerald else OnSurface,
+                                            color = if (isReached) PrimaryEmerald else OnSurface,
                                             fontSize = if (useCompactYieldValue) AppTextSize.dense else AppTextSize.body,
                                             fontFamily = AppNumericFontFamily,
                                             maxLines = 1,
@@ -1424,13 +1441,13 @@ fun WatchlistScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        if (hasKnownReadiness(stock)) stringResource(R.string.roadmap_text_9 , String.format(Locale.JAPAN, "%.1f", yieldAchievement)) else stringResource(R.string.watchlist_readiness_unavailable),
+                                        if (readinessAvailable) stringResource(R.string.roadmap_text_9 , String.format(Locale.JAPAN, "%.1f", yieldAchievement)) else stringResource(R.string.watchlist_readiness_unavailable),
                                         color = OnSurface,
                                         fontSize = AppTextSize.dense,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        if (requiresReview) "要確認" else if (!hasKnownReadiness(stock)) resources.getString(R.string.watchlist_readiness_unavailable) else if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
+                                        if (requiresReview) "要確認" else if (!readinessAvailable) resources.getString(R.string.watchlist_readiness_unavailable) else if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
                                         color = OnSurfaceVariant,
                                         fontSize = AppTextSize.dense,
                                         maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1
@@ -1439,10 +1456,10 @@ fun WatchlistScreen(
 
                                 Spacer(modifier = Modifier.height(3.dp))
 
-                                LinearProgressIndicator(
+                                if (readinessAvailable) LinearProgressIndicator(
                                     progress = { (yieldAchievement / 100.0).toFloat() },
                                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                                    color = if (stock.isReady) PrimaryEmerald else PrimaryEmeraldContainer,
+                                    color = if (isReached) PrimaryEmerald else PrimaryEmeraldContainer,
                                     trackColor = SurfaceContainerHighest
                                 )
 
@@ -1456,7 +1473,7 @@ fun WatchlistScreen(
                                         Icon(Icons.Default.Paid, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(14.dp))
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text(
-                                            stringResource(R.string.watchlist_text_16 , stock.currency, com.kurogane.dividend.model.formatStockPriceDisplay(stock.targetPrice, stock.code), targetPriceGapText),
+                                            if (!canCompareWatchlistTargetPrice(stock, requiresReview)) stringResource(R.string.watchlist_target_unavailable, targetPriceGapText) else stringResource(R.string.watchlist_text_16 , stock.currency, com.kurogane.dividend.model.formatStockPriceDisplay(stock.targetPrice, stock.code), targetPriceGapText),
                                             color = OnSurfaceVariant,
                                             fontSize = AppTextSize.dense,
                                             maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1,
@@ -1475,8 +1492,10 @@ fun WatchlistScreen(
                                         ) {
                                             Icon(Icons.Default.Savings, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(12.dp))
                                             Text(
-                                                (if (dividendFinancials[stock.code]?.annualReference != null) "参考 " else "") +
-                                                    stringResource(R.string.watchlist_text_17 , stock.currency, com.kurogane.dividend.model.formatFinancialAmountDisplay(stock.dps)),
+                                                if (requiresReview) stringResource(R.string.watchlist_dps_unavailable, "要確認")
+                                                else if (!hasWatchlistDps(stock)) stringResource(R.string.watchlist_dps_unavailable, "未取得")
+                                                else (if (dividendFinancials[stock.code]?.annualReference != null) "参考 " else "") +
+                                                    stringResource(R.string.watchlist_text_17 , stock.currency, com.kurogane.dividend.model.formatFinancialAmountDisplay(if (stock.isNoDividendConfirmed) 0.0 else stock.dps)),
                                                 color = PrimaryEmerald,
                                                 fontSize = AppTextSize.dense,
                                                 fontWeight = FontWeight.Bold,

@@ -83,14 +83,16 @@ class Stage3ListStateTest {
         val selected = mutableStateOf<String?>(null)
         val attempts = AtomicInteger()
         val hits = (1..30).map { CloudflareSearchHit("test-$it", "Synthetic row $it") }
+        var cachedHits = emptyList<CloudflareSearchHit>()
         compose.setContent { KuroganeDividendTheme {
             SearchSheet(visible.value, { visible.value = false }, {
                 selected.value = it
                 visible.value = false
             }, onSearch = {
                 attempts.incrementAndGet()
+                cachedHits = hits
                 hits
-            })
+            }, onCachedSearch = { cachedHits })
         } }
         compose.onNode(hasSetTextAction()).performTextInput("synthetic")
         compose.waitUntil(10_000) { compose.onAllNodesWithText("Synthetic row 1").fetchSemanticsNodes().isNotEmpty() }
@@ -101,5 +103,27 @@ class Stage3ListStateTest {
         compose.onNodeWithText("Synthetic row 21").assertIsDisplayed()
         compose.onNode(hasSetTextAction()).assertTextContains("synthetic")
         compose.waitUntil(10_000) { attempts.get() == 2 }
+    }
+    @Test fun reopeningAfterCacheInvalidationAndOfflineDoesNotShowOldQuote() {
+        val visible = mutableStateOf(true)
+        val attempts = AtomicInteger()
+        val old = CloudflareSearchHit("TEST", "Old synthetic issuer", cachedPrice = 1234.0, annualDividendPerShare = 50.0)
+        var cachedHits = emptyList<CloudflareSearchHit>()
+        compose.setContent { KuroganeDividendTheme {
+            SearchSheet(visible.value, { visible.value = false }, { visible.value = false }, onSearch = {
+                if (attempts.incrementAndGet() == 1) { cachedHits = listOf(old); listOf(old) }
+                else throw IOException("offline")
+            }, onCachedSearch = { cachedHits })
+        } }
+        compose.onNode(hasSetTextAction()).performTextInput("synthetic")
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Old synthetic issuer").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Old synthetic issuer").performClick()
+        compose.waitForIdle()
+        compose.runOnIdle { cachedHits = emptyList(); visible.value = true }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText("検索結果を確認できません").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Old synthetic issuer").assertDoesNotExist()
+        assertEquals(2, attempts.get())
     }
 }
