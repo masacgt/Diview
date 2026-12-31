@@ -70,11 +70,12 @@ class NotificationStore(context: Context) {
         if (token == null) return
         synchronized(lock) {
             runCatching {
-                if (settings() != token.settings) return@runCatching
                 val key = diagnosticKey(token.kind, token.refresh)
                 val row = JSONObject(delivery.getString(key, "{}") ?: "{}")
-                if (row.optString("id") != token.id) return@runCatching
-                row.put("at", System.currentTimeMillis()).put("result", result.name)
+                // A reset removes the key; a newer check replaces the token. Never recreate either.
+                if (row.optString("id") != token.id || row.optString("result") != NotificationCheckResult.RUNNING.name) return@runCatching
+                val finalResult = if (settings() != token.settings) NotificationCheckResult.CANCELLED else result
+                row.put("at", System.currentTimeMillis()).put("result", finalResult.name)
                 delivery.edit().putString(key, row.toString()).apply()
             }
         }

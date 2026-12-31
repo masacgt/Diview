@@ -124,7 +124,14 @@ class NotificationDeliveryTest {
         store.setEnabled(NotificationKind.DIVIDEND, false)
         store.setEnabled(NotificationKind.DIVIDEND, true)
         store.finishCheck(old, NotificationCheckResult.POSTED)
-        assertEquals(NotificationCheckResult.RUNNING, store.lastCheck(NotificationKind.DIVIDEND)?.result)
+        assertEquals(NotificationCheckResult.CANCELLED, store.lastCheck(NotificationKind.DIVIDEND)?.result)
+        val unrelated = store.beginCheck(NotificationKind.DIVIDEND)
+        store.setEnabled(NotificationKind.PRICE, true)
+        store.finishCheck(unrelated, NotificationCheckResult.POSTED)
+        assertEquals(NotificationCheckResult.CANCELLED, store.lastCheck(NotificationKind.DIVIDEND)?.result)
+        // A repeated stale finish cannot rewrite the terminal record.
+        store.finishCheck(unrelated, NotificationCheckResult.NO_PENDING)
+        assertEquals(NotificationCheckResult.CANCELLED, store.lastCheck(NotificationKind.DIVIDEND)?.result)
     }
 
     @Test fun disabledOrUnpermittedNotificationsDoNotFetchOrSend() = runBlocking {

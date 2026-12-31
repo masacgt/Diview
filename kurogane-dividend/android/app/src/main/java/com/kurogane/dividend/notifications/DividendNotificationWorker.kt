@@ -77,6 +77,8 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
         var outcome = NotificationCheckResult.OUTSIDE_WINDOW
         var retry = false
         var retryAfterSeconds = 0L
+        var priceData = NotificationCheckResult.DATA_CHECKED
+        var incomplete = false
         try {
             if (settings.priceEnabled && PriceNotificationTiming.withinWindow(start, morning)) {
                 notifications.createChannels()
@@ -101,12 +103,11 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
                             PriceNotificationTiming.mayFetch(start, morning), ::canContinue)
                     retry = result.retry
                     retryAfterSeconds = result.retryAfterSeconds
+                    priceData = result.diagnosticResult
+                    incomplete = codes.any { it !in result.quotes }
                     if (canContinue()) {
                         outcome = NotificationDeliveryEngine(applicationContext, loadPrices = { result.quotes },
                             canPost = { canContinue() }).run(NotificationKind.PRICE, deliverPriceHitsNow = true)
-                        if (outcome == NotificationCheckResult.NO_PENDING && codes.any { it !in result.quotes }) {
-                            outcome = result.diagnosticResult
-                        }
                     }
                 }
             }
@@ -119,10 +120,10 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
         }
         val now = ZonedDateTime.now(NotificationPolicy.japanZone)
         if (retry && canContinue() && PriceNotificationTiming.canRetry(now, morning, runAttemptCount, retryAfterSeconds)) {
-            store.finishCheck(diagnostic, if (outcome == NotificationCheckResult.POSTED) outcome else NotificationCheckResult.RETRY_PENDING)
+            store.finishCheck(diagnostic, NotificationDiagnostic.priceCheckpointResult(outcome, priceData, incomplete, retryScheduled = true))
             return@withContext Result.retry()
         }
-        store.finishCheck(diagnostic, outcome)
+        store.finishCheck(diagnostic, NotificationDiagnostic.priceCheckpointResult(outcome, priceData, incomplete, retryScheduled = false))
         if (inputData.getBoolean(NotificationScheduler.ANCHORED_PRICE_WORK, false) && store.settings().priceEnabled) {
             NotificationScheduler.anchorNextPriceRun(applicationContext, id, morning, now)
         }

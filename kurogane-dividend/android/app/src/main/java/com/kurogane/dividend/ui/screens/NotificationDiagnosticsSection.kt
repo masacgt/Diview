@@ -78,7 +78,7 @@ internal fun NotificationDiagnosticsSection(settings: NotificationSettings, pric
                 DiagnosticText(if (!enabled) "設定：OFF" else if (!permitted) "設定：ON（端末の通知許可なし）" else "設定：ON")
                 DiagnosticText("通知確認：" + diagnosticDescription(records[kind]?.first))
                 if (kind != NotificationKind.PRICE) DiagnosticText("データ確認：" + diagnosticDescription(records[kind]?.second))
-                DiagnosticText("最早実行可能時刻（日本時間）：" + if (!enabled) "設定OFF" else next?.let(NotificationDiagnostic::jst).orEmpty().ifBlank { "未確定・確認中" })
+                DiagnosticText("最早実行可能時刻（日本時間）：" + if (!enabled) "設定OFF" else NotificationDiagnostic.scheduleDescription(next))
             }
             Text("省電力設定や通信状況によって実行が遅れる場合があります。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
         }
@@ -94,6 +94,8 @@ internal fun diagnosticDescription(record: NotificationCheckRecord?): String {
     val reason = when (record.result) {
         NotificationCheckResult.RUNNING -> "確認開始（終了結果なし）"
         NotificationCheckResult.POSTED -> "端末へ通知を送信"
+        NotificationCheckResult.POSTED_PARTIAL -> "端末へ通知を送信（一部データ未確認）"
+        NotificationCheckResult.POSTED_RETRY_PENDING -> "端末へ通知を送信（一部データは再確認予定）"
         NotificationCheckResult.NO_PENDING -> "送信待ちの通知なし"
         NotificationCheckResult.NO_TARGETS -> "対象なし"
         NotificationCheckResult.OUTSIDE_WINDOW -> "通知時間外"
