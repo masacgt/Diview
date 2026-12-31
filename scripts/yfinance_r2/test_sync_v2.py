@@ -822,32 +822,41 @@ class R2MetricsTests(TestCase):
             })
             self.assertFalse(path.with_name(path.name + ".tmp").exists())
 
-    def test_recent_split_listing_reads_only_existing_years_across_pages(self):
+    def test_recent_split_lookup_reads_exact_three_years_without_listing(self):
+        class MissingObject(Exception):
+            response = {"Error": {"Code": "NoSuchKey"}}
+
         class Body:
             def read(self):
                 return b'{"records":[{"date":"2025-04-01","ratio":2}]}'
-
-        class Paginator:
-            def paginate(self, **kwargs):
-                prefix = kwargs["Prefix"]
-                yield {"Contents": [{"Key": prefix + "2023.json"}]}
-                yield {"Contents": [{"Key": prefix + "2025.json"}, {"Key": prefix + "notes.json"}]}
 
         class Client:
             def __init__(self):
                 self.keys = []
 
             def get_paginator(self, operation):
-                return Paginator()
+                raise AssertionError("bounded recent split lookup must not LIST")
 
             def get_object(self, **kwargs):
-                self.keys.append(kwargs["Key"])
-                return {"Body": Body()}
+                key = kwargs["Key"]
+                self.keys.append(key)
+                if key.endswith("/2025.json"):
+                    return {"Body": Body()}
+                raise MissingObject(key)
 
         client = Client()
-        result = sync.load_recent_year_records(client, "bucket", "7203.T", "splits", date(2026, 10, 30))
-        self.assertEqual(result, [{"date": "2025-04-01", "ratio": 2}])
-        self.assertEqual(client.keys, [sync.object_key("securities", "7203.T", "splits", "2025.json")])
+        with sync.r2_document_cache_scope():
+            result = sync.load_recent_year_records(client, "bucket", "7203.T", "splits", date(2026, 10, 30))
+            self.assertEqual(result, [{"date": "2025-04-01", "ratio": 2}])
+            self.assertEqual(sync.load_recent_year_records(
+                client, "bucket", "7203.T", "splits", date(2026, 10, 30),
+            ), result)
+        self.assertEqual(client.keys, [sync.object_key("securities", "7203.T", "splits", f"{year}.json")
+                                       for year in (2024, 2025, 2026)])
+
+        with patch.object(client, "get_object", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                sync.load_recent_year_records(client, "bucket", "7203.T", "splits", date(2026, 10, 30))
 
     def test_legacy_event_overlap_preserves_v2_and_detects_conflict(self):
         stored = [{"date": "2025-03-01", "amount": 10, "source": "v2"}]
@@ -956,7 +965,8 @@ class R2MetricsTests(TestCase):
                 self.get_count += 1
                 key = kwargs["Key"]
                 if key not in self.objects:
-                    raise KeyError(key)
+                    from botocore.exceptions import ClientError
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
                 return {"Body": Body(self.objects[key])}
 
             def put_object(self, **kwargs):
@@ -1011,6 +1021,30 @@ class R2MetricsTests(TestCase):
         with sync.r2_document_cache_scope():
             sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1))
         self.assertEqual(client.put_count, 2)
+
+        # Reference-only knows the exact bounded partitions (2025-2027).
+        # It never discovers/prunes older archive partitions, but full
+        # archive operations retain the existing LIST path above.
+        old_archive = sync.object_key("archive", "prices", "monthly", safe, "2024.json")
+        client.objects[old_archive] = b'{"points":[]}'
+        before = dict(client.objects)
+        counts = client.list_count, client.get_count, client.put_count, client.delete_count
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1),
+                                     reference_only=True)
+        self.assertEqual(client.list_count - counts[0], 0)
+        self.assertEqual(client.get_count - counts[1], 6)
+        self.assertEqual(client.put_count - counts[2], 0)
+        self.assertEqual(client.delete_count - counts[3], 0)
+        self.assertEqual(client.objects, before)
+
+        # Errors other than missing keys must not be treated as absent data.
+        from botocore.exceptions import ClientError
+        with patch.object(client, "get_object", side_effect=ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")):
+            with sync.r2_document_cache_scope(), self.assertRaises(ClientError):
+                sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1),
+                                         reference_only=True)
+        self.assertEqual(client.objects, before)
 
 
 class EventPartitionPersistenceTests(TestCase):

@@ -774,21 +774,11 @@ def load_recent_year_records(client: Any, bucket: str, symbol: str, family: str,
     # These years are newer than the 10-year archive cutoff, so archive keys
     # cannot contain valid rows and should not be requested on every daily run.
     years = set(range(as_of.year - 2, as_of.year + 1))
-    if family != "splits":
-        return load_year_records(client, bucket, symbol, family, years, include_archive=False)
-    # Split events are sparse. List once and fetch only existing recent annual
-    # partitions instead of requesting three mostly absent objects per symbol.
-    prefix = object_key("securities", safe_symbol(symbol), family) + "/"
-    expected = {prefix + f"{year}.json" for year in years}
-    present: set[str] = set()
-    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        present.update(item["Key"] for item in page.get("Contents", []) if item.get("Key") in expected)
-    records: list[dict[str, Any]] = []
-    for key in sorted(present):
-        document = read_json(client, bucket, key)
-        if document:
-            records.extend(row for row in document.get("records", []) if isinstance(row, dict))
-    return records
+    # Three exact known annual objects, including sparse split histories.
+    # Bounded GETs trade at most three Class B reads for a prefix Class A LIST.
+    # Missing-object responses are handled by the existing cached reader;
+    # operational failures still propagate rather than masquerading as absence.
+    return load_year_records(client, bucket, symbol, family, years, include_archive=False)
 
 
 def preserve_profile_timestamp_if_unchanged(
@@ -1263,7 +1253,11 @@ def save_monthly_prices(
         object_key("archive", "prices", "monthly", safe) + "/",
         object_key("securities", safe, "prices", "monthly") + "/",
     )
-    existing_keys = list_object_keys(client, bucket, monthly_prefixes)
+    # The rolling reference-only update never enumerates or removes older
+    # partitions. Its complete set of candidate keys is known from the
+    # date range below; read those keys directly instead of issuing two
+    # Class A prefix LISTs. Full archive rebuilds still discover expired keys.
+    existing_keys = set() if reference_only else list_object_keys(client, bucket, monthly_prefixes)
     # Keep the eight December closes plus the recent twelve completed months.
     # Only exact daily-verified non-December points are eligible.
     recent_month_sessions = {day.strftime("%Y-%m"): day.isoformat() for day in completed_month_sessions(as_of)}
@@ -1273,15 +1267,18 @@ def save_monthly_prices(
     for year in range(first_partition, as_of.year + 1):
         hot_key = object_key("securities", safe, "prices", "monthly", f"{year}.json")
         archive_key = object_key("archive", "prices", "monthly", safe, f"{year}.json")
-        for key in (hot_key, archive_key):
-            if key not in existing_keys:
-                cache_object(client, bucket, key, None)
+        if not reference_only:
+            for key in (hot_key, archive_key):
+                if key not in existing_keys:
+                    cache_object(client, bucket, key, None)
         points: list[dict[str, Any]] = []
         previous_documents: dict[str, dict[str, Any] | None] = {}
         for key in (archive_key, hot_key):
-            if key not in existing_keys:
+            if not reference_only and key not in existing_keys:
                 continue
             document = read_json(client, bucket, key)
+            if reference_only and document is not None:
+                existing_keys.add(key)
             previous_documents[key] = document
             if document:
                 points.extend(row for row in document.get("points", []) if isinstance(row, dict))
