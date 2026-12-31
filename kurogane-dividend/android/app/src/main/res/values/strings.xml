@@ -1105,4 +1105,12 @@
     <string name="local_backup_recovery_required">復元が必要です</string>
     <string name="local_backup_recovery_notice">未復元のデータがあります。既存のデータを保護するため、自動では復元しません。</string>
     <string name="dividend_history_pending">&#x96C6;&#x8A08;&#x5F85;&#x3061;</string>
+    <string name="list_state_loading">保存データを読み込み中…</string>
+    <string name="watchlist_unregistered">ウォッチリストに銘柄が登録されていません。</string>
+    <string name="watchlist_filtered_empty">条件に一致する登録銘柄がありません。</string>
+    <string name="watchlist_readiness_unknown">条件に一致する銘柄はありません。価格・配当・目標が未確認の銘柄は判定できません。</string>
+    <string name="list_state_clear_filter">絞り込みを解除</string>
+    <string name="search_results_unverified">検索結果を確認できません</string>
+    <string name="search_error_with_reference">%1$s\n表示中の候補は参考情報です。</string>
+    <string name="watchlist_readiness_unavailable">判定未確認</string>
 </resources>

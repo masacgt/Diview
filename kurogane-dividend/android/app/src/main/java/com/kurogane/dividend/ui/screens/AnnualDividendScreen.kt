@@ -104,9 +104,7 @@ fun AnnualDividendScreen(
         rememberLazyListState(legacyPosition.first, legacyPosition.second)
     }
     val screenScope = rememberCoroutineScope()
-    LaunchedEffect(scrollToTopRequest) {
-        if (scrollToTopRequest > 0) listStates[pagerState.currentPage].scrollToTopIn200ms()
-    }
+    ConsumeScrollToTopRequest(scrollToTopRequest) { listStates[pagerState.currentPage].scrollToTopIn200ms() }
     val analysisPagePosition = (
         pagerState.currentPage + pagerState.currentPageOffsetFraction
     ).coerceIn(0f, 2f)

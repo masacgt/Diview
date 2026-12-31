@@ -60,9 +60,7 @@ fun RoadmapScreen(viewModel: DividendViewModel, scrollToTopRequest: Int = 0) {
         initialFirstVisibleItemIndex = viewModel.roadmapScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.roadmapScrollOffset
     )
-    LaunchedEffect(scrollToTopRequest) {
-        if (scrollToTopRequest > 0) listState.scrollToTopIn200ms()
-    }
+    ConsumeScrollToTopRequest(scrollToTopRequest) { listState.scrollToTopIn200ms() }
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .collect { (index, offset) ->

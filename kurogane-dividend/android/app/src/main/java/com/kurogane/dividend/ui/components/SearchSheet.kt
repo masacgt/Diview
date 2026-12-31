@@ -7,6 +7,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,11 +54,22 @@ private fun formatCandidatePrice(price: Double?, code: String): String? = price
     }
 
 private fun formatCandidateYield(yieldRate: Double?, isNoDividendConfirmed: Boolean = false): String =
-    if (yieldRate == null && !isNoDividendConfirmed) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
-        yieldRate?.takeIf { it.isFinite() && it in 0.0..100.0 } ?: 0.0,
-        isNoDividendConfirmed,
-        java.util.Locale.JAPAN
+    if (isNoDividendConfirmed) com.kurogane.dividend.model.formatDividendYieldDisplay(0.0, true, java.util.Locale.JAPAN)
+    else yieldRate?.takeIf { it.isFinite() && it in 0.0..100.0 }
+        ?.let { com.kurogane.dividend.model.formatDividendYieldDisplay(it, false, java.util.Locale.JAPAN) } ?: "未取得"
+
+internal fun candidateWithCachedQuote(candidate: CandidateStock, quote: CloudflareSearchQuote?): CandidateStock {
+    val noDividend = quote?.isNoDividendConfirmed == true
+    val yieldValue = quote?.annualDividendPerShare?.takeIf { it.isFinite() && it > 0.0 }?.let { dps ->
+        quote?.price?.takeIf { it.isFinite() && it > 0.0 }?.let { dps / it * 100.0 }
+    }?.takeIf { it.isFinite() && it in 0.0..100.0 }
+    return candidate.copy(
+        price = formatCandidatePrice(quote?.price, candidate.code) ?: "株価未取得",
+        yieldRate = formatCandidateYield(yieldValue, noDividend),
+        isHigh = !noDividend && (yieldValue?.let { it >= 3.0 } ?: false),
+        isNoDividendConfirmed = noDividend
     )
+}
 
 private const val RECENT_SEARCHES_PREFERENCES = "stock_search_history"
 private const val RECENT_SEARCHES_KEY = "recent_candidates"
@@ -117,8 +129,15 @@ fun SearchSheet(
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("all") }
+    val resultListState = rememberLazyListState()
+    var remoteCandidates by remember { mutableStateOf<List<CandidateStock>?>(null) }
+    var lastQuery by remember { mutableStateOf<String?>(null) }
+    var fallbackQuotes by remember { mutableStateOf<Map<String, CloudflareSearchQuote>>(emptyMap()) }
     if (!visible) return
     val dismissSearch = {
+        resultListState.requestScrollToItem(0)
+        remoteCandidates = null
+        lastQuery = null
         searchQuery = ""
         selectedCategory = "all"
         onDismiss()
@@ -128,17 +147,16 @@ fun SearchSheet(
 
     val candidates = remember {
         listOf(
-            CandidateStock("7203", "トヨタ自動車", "東証P • 輸送用機器", "¥2,600", "2.80%", "jp", false),
-            CandidateStock("8316", "三井住友FG", "東証P • 銀行業", "¥3,150", "4.13%", "jp", true),
-            CandidateStock("9432", "日本電信電話 (NTT)", "東証P • 情報・通信業", "¥154.2", "3.37%", "jp", true),
-            CandidateStock("8058", "三菱商事", "東証P • 卸売業", "¥3,240", "3.52%", "jp", true),
-            CandidateStock("AAPL", "アップル", "NASDAQ • 米国株", "$220.00", "0.52%", "us", false),
-            CandidateStock("MSFT", "マイクロソフト", "NASDAQ • ソフトウェア", "$440.00", "0.76%", "us", false),
-            CandidateStock("eMAXIS", "eMAXIS Slim 全世界株式", "オルカン • 全世界株", "¥24,460", "再投資型", "fund", false)
+            CandidateStock("7203", "トヨタ自動車", "東証P • 輸送用機器", "株価未取得", "未取得", "jp", false),
+            CandidateStock("8316", "三井住友FG", "東証P • 銀行業", "株価未取得", "未取得", "jp", false),
+            CandidateStock("9432", "日本電信電話 (NTT)", "東証P • 情報・通信業", "株価未取得", "未取得", "jp", false),
+            CandidateStock("8058", "三菱商事", "東証P • 卸売業", "株価未取得", "未取得", "jp", false),
+            CandidateStock("AAPL", "アップル", "NASDAQ • 米国株", "株価未取得", "未取得", "us", false),
+            CandidateStock("MSFT", "マイクロソフト", "NASDAQ • ソフトウェア", "株価未取得", "未取得", "us", false),
+            CandidateStock("eMAXIS", "eMAXIS Slim 全世界株式", "オルカン • 全世界株", "株価未取得", "未取得", "fund", false)
         )
     }
 
-    var remoteCandidates by remember { mutableStateOf<List<CandidateStock>?>(null) }
     var isSearching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var retryCount by remember { mutableIntStateOf(0) }
@@ -159,7 +177,7 @@ fun SearchSheet(
     LaunchedEffect(searchQuery, visible, quoteCandidates, retryCount) {
         if (visible && normalizeStockSearchText(searchQuery.trim()).isEmpty() && quoteCandidates.isNotEmpty()) {
             recentQuotes = onCachedQuotes(quoteCandidates.map { it.code })
-            recentQuotes = runCatchingCancellable {
+            recentQuotes = recentQuotes + runCatchingCancellable {
                 loadQuotes(quoteCandidates.map { it.code })
             }.getOrDefault(emptyMap())
         } else {
@@ -179,7 +197,7 @@ fun SearchSheet(
                 } else {
                     hit.isNoDividendConfirmed
                 }
-                val yieldValue = annualDividend?.let { dps ->
+                val yieldValue = annualDividend?.takeIf { it.isFinite() && it > 0.0 }?.let { dps ->
                     priceValue?.takeIf { it > 0.0 }?.let { price -> dps / price * 100.0 }
                 }?.takeIf { it.isFinite() && it in 0.0..100.0 }
                 val yieldRate = formatCandidateYield(yieldValue ?: if (noDividendConfirmed) 0.0 else null, noDividendConfirmed)
@@ -188,7 +206,7 @@ fun SearchSheet(
                     desc = hit.industry?.let { "東証 • $it" } ?: local.desc,
                     price = price ?: "株価未取得",
                     yieldRate = yieldRate,
-                    isHigh = yieldValue?.let { it >= 3.0 } ?: false,
+                    isHigh = !noDividendConfirmed && (yieldValue?.let { it >= 3.0 } ?: false),
                     isNoDividendConfirmed = noDividendConfirmed
                 ) ?: CandidateStock(
                     code = hit.code,
@@ -197,23 +215,29 @@ fun SearchSheet(
                     price = price ?: "株価未取得",
                     yieldRate = yieldRate,
                     cat = "jp",
-                    isHigh = yieldValue?.let { it >= 3.0 } ?: false,
+                    isHigh = !noDividendConfirmed && (yieldValue?.let { it >= 3.0 } ?: false),
                     isNoDividendConfirmed = noDividendConfirmed
                 )
             }
 
     LaunchedEffect(searchQuery, visible, retryCount) {
-        remoteCandidates = null
         isSearching = false
         searchError = null
         val query = normalizeStockSearchText(searchQuery.trim())
+        if (lastQuery != query) {
+            remoteCandidates = null
+            lastQuery = query
+        }
         if (!visible || query.isEmpty()) {
             remoteCandidates = null
             isSearching = false
         } else {
             isSearching = true
             val cachedHits = onCachedSearch(query)
-            remoteCandidates = candidatesFor(cachedHits, onCachedQuotes(cachedHits.map { it.code }))?.takeIf { it.isNotEmpty() }
+            fallbackQuotes = onCachedQuotes(candidates.filter { item ->
+                normalizeStockSearchText(item.code).contains(query) || normalizeStockSearchText(item.name).contains(query)
+            }.map { it.code })
+            if (remoteCandidates == null) remoteCandidates = candidatesFor(cachedHits, onCachedQuotes(cachedHits.map { it.code }))?.takeIf { it.isNotEmpty() }
             delay(350)
             val result = runCatchingCancellable { search(query) }
             searchError = result.exceptionOrNull()?.let { networkErrorMessage(resources, it) }
@@ -221,40 +245,29 @@ fun SearchSheet(
             val quotesNeeded = hits.orEmpty()
                 .map { it.code }
                 .distinct()
-            if (hits != null) remoteCandidates = candidatesFor(hits, onCachedQuotes(quotesNeeded))
+            val cachedQuotes = if (hits != null) onCachedQuotes(quotesNeeded) else emptyMap()
+            if (hits != null) remoteCandidates = candidatesFor(hits, cachedQuotes)
             isSearching = false
             if (quotesNeeded.isNotEmpty()) {
                 val searchQuotes = runCatchingCancellable { loadQuotes(quotesNeeded) }.getOrDefault(emptyMap())
-                remoteCandidates = candidatesFor(hits, searchQuotes)
+                remoteCandidates = candidatesFor(hits, cachedQuotes + searchQuotes)
             }
         }
     }
 
-    val filteredCandidates = remember(searchQuery, selectedCategory, remoteCandidates, recentCandidates, recentQuotes) {
+    val searchPending = isSearching || (normalizeStockSearchText(searchQuery.trim()).isNotEmpty() &&
+        lastQuery != normalizeStockSearchText(searchQuery.trim()))
+    val filteredCandidates = remember(searchQuery, selectedCategory, remoteCandidates, recentCandidates, recentQuotes, fallbackQuotes, lastQuery) {
         val query = normalizeStockSearchText(searchQuery.trim())
-        val source = remoteCandidates ?: if (query.isEmpty()) {
+        val source = if (query.isEmpty()) {
             (if (recentCandidates.isNotEmpty()) recentCandidates else candidates).map { candidate ->
-                val quote = recentQuotes[candidate.code.uppercase(java.util.Locale.ROOT)]
-                val shouldRefreshQuote = recentCandidates.isNotEmpty() || candidate.cat == "jp"
-                if (!shouldRefreshQuote) candidate else {
-                    val yieldValue = quote?.annualDividendPerShare?.let { dps ->
-                        quote?.price?.takeIf { it > 0.0 }?.let { dps / it * 100.0 }
-                    }?.takeIf { it.isFinite() && it in 0.0..100.0 }
-                    candidate.copy(
-                        price = formatCandidatePrice(quote?.price, candidate.code) ?: "株価未取得",
-                        yieldRate = formatCandidateYield(yieldValue ?: if (quote?.isNoDividendConfirmed == true) 0.0 else null,
-                            quote?.isNoDividendConfirmed == true),
-                        isHigh = yieldValue?.let { it >= 3.0 } ?: false,
-                        isNoDividendConfirmed = quote?.isNoDividendConfirmed ?: candidate.isNoDividendConfirmed
-                    )
-                }
+                candidateWithCachedQuote(candidate, recentQuotes[candidate.code.uppercase(java.util.Locale.ROOT)])
             }
-        } else candidates.filter { item ->
-            val matchesQuery = query.isEmpty() ||
-                normalizeStockSearchText(item.code).contains(query) ||
-                normalizeStockSearchText(item.name).contains(query)
-            matchesQuery
-        }
+        } else (remoteCandidates.takeIf { lastQuery == query } ?: candidates.filter { item ->
+            normalizeStockSearchText(item.code).contains(query) || normalizeStockSearchText(item.name).contains(query)
+        }.map { candidate ->
+            candidateWithCachedQuote(candidate, fallbackQuotes[candidate.code.uppercase(java.util.Locale.ROOT)])
+        })
         source.filter { item ->
             val matchesCat = when (selectedCategory) {
                 "all" -> true
@@ -364,7 +377,7 @@ fun SearchSheet(
                 // Search Input Box
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = { searchQuery = it; resultListState.requestScrollToItem(0) },
                     placeholder = {
                         Text(
                             stringResource(R.string.search_text_3),
@@ -382,7 +395,7 @@ fun SearchSheet(
                     },
                     trailingIcon = {
                         if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
+                            IconButton(onClick = { searchQuery = ""; resultListState.requestScrollToItem(0) }) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
                                     contentDescription = stringResource(R.string.search_a11y),
@@ -425,7 +438,7 @@ fun SearchSheet(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(if (active) PrimaryEmeraldContainer else SurfaceContainer)
-                                .minimumInteractiveComponentSize().selectable(selected = active, role = androidx.compose.ui.semantics.Role.Tab) { selectedCategory = catId }
+                                .minimumInteractiveComponentSize().selectable(selected = active, role = androidx.compose.ui.semantics.Role.Tab) { if (selectedCategory != catId) { selectedCategory = catId; resultListState.requestScrollToItem(0) } }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
                             Text(
@@ -445,7 +458,11 @@ fun SearchSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        if (isSearching) resources.getString(R.string.search_label) else resources.getString(R.string.search_label_2, (filteredCandidates.size).toString()),
+                        when {
+                            searchPending -> resources.getString(R.string.search_label)
+                            searchError != null -> resources.getString(R.string.search_results_unverified)
+                            else -> resources.getString(R.string.search_label_2, filteredCandidates.size.toString())
+                        },
                         color = OnSurface,
                         fontSize = AppTextSize.caption,
                         fontWeight = FontWeight.Bold
@@ -461,6 +478,7 @@ fun SearchSheet(
                 }
                 // Candidates scrollable list
                 LazyColumn(
+                    state = resultListState,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
@@ -468,11 +486,11 @@ fun SearchSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (searchError != null) item(key = "search_error") {
-                        StatusMessage(resources.getString(R.string.search_error_with_fallback, searchError!!),
+                        StatusMessage(if (filteredCandidates.isEmpty()) searchError!! else resources.getString(R.string.search_error_with_reference, searchError!!),
                             color = ErrorRed, actionLabel = resources.getString(R.string.retry), onAction = { retryCount++ })
                     }
-                    if (!isSearching && filteredCandidates.isEmpty()) item(key = "search_empty") {
-                        val emptyMessage = if (searchQuery.isBlank() && recentCandidates.isEmpty()) {
+                    if (!searchPending && searchError == null && filteredCandidates.isEmpty()) item(key = "search_empty") {
+                        val emptyMessage = if (searchQuery.isBlank() && recentCandidates.isEmpty() && selectedCategory == "all") {
                             resources.getString(R.string.search_recent_empty)
                         } else {
                             resources.getString(R.string.search_empty)

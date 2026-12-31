@@ -58,6 +58,20 @@ class WatchlistFilteringTest {
         assertEquals(listOf("B", "C", "A", "D"), applyWatchlistOrder(stocks, order).map { it.code })
     }
 
+    @Test
+    fun unknownZeroAndInvalidTargetAreNotReadyAndAreDistinguishedFromKnownBelowTarget() {
+        val unknown = stock("unknown", "Unknown", dps = 0.0, price = 100.0)
+        val invalidTarget = stock("invalid-target", "Invalid target", targetYield = 0.0)
+        val below = stock("below", "Below", dps = 1.0)
+        val zero = unknown.copy(code = "zero", name = "Zero", isNoDividendConfirmed = true)
+        val stocks = listOf(unknown, invalidTarget, below, zero)
+        assertEquals(emptyList<WatchlistStock>(), filterWatchlistStocks(stocks, "", "ready", emptyMap()))
+        assertEquals(true, watchlistHasUnknownReadiness(stocks, "unknown"))
+        assertEquals(true, watchlistHasUnknownReadiness(stocks, "invalid"))
+        assertEquals(false, watchlistHasUnknownReadiness(stocks, "below"))
+        assertEquals(false, watchlistHasUnknownReadiness(stocks, "zero"))
+    }
+
     private fun stock(
         code: String,
         name: String,

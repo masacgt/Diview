@@ -89,6 +89,7 @@ private class WatchlistDerivedMetricsCache {
         private val currencyFactor: Double,
         private val category: String,
         val currentYield: Double,
+        private val readinessKnown: Boolean,
         val unitInvestment: Double,
         val potentialDiv: Double,
         val isReady: Boolean,
@@ -102,7 +103,8 @@ private class WatchlistDerivedMetricsCache {
                 price == stock.price &&
                 targetYield == stock.targetYield &&
                 currencyFactor == stock.currencyFactor &&
-                category == stock.category
+                category == stock.category &&
+                readinessKnown == hasKnownReadiness(stock) && currentYield == stock.liveYield
     }
 
     private var sourceStocks: List<WatchlistStock>? = null
@@ -118,7 +120,8 @@ private class WatchlistDerivedMetricsCache {
         var standardBadgeWidthCandidate: String? = null
         var dynamicBadgeWidthCandidate: String? = null
         when {
-            currentYield >= stock.targetYield ->
+            !hasKnownReadiness(stock) -> standardBadgeWidthCandidate = resources.getString(R.string.watchlist_readiness_unavailable)
+            watchlistIsReady(stock, currentYield) ->
                 standardBadgeWidthCandidate = resources.getString(R.string.watchlist_badge)
             currentYield >= stock.targetYield - 0.25 ->
                 standardBadgeWidthCandidate = resources.getString(R.string.watchlist_badge_3)
@@ -141,9 +144,10 @@ private class WatchlistDerivedMetricsCache {
             currencyFactor = stock.currencyFactor,
             category = stock.category,
             currentYield = currentYield,
+            readinessKnown = hasKnownReadiness(stock),
             unitInvestment = stock.price * unitShares * stock.currencyFactor,
             potentialDiv = stock.dps * unitShares * stock.currencyFactor,
-            isReady = currentYield >= stock.targetYield,
+            isReady = watchlistIsReady(stock, currentYield),
             japanese = stock.category == "jp",
             us = stock.category == "us",
             standardBadgeWidthCandidate = standardBadgeWidthCandidate,
@@ -386,9 +390,7 @@ fun WatchlistScreen(
         initialFirstVisibleItemIndex = viewModel.watchlistScrollIndex,
         initialFirstVisibleItemScrollOffset = viewModel.watchlistScrollOffset
     )
-    LaunchedEffect(scrollToTopRequest) {
-        if (scrollToTopRequest > 0) listState.scrollToTopIn200ms()
-    }
+    ConsumeScrollToTopRequest(scrollToTopRequest) { listState.scrollToTopIn200ms() }
     LaunchedEffect(listState) {
         snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
             .collect { (index, offset) ->
@@ -404,7 +406,7 @@ fun WatchlistScreen(
 
     fun yen(value: Double) = "¥${currencyFormat.format(value.toLong())}"
     fun percent(value: Double) = String.format(Locale.JAPAN, "%.1f%%", value)
-    var filterState by remember { mutableStateOf("all") } // "all", "jp", "us", "ready"
+    var filterState by rememberSaveable { mutableStateOf("all") } // "all", "jp", "us", "ready"
     var showProjectionInfo by remember { mutableStateOf(false) }
     var showSortBottomSheet by remember { mutableStateOf(false) }
     var showSortInfo by remember { mutableStateOf(false) }
@@ -413,7 +415,7 @@ fun WatchlistScreen(
     var draftSortCriteria by remember { mutableStateOf("ach") }
     var draftSortDirection by remember { mutableStateOf("desc") }
     var appliedOrderCodes by rememberSaveable(viewModel) { mutableStateOf<List<String>?>(null) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
     // Bottom Sheet States for ex-dividend matrix and payout calendar
     var showMatrixBottomSheet by remember { mutableStateOf(false) }
@@ -487,9 +489,9 @@ fun WatchlistScreen(
             sortWatchlist(watchlist, selection.criteria, selection.direction, emptyMap()).map { it.code }
         }
     }
-    val filteredList = remember(watchlist, searchQuery, filterState, watchlistMetrics) {
+    val filteredList = remember(watchlist, searchQuery, filterState, watchlistMetrics, reviewCodes) {
         filterWatchlistStocks(
-            stocks = watchlist,
+            stocks = if (filterState == "ready") watchlist.filterNot { com.kurogane.dividend.data.normalizeJapaneseSecurityCode(it.code) in reviewCodes } else watchlist,
             query = searchQuery,
             filter = filterState,
             currentYields = watchlistMetrics.currentYields
@@ -556,7 +558,8 @@ fun WatchlistScreen(
         val currentYield = watchlistMetrics.currentYields[stock.code]
             ?: com.kurogane.dividend.model.PortfolioMath.yieldPercent(stock.dps, stock.price)
         when {
-            currentYield >= stock.targetYield -> resources.getString(R.string.watchlist_badge)
+            !hasKnownReadiness(stock) -> resources.getString(R.string.watchlist_readiness_unavailable)
+            watchlistIsReady(stock, currentYield) -> resources.getString(R.string.watchlist_badge)
             currentYield >= stock.targetYield - 0.25 -> resources.getString(R.string.watchlist_badge_3)
             currentYield >= 4.0 -> resources.getString(
                 R.string.watchlist_badge_2,
@@ -577,7 +580,7 @@ fun WatchlistScreen(
 
     val readyCount = (watchlistMetrics.readyCount - watchlist.count { stock ->
         com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes &&
-            (watchlistMetrics.currentYields[stock.code] ?: 0.0) >= stock.targetYield
+            watchlistIsReady(stock, watchlistMetrics.currentYields[stock.code] ?: 0.0)
     }).coerceAtLeast(0)
 
     Scaffold(
@@ -1032,6 +1035,29 @@ fun WatchlistScreen(
                 )
             }
 
+            if (animatedWatchlistStocks.isEmpty()) item(key = "watchlist_empty_status") {
+                val status = when {
+                    !localDataRestored -> R.string.list_state_loading
+                    watchlist.isEmpty() -> R.string.watchlist_unregistered
+                    filterState == "ready" && watchlistHasUnknownReadiness(watchlist, searchQuery) ->
+                        R.string.watchlist_readiness_unknown
+                    else -> R.string.watchlist_filtered_empty
+                }
+                com.kurogane.dividend.ui.components.StatusMessage(
+                    message = stringResource(status),
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    actionLabel = when (status) {
+                        R.string.watchlist_unregistered -> stringResource(R.string.watchlist_text_13)
+                        R.string.watchlist_filtered_empty, R.string.watchlist_readiness_unknown -> stringResource(R.string.list_state_clear_filter)
+                        else -> null
+                    },
+                    onAction = {
+                        if (status == R.string.watchlist_unregistered) showAddWatchlist = true
+                        else { filterState = "all"; searchQuery = "" }
+                    }
+                )
+            }
+
             // Stock Cards
             items(items = animatedWatchlistStocks, key = { it.code }) { stock ->
                 val isExiting = exitingWatchlistStocks.any { it.code == stock.code }
@@ -1050,14 +1076,14 @@ fun WatchlistScreen(
                     ?: com.kurogane.dividend.model.PortfolioMath.yieldPercent(stock.dps, stock.price)
                 val requiresReview = com.kurogane.dividend.data.normalizeJapaneseSecurityCode(stock.code) in reviewCodes
                 val currentYieldLabel = if (requiresReview) "過去の参考利回り" else stringResource(R.string.stock_detail_text_4)
-                val currentYieldDisplay = com.kurogane.dividend.model.formatDividendYieldDisplay(
+                val currentYieldDisplay = if (!hasKnownWatchlistYield(stock)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
                     currentYield,
                     stock.isNoDividendConfirmed
                 )
                 val useCompactYieldValue = LocalDensity.current.fontScale >= 1.8f
-                val isReached = !requiresReview && currentYield >= stock.targetYield
-                val isClose = !requiresReview && !isReached && (currentYield >= (stock.targetYield - 0.25))
-                val yieldAchievement = (currentYield / stock.targetYield * 100.0).coerceIn(0.0, 100.0)
+                val isReached = !requiresReview && watchlistIsReady(stock, currentYield)
+                val isClose = !requiresReview && hasKnownReadiness(stock) && !isReached && (currentYield >= (stock.targetYield - 0.25))
+                val yieldAchievement = if (hasKnownReadiness(stock)) (currentYield / stock.targetYield * 100.0).coerceIn(0.0, 100.0) else 0.0
                 val targetPriceGap = kotlin.math.abs(stock.price - stock.targetPrice)
                 val targetPriceGapText = when {
                     stock.price > stock.targetPrice -> resources.getString(R.string.watchlist_label_21, (stock.currency).toString(), com.kurogane.dividend.model.formatFinancialAmountDisplay(targetPriceGap))
@@ -1398,13 +1424,13 @@ fun WatchlistScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        stringResource(R.string.roadmap_text_9 , String.format(Locale.JAPAN, "%.1f", yieldAchievement)),
+                                        if (hasKnownReadiness(stock)) stringResource(R.string.roadmap_text_9 , String.format(Locale.JAPAN, "%.1f", yieldAchievement)) else stringResource(R.string.watchlist_readiness_unavailable),
                                         color = OnSurface,
                                         fontSize = AppTextSize.dense,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        if (requiresReview) "要確認" else if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
+                                        if (requiresReview) "要確認" else if (!hasKnownReadiness(stock)) resources.getString(R.string.watchlist_readiness_unavailable) else if (isReached) resources.getString(R.string.watchlist_label_5) else resources.getString(R.string.watchlist_label_6, (String.format(Locale.JAPAN, "%.2f", stock.targetYield - currentYield)).toString()),
                                         color = OnSurfaceVariant,
                                         fontSize = AppTextSize.dense,
                                         maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1
