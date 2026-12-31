@@ -180,7 +180,15 @@ object NotificationPolicy {
             .associate { normalizeJapaneseSecurityCode(it.key) to it.value }
         val eligibleCodes = mutableSetOf<String>()
         val currentDate = notificationDate.toString()
-        priceAlertCandidates(stocks, holdings).forEach { (code, stock, holding) ->
+        val selection = priceAlertCandidates(stocks, holdings)
+        // Missing/conflicting dividend data cannot re-arm an already sent alert.
+        // Confirmed zero clears readiness but retains the same-day delivery marker.
+        selection.blocked.forEach { (code, confirmedZero) ->
+            normalizedPrevious[code]?.let { old ->
+                next[code] = if (confirmedZero) old.copy(ready = false) else old
+            }
+        }
+        selection.candidates.forEach { (code, stock, holding) ->
             val old = normalizedPrevious[code]
             val freshQuote = normalizedQuotes[code]
                 ?.takeIf { TseTradingCalendar.isFreshQuote(it.quoteDate, completedSessionDate) }
@@ -212,26 +220,59 @@ object NotificationPolicy {
     }
 
     internal fun priceAlertCodes(stocks: List<WatchlistStock>, holdings: List<Holding>): List<String> =
-        priceAlertCandidates(stocks, holdings).map { it.first }
+        priceAlertCandidates(stocks, holdings).candidates.map { it.first }
 
-    private fun priceAlertCandidates(stocks: List<WatchlistStock>, holdings: List<Holding>):
-        List<Triple<String, WatchlistStock, Holding?>> {
-        val heldByCode = holdings.asSequence().filter { it.shares > 0 }
-            .associateBy { normalizeJapaneseSecurityCode(it.code) }
-        return stocks.distinctBy { normalizeJapaneseSecurityCode(it.code) }.mapNotNull { configuredStock ->
-            val code = normalizeJapaneseSecurityCode(configuredStock.code)
-            if (!configuredStock.category.equals("jp", ignoreCase = true) || !configuredStock.alertEnabled) return@mapNotNull null
-            val holding = heldByCode[code]?.takeIf { it.category == Category.JAPAN }
-            val stock = if (holding != null && PortfolioMath.validMoney(holding.dps) && holding.dps > 0.0) {
+    private data class PriceAlertSelection(
+        val candidates: List<Triple<String, WatchlistStock, Holding?>>,
+        val blocked: Map<String, Boolean> // true only when an explicit no-dividend marker is present
+    )
+
+    private fun priceAlertCandidates(stocks: List<WatchlistStock>, holdings: List<Holding>): PriceAlertSelection {
+        val heldByCode = holdings.filter { it.shares > 0 && it.category == Category.JAPAN }
+            .groupBy { normalizeJapaneseSecurityCode(it.code) }
+        val blocked = mutableMapOf<String, Boolean>()
+        val candidates = stocks.groupBy { normalizeJapaneseSecurityCode(it.code) }.mapNotNull { (code, rows) ->
+            val configuredStock = rows.first()
+            if (!configuredStock.category.equals("jp", ignoreCase = true) || !configuredStock.alertEnabled ||
+                !PortfolioMath.validCode(code) || !configuredStock.targetYield.isFinite() ||
+                configuredStock.targetYield !in 0.1..100.0) return@mapNotNull null
+            val domesticRows = rows.filter { it.category.equals("jp", ignoreCase = true) }
+            val owned = heldByCode[code].orEmpty()
+            val confirmedZero = owned.any { it.isNoDividendConfirmed } || domesticRows.any { it.isNoDividendConfirmed }
+            // The notification price endpoint supplies a close date, not a dated DPS.
+            // Never use that price to certify a stale watchlist dividend, and never
+            // let a positive cached amount override an explicit no-dividend marker.
+            if (confirmedZero) {
+                blocked[code] = true
+                return@mapNotNull null
+            }
+            fun positive(value: Double) = PortfolioMath.validMoney(value) && value > 0.0
+            val holding = owned.firstOrNull()
+            val stock = if (holding != null) {
+                // Holding is the existing preferred source (including manual edits).
+                // An unknown or inconsistent duplicate cannot justify fallback to DPS
+                // from an undated watchlist. Wait for the normal refresh instead.
+                if (owned.any { !positive(it.dps) || it.dps != holding.dps || it.currency != holding.currency } ||
+                    !PortfolioMath.hasValidMoneyBasis(Category.JAPAN, holding.currency)) {
+                    blocked[code] = false
+                    return@mapNotNull null
+                }
                 configuredStock.copy(dps = holding.dps, name = holding.name, currency = holding.currency)
-            } else configuredStock
-            if (!PortfolioMath.validCode(code) || !PortfolioMath.validMoney(stock.dps) || stock.dps <= 0 ||
-                !stock.targetYield.isFinite() || stock.targetYield !in 0.1..100.0) return@mapNotNull null
+            } else {
+                // Preserve the legacy watch-only path, but not conflicting duplicate observations.
+                if (domesticRows.any { !positive(it.dps) || it.dps != configuredStock.dps || it.currency != configuredStock.currency } ||
+                    !PortfolioMath.hasValidMoneyBasis(Category.JAPAN, configuredStock.currency)) {
+                    blocked[code] = false
+                    return@mapNotNull null
+                }
+                configuredStock
+            }
             Triple(code, stock, holding)
         }
+        return PriceAlertSelection(candidates, blocked)
     }
 
     fun dividendHoldings(holdings: List<Holding>, date: LocalDate): List<Holding> = holdings.filter {
-        it.shares > 0 && PortfolioMath.validMoney(it.dps) && it.dps > 0 && date.monthValue in it.dividendMonths
+        it.shares > 0 && !it.isNoDividendConfirmed && PortfolioMath.validMoney(it.dps) && it.dps > 0 && date.monthValue in it.dividendMonths
     }.distinctBy { PortfolioMath.normalizeCode(it.code) }
 }

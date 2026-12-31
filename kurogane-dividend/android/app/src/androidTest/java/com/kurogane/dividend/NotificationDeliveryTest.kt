@@ -115,6 +115,31 @@ class NotificationDeliveryTest {
         assertTrue(store.pendingPriceAlerts().isEmpty())
     }
 
+    @Test fun confirmedNoDividendAndUnknownHoldingsCancelQueuedAlertsWithoutDuplicate() = runBlocking {
+        store.setEnabled(NotificationKind.PRICE, true)
+        currentTime = ZonedDateTime.parse("2026-10-05T19:45:00+09:00[Asia/Tokyo]")
+        val owned = local.loadHoldings()!!.single().copy(dps = 40.0)
+        local.saveWatchlist(local.loadWatchlist()!!.map { it.copy(dps = 40.0) })
+        val fresh = mapOf("7203" to CachedNotificationPrice(1000.0, "2026-10-05"))
+        local.saveHoldings(listOf(owned))
+        engine(load = { fresh }).run(NotificationKind.PRICE, deliverPriceHitsNow = true)
+        assertEquals(1, posted)
+        val sent = store.priceStates().getValue("7203")
+        assertEquals("2026-10-05", sent.notifiedDate)
+        for (confirmed in listOf(true, false)) {
+            store.queuePendingPriceAlerts(listOf(PendingPriceAlert("7203", "Legacy", "JPY", 1000.0,
+                4.0, 4.0, held = true, deliverAtMillis = currentTime.minusHours(1).toInstant().toEpochMilli())))
+            local.saveHoldings(listOf(owned.copy(dps = 0.0, isNoDividendConfirmed = confirmed)))
+            repeat(2) { engine(load = { fresh }).run(NotificationKind.PRICE, deliverPriceHitsNow = true) }
+            assertEquals(1, posted)
+            assertTrue(store.pendingPriceAlerts().isEmpty())
+            assertEquals(sent.notifiedDate, store.priceStates().getValue("7203").notifiedDate)
+        }
+        local.saveHoldings(listOf(owned))
+        engine(load = { fresh }).run(NotificationKind.PRICE, deliverPriceHitsNow = true)
+        assertEquals(1, posted)
+    }
+
     @Test fun checkpointCannotDeliverAnOldQueuedPriceEvenWhenTheNewCloseIsEligible() = runBlocking {
         store.setEnabled(NotificationKind.PRICE, true)
         currentTime = ZonedDateTime.parse("2026-10-05T19:45:00+09:00[Asia/Tokyo]")
