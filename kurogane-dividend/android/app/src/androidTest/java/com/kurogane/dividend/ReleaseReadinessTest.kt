@@ -87,12 +87,21 @@ class ReleaseReadinessTest {
             listOf(CloudflareSearchHit("7203", "再試行後の検索結果"))
         }) } }
         compose.onNode(hasSetTextAction()).performTextInput("7203")
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("再試行").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("再試行").performScrollTo().performClick()
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("再試行後の検索結果").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText(app.getString(R.string.search_results_unverified)).fetchSemanticsNodes().isNotEmpty()
+        }
+        val results = compose.onNodeWithTag("stock_search_results")
+        val retry = app.getString(R.string.retry)
+        results.performScrollToNode(hasText(retry))
+        compose.onNodeWithText(retry).performScrollTo().assertIsDisplayed().performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText(app.getString(R.string.search_label_2, "1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        results.performScrollToNode(hasText("再試行後の検索結果"))
         compose.onNodeWithText("再試行後の検索結果").assertIsDisplayed()
         assertEquals(2, attempts.get())
     }
+
 
     @Test fun searchUsesTheSelectedDividendAndPriceAndKeepsMissingDataUnknown() {
         compose.setContent { KuroganeDividendTheme {
