@@ -87,6 +87,7 @@ fun AssetManagementScreen(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
+    val holdingsRestoreFailed by viewModel.holdingsRestoreFailed.collectAsStateWithLifecycle()
     var showFirstUseGuide by remember { mutableStateOf(false) }
     if (showFirstUseGuide) {
         FirstUseGuideDialog(
@@ -768,20 +769,24 @@ fun AssetManagementScreen(
                     ) {
                         Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             val hasFilters = selectedMonth != null || selectedCategory != null || searchQuery.isNotEmpty()
+                            val currentReadiness = viewModel.currentAssetHoldingsReadiness()
                             val emptyState = assetEmptyState(
-                                restored = holdingsRestored,
+                                restored = holdingsRestored && currentReadiness.restored,
                                 listReady = listItemsSnapshot != null,
-                                hasRegisteredHoldings = holdingsSnapshot.isNotEmpty(),
-                                hasActiveFilters = hasFilters
+                                hasRegisteredHoldings = holdingsSnapshot.isNotEmpty() || currentReadiness.hasRegisteredHoldings,
+                                hasActiveFilters = hasFilters,
+                                loadFailed = holdingsRestoreFailed || currentReadiness.loadFailed
                             )
                             val title = when (emptyState) {
                                 AssetEmptyState.LOADING -> R.string.asset_empty_loading
+                                AssetEmptyState.RECOVERY_REQUIRED -> R.string.asset_empty_recovery
                                 AssetEmptyState.UNREGISTERED -> R.string.asset_empty_unregistered
                                 AssetEmptyState.FILTERED -> R.string.asset_management_text_9
                                 AssetEmptyState.UNAVAILABLE -> R.string.asset_empty_unavailable
                             }
                             val description = when (emptyState) {
                                 AssetEmptyState.LOADING -> stringResource(R.string.asset_empty_loading_description)
+                                AssetEmptyState.RECOVERY_REQUIRED -> stringResource(R.string.asset_empty_recovery_description)
                                 AssetEmptyState.UNREGISTERED -> stringResource(R.string.asset_empty_unregistered_description)
                                 AssetEmptyState.FILTERED -> {
                                     if (selectedMonth != null) resources.getString(R.string.asset_management_label_17, selectedMonth.toString())
@@ -809,7 +814,9 @@ fun AssetManagementScreen(
                                 AssetEmptyState.UNREGISTERED -> {
                                     Spacer(Modifier.height(8.dp))
                                     OutlinedButton(
-                                        onClick = { showFirstUseGuide = true },
+                                        onClick = {
+                                            if (viewModel.currentAssetHoldingsReadiness().canOpenFirstUse) showFirstUseGuide = true
+                                        },
                                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("asset_first_use")
                                     ) { Text(stringResource(R.string.first_use_title)) }
                                 }

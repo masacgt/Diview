@@ -9,7 +9,7 @@
     <string name="first_use_tax_title">2. 口座区分と税金を確認する</string>
     <string name="first_use_tax_body">税引後の配当は登録した口座区分・数量に応じた概算です。米国株は、証券会社の記録で現在保有分の円換算取得総額を確認できる場合、資産管理で登録すると為替差込みの損益を表示できます。未登録の場合は為替差を含まない参考値です。実際の税額・入金額は証券会社の記録をご確認ください。</string>
     <string name="first_use_notifications_title">3. 必要な通知を選ぶ</string>
-    <string name="first_use_notifications_body">設定の通知で必要な種類を選び、端末の通知を許可してください。株価通知はウォッチリストの対象銘柄で通知をONにします。株価は朝8:30頃と取引日19:45以降、配当関連は朝8:30・夕17:30頃に確認します。終値の公開、通信や端末の状態によって遅れることがあります。</string>
+    <string name="first_use_notifications_body">設定の通知で必要な種類を選び、端末の通知を許可してください。国内株の目標利回り通知はウォッチリストの対象銘柄で通知をONにします。通知の判定は株価が朝8:30頃と取引日19:45以降、配当関連が朝8:30・夕17:30頃です。終値の公開、通信や端末の状態によって遅れることがあります。</string>
     <string name="first_use_backup_title">4. バックアップを用意する</string>
     <string name="first_use_backup_body">設定のデータ管理から、パスフレーズ付き暗号化バックアップをGoogleドライブに保存できます。パスフレーズは忘れると復元できません。ファイルを選んで内容を確認してから復元します。CSVは暗号化されていないため、保存先に注意してください。</string>
     <string name="first_use_sources_title">5. データの出典と確認日を見る</string>
@@ -17,6 +17,8 @@
     <string name="first_use_close">閉じる</string>
     <string name="asset_empty_loading">保有銘柄を読み込み中</string>
     <string name="asset_empty_loading_description">表示が更新されるまでお待ちください。</string>
+    <string name="asset_empty_recovery">保存済みの保有銘柄を読み込めません</string>
+    <string name="asset_empty_recovery_description">既存データを削除せず、設定のデータ管理で端末内の自動バックアップや保存済みファイルを確認してください。</string>
     <string name="asset_empty_unregistered">保有銘柄は未登録です</string>
     <string name="asset_empty_unregistered_description">資産管理の「＋」から登録するか、設定のデータ管理からCSVを取り込めます。</string>
     <string name="asset_empty_unavailable">保有銘柄の表示を準備しています</string>

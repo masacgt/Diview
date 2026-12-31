@@ -336,6 +336,13 @@ class DividendViewModel @JvmOverloads constructor(
     private val _localDataRestored = MutableStateFlow(false)
     val localDataRestored: StateFlow<Boolean> = _localDataRestored.asStateFlow()
     private val holdingsLoadFailure = MutableStateFlow(false)
+    internal val holdingsRestoreFailed: StateFlow<Boolean> = holdingsLoadFailure.asStateFlow()
+    // Read the underlying values together on the UI thread, not asynchronously collected screen snapshots.
+    internal fun currentAssetHoldingsReadiness() = com.kurogane.dividend.model.AssetHoldingsReadiness(
+        restored = _localDataRestored.value,
+        loadFailed = holdingsLoadFailure.value,
+        hasRegisteredHoldings = _holdings.value.isNotEmpty()
+    )
     private var holdingsLoadFailed: Boolean
         get() = holdingsLoadFailure.value
         set(value) { holdingsLoadFailure.value = value }

@@ -89,6 +89,30 @@ class FirstUseGuideUiTest {
         assertTrue(store.loadHoldings().orEmpty().isEmpty())
     }
 
+    @Test fun failedHoldingsRestoreShowsRecoveryNotFirstUseAndKeepsDamagedPayload() {
+        val prefs = app.getSharedPreferences("local_import_store", android.content.Context.MODE_PRIVATE)
+        val damaged = "synthetic-corruption"
+        assertTrue(prefs.edit().putString("holdings", damaged).commit())
+        val snapshot = java.io.File(app.filesDir, "diview_auto_backup.json")
+        val before = snapshot.readBytes()
+        val vm = model()
+        assertTrue(vm.localDataRestored.value)
+        assertTrue(vm.holdingsRestoreFailed.value)
+        assertFalse(vm.currentAssetHoldingsReadiness().canOpenFirstUse)
+        assertTrue(vm.holdings.value.isEmpty())
+        compose.setContent { KuroganeDividendTheme { AssetManagementScreen(vm) } }
+        compose.onNodeWithTag("asset_management_list").performScrollToKey("empty_holdings")
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText("保存済みの保有銘柄を読み込めません").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("保存済みの保有銘柄を読み込めません").assertIsDisplayed()
+        compose.onNodeWithTag("asset_first_use").assertDoesNotExist()
+        compose.onNodeWithText("保有銘柄は未登録です").assertDoesNotExist()
+        compose.onNodeWithTag("first_use_guide").assertDoesNotExist()
+        assertEquals(damaged, prefs.getString("holdings", null))
+        assertArrayEquals(before, snapshot.readBytes())
+    }
+
     @Test fun filteredPortfolioDoesNotShowFirstUseAndClearingFiltersRetainsHoldings() {
         val vm = model()
         val before = vm.holdings.value.map { it.id to it.shares }
