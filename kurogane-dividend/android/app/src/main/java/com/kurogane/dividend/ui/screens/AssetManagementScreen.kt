@@ -259,7 +259,7 @@ fun AssetManagementScreen(
             onDismissRequest = { holdingToConfirmDeletion = null; revealedHoldingId = null },
             title = { Text("保有銘柄を削除しますか？", color = OnSurface, fontWeight = FontWeight.Bold) },
             text = { Text("${expected.name}（${expected.code}）を保有銘柄から削除します。", color = OnSurfaceVariant) },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { TextButton(modifier = Modifier.testTag("confirm_holding_deletion"), onClick = {
                 holdingToConfirmDeletion = null
                 deleteHolding(expected)
             }) { Text("削除", color = ErrorRed, fontWeight = FontWeight.Bold) } },

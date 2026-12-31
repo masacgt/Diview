@@ -100,7 +100,7 @@ class DeletionUndoDeviceTest {
         assertTrue(vm.pendingDeletionUndo.value.isEmpty())
         assertEquals(original, vm.holdings.value.single { it.code == original.code })
         openDelete()
-        compose.onNode(hasText("削除") and hasClickAction() and !hasAnyAncestor(card)).performClick()
+        compose.onNodeWithTag("confirm_holding_deletion").performClick()
         assertTrue(vm.holdings.value.none { it.code == original.code })
         assertEquals(listOf(override), vm.dividendHistoryOverrides.value.getValue(original.code))
         undoAcrossRoute(route, vm)
