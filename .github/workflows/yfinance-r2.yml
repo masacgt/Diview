@@ -82,6 +82,12 @@ jobs:
       session_date: ${{ steps.check.outputs.session_date }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/yfinance_r2/check_market_day.py
+            scripts/yfinance_r2/exchange_session_calendar.py
+            scripts/yfinance_r2/requirements.txt
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -107,6 +113,11 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/yfinance_r2/
+            data/irbank/cloudflare/src/financial_unit_contract.json
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
