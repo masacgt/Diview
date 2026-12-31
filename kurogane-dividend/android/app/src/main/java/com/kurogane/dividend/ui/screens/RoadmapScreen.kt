@@ -959,6 +959,7 @@ fun RoadmapScreen(viewModel: DividendViewModel, scrollToTopRequest: Int = 0) {
         RoadmapGrowthSimulatorSheet(
             currentAssets = holdings.sumOf { it.totalValuation },
             currentCost = holdings.sumOf { it.totalCost },
+            hasUnverifiedAcquisitionFx = holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx),
             monthlyContribution = simulatorMonthlyContribution,
             dividendYield = simulatorDividendYield,
             onMonthlyContributionChange = viewModel::setGrowthSimulatorMonthlyContribution,
@@ -988,6 +989,7 @@ fun RoadmapScreen(viewModel: DividendViewModel, scrollToTopRequest: Int = 0) {
 private fun RoadmapGrowthSimulatorSheet(
     currentAssets: Double,
     currentCost: Double,
+    hasUnverifiedAcquisitionFx: Boolean,
     monthlyContribution: Long,
     dividendYield: Double,
     onMonthlyContributionChange: (Long) -> Unit,
@@ -1097,6 +1099,9 @@ private fun RoadmapGrowthSimulatorSheet(
                     }
                 }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = stringResource(R.string.close)) }
+            }
+            if (hasUnverifiedAcquisitionFx) {
+                Text(com.kurogane.dividend.model.HoldingFxGain.COST_REFERENCE_NOTE, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("複利シミュレーション結果", modifier = Modifier.weight(1f), color = OnSurfaceVariant, fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold)

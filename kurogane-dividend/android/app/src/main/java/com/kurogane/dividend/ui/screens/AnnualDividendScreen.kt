@@ -360,6 +360,9 @@ fun AnnualDividendScreen(
                                     maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1,
                                     softWrap = false
                                 )
+                                if (holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
+                                    Text("米国株分は現在の為替で取得額を換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                }
                             }
 
                             Column(

@@ -297,6 +297,10 @@ internal fun AssetTrackingSection(
             }
         }
 
+        if (holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
+            Text("取得総額・取得利回りの米国株分は現在の為替換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+        }
+
         if (selectedPeriod == "5y") {
         // C. Double Bar Grouped Chart Card
         Card(

@@ -425,6 +425,9 @@ fun AssetManagementScreen(
                             fontWeight = FontWeight.Medium,
                             color = SoftGray
                         )
+                        if (holdingsSnapshot.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
+                            Text(com.kurogane.dividend.model.HoldingFxGain.PORTFOLIO_REFERENCE_NOTE, fontSize = AppTextSize.dense, color = OnSurfaceVariant)
+                        }
                         if (summary.hasMissingValuation) {
                             Text("価格または為替が未取得の銘柄があります", fontSize = AppTextSize.dense, color = OnSurfaceVariant)
                         }
@@ -994,6 +997,9 @@ fun AssetManagementScreen(
                                         fontSize = AppTextSize.dense,
                                         fontFamily = AppNumericFontFamily
                                     )
+                                    if (com.kurogane.dividend.model.HoldingFxGain.needsAcquisitionFx(holding)) {
+                                        Text(com.kurogane.dividend.model.HoldingFxGain.HOLDING_REFERENCE_NOTE, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                    }
                                 }
                             }
 
