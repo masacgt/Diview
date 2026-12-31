@@ -1263,7 +1263,11 @@ def save_monthly_prices(
         object_key("archive", "prices", "monthly", safe) + "/",
         object_key("securities", safe, "prices", "monthly") + "/",
     )
-    existing_keys = list_object_keys(client, bucket, monthly_prefixes)
+    # The rolling reference-only update never enumerates or removes older
+    # partitions. Its complete set of candidate keys is known from the
+    # date range below; read those keys directly instead of issuing two
+    # Class A prefix LISTs. Full archive rebuilds still discover expired keys.
+    existing_keys = set() if reference_only else list_object_keys(client, bucket, monthly_prefixes)
     # Keep the eight December closes plus the recent twelve completed months.
     # Only exact daily-verified non-December points are eligible.
     recent_month_sessions = {day.strftime("%Y-%m"): day.isoformat() for day in completed_month_sessions(as_of)}
@@ -1273,15 +1277,18 @@ def save_monthly_prices(
     for year in range(first_partition, as_of.year + 1):
         hot_key = object_key("securities", safe, "prices", "monthly", f"{year}.json")
         archive_key = object_key("archive", "prices", "monthly", safe, f"{year}.json")
-        for key in (hot_key, archive_key):
-            if key not in existing_keys:
-                cache_object(client, bucket, key, None)
+        if not reference_only:
+            for key in (hot_key, archive_key):
+                if key not in existing_keys:
+                    cache_object(client, bucket, key, None)
         points: list[dict[str, Any]] = []
         previous_documents: dict[str, dict[str, Any] | None] = {}
         for key in (archive_key, hot_key):
-            if key not in existing_keys:
+            if not reference_only and key not in existing_keys:
                 continue
             document = read_json(client, bucket, key)
+            if reference_only and document is not None:
+                existing_keys.add(key)
             previous_documents[key] = document
             if document:
                 points.extend(row for row in document.get("points", []) if isinstance(row, dict))

@@ -956,7 +956,8 @@ class R2MetricsTests(TestCase):
                 self.get_count += 1
                 key = kwargs["Key"]
                 if key not in self.objects:
-                    raise KeyError(key)
+                    from botocore.exceptions import ClientError
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
                 return {"Body": Body(self.objects[key])}
 
             def put_object(self, **kwargs):
@@ -1011,6 +1012,30 @@ class R2MetricsTests(TestCase):
         with sync.r2_document_cache_scope():
             sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1))
         self.assertEqual(client.put_count, 2)
+
+        # Reference-only knows the exact bounded partitions (2025-2027).
+        # It never discovers/prunes older archive partitions, but full
+        # archive operations retain the existing LIST path above.
+        old_archive = sync.object_key("archive", "prices", "monthly", safe, "2024.json")
+        client.objects[old_archive] = b'{"points":[]}'
+        before = dict(client.objects)
+        counts = client.list_count, client.get_count, client.put_count, client.delete_count
+        with sync.r2_document_cache_scope():
+            sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1),
+                                     reference_only=True)
+        self.assertEqual(client.list_count - counts[0], 0)
+        self.assertEqual(client.get_count - counts[1], 6)
+        self.assertEqual(client.put_count - counts[2], 0)
+        self.assertEqual(client.delete_count - counts[3], 0)
+        self.assertEqual(client.objects, before)
+
+        # Errors other than missing keys must not be treated as absent data.
+        from botocore.exceptions import ClientError
+        with patch.object(client, "get_object", side_effect=ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")):
+            with sync.r2_document_cache_scope(), self.assertRaises(ClientError):
+                sync.save_monthly_prices(client, "bucket", "7203.T", [], as_of=date(2027, 2, 1),
+                                         reference_only=True)
+        self.assertEqual(client.objects, before)
 
 
 class EventPartitionPersistenceTests(TestCase):
