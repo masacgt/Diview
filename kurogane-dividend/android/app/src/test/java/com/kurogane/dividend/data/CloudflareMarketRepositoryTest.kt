@@ -525,11 +525,28 @@ class CloudflareMarketRepositoryTest {
         val run = "$day-daa434e899b0493a9fdf346067419041"
         fun payload(code: String) = """{"run_id":"$run","market_data_date":"$day","complete":true,"items":[{"code":"$code","price":1200,"quote_date":"$day"}]}"""
         val urls = mutableListOf<String>()
-        val repo = repository(mutableListOf(Connection(405, ""), Connection(200, payload("1000")),
-            Connection(200, payload("1010"))), urls)
+        val rejectedPost = Connection(405, "")
+        val firstFallback = Connection(200, payload("1000"))
+        val pinnedFallback = Connection(200, payload("1010"))
+        val repo = repository(mutableListOf(rejectedPost, firstFallback, pinnedFallback), urls)
         val snapshot = repo.fetchTargetedPriceSnapshot((1000..1010).map(Int::toString), java.time.LocalDate.parse(day))
         assertEquals(setOf("1000", "1010"), snapshot.quotes.keys)
         assertEquals(run, snapshot.generation)
+        assertEquals("POST", rejectedPost.requestMethod)
+        assertEquals("application/json; charset=utf-8", rejectedPost.getRequestProperty("Content-Type"))
+        for (connection in listOf(firstFallback, pinnedFallback)) {
+            assertEquals("GET", connection.requestMethod)
+            assertFalse(connection.useCaches)
+            assertEquals("no-cache, no-store", connection.getRequestProperty("Cache-Control"))
+            assertEquals("no-cache", connection.getRequestProperty("Pragma"))
+        }
+        for (connection in listOf(rejectedPost, firstFallback, pinnedFallback)) {
+            assertEquals(8_000, connection.connectTimeout)
+            assertEquals(12_000, connection.readTimeout)
+            assertEquals("application/json", connection.getRequestProperty("Accept"))
+            assertFalse(connection.instanceFollowRedirects)
+            assertTrue(connection.disconnected)
+        }
         assertEquals(3, urls.size)
         assertTrue(urls[0].endsWith("/notification-prices"))
         assertTrue(urls[1].contains("/live-quotes?codes=1000"))
