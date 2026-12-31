@@ -80,10 +80,12 @@ internal fun AssetTrackingSection(
         }
     }
     val priceMap = annualPrices.associate { it.code to it.prices.associateBy { price -> price.month } }
+    val unverifiedPriceMonths = annualPrices.associate { it.code to it.unverifiedMonths }
     val domesticCost = domesticHoldings.sumOf { it.totalCost }
     val costs = List(5) { domesticCost }
     fun priceForMonth(code: String, month: String): CloudflareMonthlyPrice? =
-        priceMap[normalizedCode(code)]?.let { prices ->
+        if (month in unverifiedPriceMonths[normalizedCode(code)].orEmpty()) null
+        else priceMap[normalizedCode(code)]?.let { prices ->
             prices[month] ?: prices[YearMonth.parse(month).minusMonths(1).toString()]
         }
     val assets = yearMonths.map { month ->
@@ -93,7 +95,8 @@ internal fun AssetTrackingSection(
     val usedPreviousMonth = yearMonths.any { month ->
         domesticHoldings.any { holding ->
             val prices = priceMap[normalizedCode(holding.code)]
-            prices?.get(month) == null && prices?.get(YearMonth.parse(month).minusMonths(1).toString()) != null
+            month !in unverifiedPriceMonths[normalizedCode(holding.code)].orEmpty() &&
+                prices?.get(month) == null && prices?.get(YearMonth.parse(month).minusMonths(1).toString()) != null
         }
     }
     val gains = assets.map { it - domesticCost }
@@ -682,6 +685,7 @@ private fun AssetTrackingTwelveMonthSection(
     }
     val monthKeys = remember(months) { listOf(months.first().minusMonths(1).toString()) + months.map { it.toString() } }
     var monthlyPriceHistory by remember(targetCodes, monthKeys) { mutableStateOf<Map<String, Map<String, CloudflareMonthlyPrice>>>(emptyMap()) }
+    var monthlyUnverifiedPrices by remember(targetCodes, monthKeys) { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
     var isHistoryLoading by remember(targetCodes, monthKeys) { mutableStateOf(false) }
     var historyLoadFailed by remember(targetCodes, monthKeys) { mutableStateOf(false) }
     LaunchedEffect(targetCodes, monthKeys) {
@@ -691,23 +695,26 @@ private fun AssetTrackingTwelveMonthSection(
         com.kurogane.dividend.data.runCatchingCancellable { loadMonthlyPriceHistory(targetCodes, monthKeys) }
             .onSuccess { series ->
                 monthlyPriceHistory = series.associate { row -> row.code to row.prices.associateBy { it.month } }
+                monthlyUnverifiedPrices = series.associate { row -> row.code to row.unverifiedMonths }
             }
             .onFailure {
                 monthlyPriceHistory = emptyMap()
+                monthlyUnverifiedPrices = emptyMap()
                 historyLoadFailed = true
             }
         isHistoryLoading = false
     }
     val currentCost = targetHoldings.sumOf { it.totalCost }
     var usedPreviousMonth = false
-    val monthlySnapshots = remember(targetHoldings, months, monthlyPriceHistory) {
+    val monthlySnapshots = remember(targetHoldings, months, monthlyPriceHistory, monthlyUnverifiedPrices) {
         months.map { month ->
             val prices = targetHoldings.mapNotNull { holding ->
                 val code = holding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
                     if (it.length == 5 && it.endsWith('0')) it.dropLast(1) else it
                 }
                 val series = monthlyPriceHistory[code]
-                val price = series?.get(month.toString()) ?: series?.get(month.minusMonths(1).toString())
+                val price = if (month.toString() in monthlyUnverifiedPrices[code].orEmpty()) null
+                    else series?.get(month.toString()) ?: series?.get(month.minusMonths(1).toString())
                 price?.let { holding to it.close }
             }
             val value = if (targetHoldings.isNotEmpty() && prices.size == targetHoldings.size) {
@@ -727,7 +734,8 @@ private fun AssetTrackingTwelveMonthSection(
             val code = holding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
                 if (it.length == 5 && it.endsWith('0')) it.dropLast(1) else it
             }
-            monthlyPriceHistory[code]?.get(month.toString()) == null &&
+            month.toString() !in monthlyUnverifiedPrices[code].orEmpty() &&
+                monthlyPriceHistory[code]?.get(month.toString()) == null &&
                 monthlyPriceHistory[code]?.get(month.minusMonths(1).toString()) != null
         }
     }

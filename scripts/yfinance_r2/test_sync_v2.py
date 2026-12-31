@@ -1406,7 +1406,7 @@ class SyncPolicyTests(TestCase):
         frame = pd.DataFrame({"Close": [129.0, 130.0, 131.0]},
                              index=pd.DatetimeIndex(["2026-12-29", "2026-12-30", "2027-01-04"], tz="Asia/Tokyo"))
         point = sync.verified_year_end_point(ticker, frame, target)
-        self.assertEqual(point, {"month": "2026-12", "date": "2026-12-30", "close": 130.0})
+        self.assertEqual(point, {"month": "2026-12", "date": "2026-12-30", "close": 130.0, "verification_status": "verified"})
         ticker.history.assert_not_called()
 
     def test_final_session_retry_reuses_available_exact_current_price(self):
@@ -1667,12 +1667,12 @@ class OfflineFinancialSyncTests(TestCase):
             self.assertEqual(unresolved["year_end_price_target_session"], "2026-12-30")
             self.assertIsNone(unresolved["year_end_price_verified_session"])
             self.assertEqual(store.documents[prefix + "/current.json"]["field_status"]["monthly_prices"], "stale")
-            self.assertEqual(store.documents[hot]["points"], [wrongly_labeled])
+            self.assertEqual(store.documents[hot]["points"], [{**wrongly_labeled, "verification_status": "unverified"}])
             ticker.history.assert_not_called()
             # Alternate timeline: recover on the first eligible January session,
             # replacing a pre-fix wrongly labeled point only with verified data.
             store.documents = missing_snapshot
-            store.documents[hot] = {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [wrongly_labeled]}
+            store.documents[hot] = {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [{**wrongly_labeled, "verification_status": "unverified"}]}
             ticker.history.reset_mock()
             sync.collect_symbol(store, "b", "7203", "7203.T", date(2027, 1, 4), prior_sync_document=first)
             ticker.history.assert_not_called()
@@ -1680,7 +1680,15 @@ class OfflineFinancialSyncTests(TestCase):
         self.assertEqual(final["year_end_price_verified_session"], "2026-12-30")
         self.assertEqual(final["year_end_price_status"], "verified")
         self.assertEqual(store.documents[archive]["points"], [old_point])
-        self.assertEqual(store.documents[hot]["points"], [{"month": "2026-12", "date": "2026-12-30", "close": 130.0, "currency": "JPY"}])
+        self.assertEqual(store.documents[hot]["points"], [{"month": "2026-12", "date": "2026-12-30", "close": 130.0, "currency": "JPY", "verification_status": "verified"}])
+
+    def test_archive_rebuild_cannot_replace_quarantined_evidence_with_unverified_monthly_candle(self):
+        hot = sync.object_key("securities", "7203.T", "prices", "monthly", "2026.json")
+        retained = {"month": "2026-12", "date": "2026-12-30", "close": 124, "verification_status": "unverified"}
+        store = self.Store({hot: {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [retained]}})
+        with patch.object(sync, "read_json", side_effect=store.read), patch.object(sync, "put_json_if_changed", side_effect=store.write):
+            sync.save_monthly_prices(store, "b", "7203.T", [{"month": "2026-12", "date": "2026-12-30", "close": 129}], as_of=date(2027, 1, 14))
+        self.assertEqual(store.documents[hot]["points"], [retained])
 
     def test_compact_statement_keys_and_unsupported_valuation(self):
         ticker = self.ticker()

@@ -28,6 +28,7 @@ import com.kurogane.dividend.data.CloudflareStockAnalysis
 import com.kurogane.dividend.data.CloudflareSearchHit
 import com.kurogane.dividend.data.CloudflareSearchQuote
 import com.kurogane.dividend.data.CloudflareMonthlyPriceSeries
+import com.kurogane.dividend.data.mergeMonthlyPriceCache
 import com.kurogane.dividend.data.CloudflareDataRetrieval
 import com.kurogane.dividend.data.CloudflareCompanyInfoRetrieval
 import com.kurogane.dividend.data.CloudflareDividendHistoryRetrieval
@@ -1912,10 +1913,10 @@ class DividendViewModel @JvmOverloads constructor(
     fun cachedMonthlyPriceHistory(codes: List<String>, months: List<String>): List<CloudflareMonthlyPriceSeries> {
         val requestedMonths = months.toSet()
         return codes.distinct().mapNotNull { code ->
-            readCachedMonthlyPrices(code).values
-                .filter { it.month in requestedMonths }
-                .takeIf { it.isNotEmpty() }
-                ?.let { prices -> CloudflareMonthlyPriceSeries(code, prices.sortedBy { it.month }) }
+            val unverified = readUnverifiedMonthlyPrices(code).intersect(requestedMonths)
+            val prices = readCachedMonthlyPrices(code).values.filter { it.month in requestedMonths && it.month !in unverified }
+            if (prices.isEmpty() && unverified.isEmpty()) null
+            else CloudflareMonthlyPriceSeries(code, prices.sortedBy { it.month }, unverified)
         }
     }
 
@@ -2005,9 +2006,7 @@ class DividendViewModel @JvmOverloads constructor(
                     attemptEditor.apply()
                     try {
                         marketRepository.fetchMonthlyPriceHistory(codesForBatch, monthsForBatch).forEach { series ->
-                            val merged = readCachedMonthlyPrices(series.code).toMutableMap()
-                            series.prices.forEach { price -> merged[price.month] = price }
-                            if (merged.isNotEmpty()) saveCachedMonthlyPrices(series.code, merged)
+                            saveCachedMonthlyPrices(series.code, series.prices.associateBy { it.month }, series.unverifiedMonths)
                         }
                         codesForBatch.forEach { code -> monthBatch.filter { it in missingByCode[code].orEmpty() }.forEach { month ->
                             recordFetchOutcome("monthly_price_fetch_attempt_at_${code}_$month", false)
@@ -2036,15 +2035,22 @@ class DividendViewModel @JvmOverloads constructor(
         }.associateBy { it.month }
     }.getOrDefault(emptyMap())
 
-    private fun saveCachedMonthlyPrices(code: String, prices: Map<String, com.kurogane.dividend.data.CloudflareMonthlyPrice>) {
-        val merged = readCachedMonthlyPrices(code).toMutableMap().apply { putAll(prices) }
+    private fun saveCachedMonthlyPrices(code: String, prices: Map<String, com.kurogane.dividend.data.CloudflareMonthlyPrice>,
+                                        unverifiedMonths: Set<String> = emptySet()) {
         val current = readCachedMonthlyPrices(code)
-        if (merged == current) return
+        val priorUnverified = readUnverifiedMonthlyPrices(code)
+        val unverified = (priorUnverified - prices.keys) + unverifiedMonths
+        val merged = mergeMonthlyPriceCache(current, prices, unverified)
+        if (merged == current && unverified == priorUnverified) return
         val rows = JSONArray().apply {
             merged.values.sortedBy { it.month }.forEach { put(JSONObject().put("month", it.month).put("date", it.date).put("close", it.close)) }
         }
-        marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString()).apply()
+        marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString())
+            .putStringSet("monthly_prices_unverified_v2_$code", unverified).apply()
     }
+
+    private fun readUnverifiedMonthlyPrices(code: String): Set<String> =
+        marketPreferences.getStringSet("monthly_prices_unverified_v2_$code", emptySet()).orEmpty().toSet()
 
     private suspend fun refreshMarketPricesIfDue(onStartup: Boolean = false, pricesOnly: Boolean = false) =
         marketCatalogRefreshGate.withLock { refreshMarketPricesWhileLocked(onStartup, pricesOnly) }

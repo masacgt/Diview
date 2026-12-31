@@ -251,8 +251,19 @@ data class CloudflareMonthlyPrice(
 
 data class CloudflareMonthlyPriceSeries(
     val code: String,
-    val prices: List<CloudflareMonthlyPrice>
+    val prices: List<CloudflareMonthlyPrice>,
+    val unverifiedMonths: Set<String> = emptySet()
 )
+
+/** Explicit server invalidation is distinct from an omitted/not-yet-collected month. */
+internal fun mergeMonthlyPriceCache(
+    current: Map<String, CloudflareMonthlyPrice>,
+    incoming: Map<String, CloudflareMonthlyPrice>,
+    unverifiedMonths: Set<String>
+): Map<String, CloudflareMonthlyPrice> = current.toMutableMap().apply {
+    putAll(incoming)
+    unverifiedMonths.forEach { remove(it) }
+}
 
 data class CloudflareShareSplitEvent(
     val date: LocalDate,
@@ -860,17 +871,23 @@ class CloudflareMarketRepository(
             val code = row.optString("code").trim().uppercase(java.util.Locale.ROOT).removeSuffix(".T")
             if (code !in normalizedCodes) return@mapNotNull null
             val prices = row.optJSONArray("prices") ?: return@mapNotNull null
+            val unverifiedMonths = mutableSetOf<String>()
             val monthlyPrices = (0 until prices.length()).mapNotNull { priceIndex ->
                 val point = prices.optJSONObject(priceIndex) ?: return@mapNotNull null
                 val month = point.optString("month")
                 val date = point.optString("date")
+                if (month in monthKeys && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && date.startsWith("$month-") &&
+                    point.optString("verification_status") == "unverified") {
+                    unverifiedMonths.add(month)
+                    return@mapNotNull null
+                }
                 val close = point.numberOrNull("close") ?: return@mapNotNull null
                 if (month !in monthKeys || !date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) || close <= 0.0 || !close.isFinite()) {
                     return@mapNotNull null
                 }
                 CloudflareMonthlyPrice(month, date, close)
             }
-            CloudflareMonthlyPriceSeries(code, monthlyPrices)
+            CloudflareMonthlyPriceSeries(code, monthlyPrices.filterNot { it.month in unverifiedMonths }, unverifiedMonths)
         }
     }
 

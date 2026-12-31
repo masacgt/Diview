@@ -37,6 +37,7 @@ class AssetDataRefreshTest {
     private val requestUrls = CopyOnWriteArrayList<String>()
     private val notificationQuoteDate = TseTradingCalendar.latestCompletedSessionDate().toString()
     @Volatile private var monthlyFixture = false
+    @Volatile private var monthlyFixtureResponse: String? = null
     @Volatile private var offline = false
     @Volatile private var emptyFinancial = false
     @Volatile private var missingPrice = false
@@ -131,6 +132,7 @@ class AssetDataRefreshTest {
                         }
                         url.path.endsWith("dividend-months") ->
                             """{"as_of":"2026-10-25","items":[{"symbol":"7203.T","months":[6,12],"events":[]},{"symbol":"2914.T","months":[3,9],"events":[]}]}"""
+                        url.path.endsWith("monthly-price-history") && monthlyFixtureResponse != null -> monthlyFixtureResponse!!
                         url.path.endsWith("monthly-price-history") && monthlyFixture ->
                             """{"items":[{"code":"7203","prices":[{"month":"2024-12","date":"2024-12-30","close":2400},{"month":"2025-12","date":"2025-12-30","close":2800}]}]}"""
                         else -> """{"items":[]}"""
@@ -846,5 +848,30 @@ class AssetDataRefreshTest {
         assertTrue(monthlyRequests.last().endsWith("months=2025-12"))
         runBlocking { vm.loadMonthlyPriceHistory(listOf("7203"), listOf("2024-12", "2025-12")) }
         assertEquals(2, requestUrls.count { "monthly-price-history" in it })
+    }
+
+    @Test fun explicitUnverifiedMonthEvictsOnlyThatCachedQuoteAndVerifiedCorrectionRestoresIt() {
+        monthlyFixture = true
+        val vm = model()
+        val months = listOf("2024-12", "2025-12")
+        fun refresh(): CloudflareMonthlyPriceSeries {
+            val editor = prefs.edit()
+            months.forEach { month ->
+                editor.remove("monthly_price_fetch_attempt_at_7203_$month")
+                    .remove("monthly_price_fetch_attempt_jst_7203_$month")
+            }
+            editor.commit()
+            return runBlocking { vm.loadMonthlyPriceHistory(listOf("7203"), months) }.single()
+        }
+        assertEquals(months, refresh().prices.map { it.month })
+        monthlyFixtureResponse = """{"items":[{"code":"7203","prices":[]}]}"""
+        assertEquals(months, refresh().prices.map { it.month })
+        monthlyFixtureResponse = """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":null,"verification_status":"unverified"}]}]}"""
+        assertEquals(listOf("2024-12"), refresh().prices.map { it.month })
+        assertEquals(setOf("2025-12"), vm.cachedMonthlyPriceHistory(listOf("7203"), months).single().unverifiedMonths)
+        monthlyFixtureResponse = """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":2900,"verification_status":"verified"}]}]}"""
+        val corrected = refresh()
+        assertEquals(listOf(2400.0, 2900.0), corrected.prices.map { it.close })
+        assertTrue(corrected.unverifiedMonths.isEmpty())
     }
 }

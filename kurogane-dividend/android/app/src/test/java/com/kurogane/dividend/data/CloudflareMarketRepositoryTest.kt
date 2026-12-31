@@ -15,6 +15,33 @@ import java.net.SocketTimeoutException
 import java.net.URL
 
 class CloudflareMarketRepositoryTest {
+    @Test fun monthlyPriceUnverifiedMarkerClearsOnlyExplicitlyInvalidatedMonth() = runBlocking {
+        val prior = mapOf(
+            "2024-12" to CloudflareMonthlyPrice("2024-12", "2024-12-30", 100.0),
+            "2025-12" to CloudflareMonthlyPrice("2025-12", "2025-12-30", 124.0)
+        )
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(
+            Connection(200, """{"items":[{"code":"7203","prices":[]}]}"""),
+            Connection(200, """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":null,"verification_status":"unverified"}]}]}"""),
+            Connection(200, """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":130,"verification_status":"verified"}]}]}""")
+        ), urls)
+        val requested = listOf("2024-12", "2025-12")
+        val empty = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertEquals(prior, mergeMonthlyPriceCache(prior, empty.prices.associateBy { it.month }, empty.unverifiedMonths))
+
+        val invalid = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertTrue(invalid.prices.isEmpty())
+        assertEquals(setOf("2025-12"), invalid.unverifiedMonths)
+        val removed = mergeMonthlyPriceCache(prior, invalid.prices.associateBy { it.month }, invalid.unverifiedMonths)
+        assertEquals(setOf("2024-12"), removed.keys)
+
+        val corrected = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertTrue(corrected.unverifiedMonths.isEmpty())
+        assertEquals(130.0, mergeMonthlyPriceCache(removed, corrected.prices.associateBy { it.month }, corrected.unverifiedMonths)["2025-12"]!!.close, 0.0)
+        assertEquals(3, urls.size)
+    }
+
     @Test fun searchQuoteCacheExpiresAndPreservesDividendStatus() {
         var now = 0L
         val cache = SearchQuoteCache(nowMillis = { now }, maxEntries = 2)

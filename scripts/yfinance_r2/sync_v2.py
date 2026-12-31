@@ -1441,7 +1441,8 @@ def verified_year_end_point(ticker: Any, frame: Any, target: date, *,
     """Use the daily chart/current close, or fetch only the exact missing session."""
     def exact_point(rows: list[dict[str, Any]]) -> dict[str, Any]:
         result = completed_close_for_session(rows, target)
-        return {"month": f"{target.year}-12", "date": target.isoformat(), "close": finite_number(result["close"])}
+        return {"month": f"{target.year}-12", "date": target.isoformat(), "close": finite_number(result["close"]),
+                "verification_status": "verified"}
 
     def frame_rows(chart: Any) -> list[dict[str, Any]]:
         if chart is None or getattr(chart, "empty", True):
@@ -1460,6 +1461,29 @@ def verified_year_end_point(ticker: Any, frame: Any, target: date, *,
             raise_errors=True,
         )
         return exact_point(frame_rows(chart))
+
+
+def quarantine_unverified_year_end(client: Any, bucket: str, symbol: str, target: date) -> bool:
+    """Retain old evidence, but tell readers that no authoritative close exists."""
+    safe = safe_symbol(symbol)
+    month = f"{target.year}-12"
+    keys = (object_key("archive", "prices", "monthly", safe, f"{target.year}.json"),
+            object_key("securities", safe, "prices", "monthly", f"{target.year}.json"))
+    found = False
+    for key in keys:
+        document = read_json(client, bucket, key)
+        if not isinstance(document, dict) or not isinstance(document.get("points"), list):
+            continue
+        found |= any(isinstance(point, dict) and point.get("month") == month for point in document["points"])
+        points = [({**point, "verification_status": "unverified"}
+                   if isinstance(point, dict) and point.get("month") == month
+                   and not (point.get("verification_status") == "verified"
+                            and point.get("date") == target.isoformat()
+                            and (finite_number(point.get("close")) or 0) > 0) else point)
+                  for point in document["points"]]
+        if points != document["points"]:
+            put_json_if_changed(client, bucket, key, {**document, "points": points})
+    return found
 
 
 def completed_close_for_session(daily: list[dict[str, Any]], session_date: date) -> dict[str, Any]:
@@ -1667,7 +1691,18 @@ def save_monthly_prices(
         points.extend(point for point in fresh if point["month"].startswith(f"{year}-"))
         if not points:
             continue
-        unique = {str(item.get("month")): item for item in points if item.get("month")}
+        unique: dict[str, dict[str, Any]] = {}
+        for item in points:
+            month = str(item.get("month") or "")
+            if not month:
+                continue
+            previous = unique.get(month)
+            # An ordinary historical monthly candle cannot clear an explicit
+            # exact-session rejection, even if its timestamp was normalized.
+            if (previous and previous.get("verification_status") == "unverified"
+                    and item.get("verification_status") != "verified"):
+                continue
+            unique[month] = item
         merged = sorted(unique.values(), key=lambda item: item["month"])
         hot: list[dict[str, Any]] = []
         archived: list[dict[str, Any]] = []
@@ -2966,6 +3001,7 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     year_end_verified = prior_sync.get("year_end_price_verified_session")
     year_end_attempted = prior_sync.get("year_end_price_last_attempt_session")
     year_end_status = prior_sync.get("year_end_price_status")
+    year_end_quarantined = prior_sync.get("year_end_price_quarantined_session")
     year_end_due = year_end_repair_due(prior_sync, as_of, target)
     monthly = []
     archive_failed = False
@@ -3001,7 +3037,12 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             if not archive_failed:
                 monthly_status = "stale"
             print(f"Year-end close unavailable for {symbol} {target}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
-    if year_end_verified != expected_year_end.isoformat():
+    tracked_target = (target is not None or as_of.month == 1
+                      or (prior_sync.get("year_end_price_target_session") == expected_year_end.isoformat()
+                          and year_end_status in ("missing", "unresolved"))
+                      or ((last_success := date_value(prior_sync.get("last_success_session_date"))) is not None
+                          and last_success < expected_year_end <= as_of))
+    if year_end_verified != expected_year_end.isoformat() and tracked_target:
         if target is None:
             # The bounded recovery interval elapsed (or was missed entirely).
             # Preserve historical rows, but do not assert exact-day verification.
@@ -3378,6 +3419,13 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
 
     if update_monthly_now or legacy_monthly_migration_pending:
         save_monthly_prices(client, bucket, symbol, monthly, as_of=as_of)
+    if (tracked_target and year_end_verified != expected_year_end.isoformat()
+            and year_end_status in ("missing", "unresolved")
+            and (year_end_quarantined != expected_year_end.isoformat() or update_monthly_now
+                 or legacy_monthly_migration_pending)):
+        found_retained_point = quarantine_unverified_year_end(client, bucket, symbol, expected_year_end)
+        if found_retained_point or target is None:
+            year_end_quarantined = expected_year_end.isoformat()
     valuation_by_period = {str(row.get("period_end", ""))[:10]: row for row in valuation}
     for row in statements:
         period_end = str(row.get("period_end", ""))[:10]
@@ -3426,6 +3474,7 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
         "year_end_price_verified_session": year_end_verified,
         "year_end_price_last_attempt_session": year_end_attempted,
         "year_end_price_target_session": expected_year_end.isoformat(),
+        "year_end_price_quarantined_session": year_end_quarantined,
         "year_end_price_status": year_end_status,
         "legacy_monthly_migrated": bool(prior_sync.get("legacy_monthly_migrated")) or legacy_monthly_migration_pending,
         "full_history_initialized": bool(prior_sync.get("full_history_initialized")) or full_history_refreshed,

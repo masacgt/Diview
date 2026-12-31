@@ -1662,10 +1662,20 @@ async function readV2MonthlyPrices(env, code, months) {
     readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/prices/monthly/${year}.json`),
   ]));
   if (documents.every(document => !document)) return null;
-  const points = new Map(documents.flatMap(document => Array.isArray(document?.points) ? document.points : [])
-    .map(point => [String(point.month || ''), point]));
-  return months.map(month => points.get(month)).filter(point => point && finiteNumber(point.close) > 0)
-    .map(point => ({ month: point.month, date: point.date, close: point.close }));
+  const points = new Map();
+  for (const point of documents.flatMap(document => Array.isArray(document?.points) ? document.points : [])) {
+    if (!point || typeof point !== 'object') continue;
+    const month = String(point.month || '');
+    const previous = points.get(month);
+    if (previous?.verification_status === 'unverified' && point.verification_status !== 'verified') continue;
+    points.set(month, point);
+  }
+  return months.map(month => points.get(month))
+    .filter(point => point && (point.verification_status === 'unverified' || finiteNumber(point.close) > 0))
+    .map(point => point.verification_status === 'unverified'
+      ? { month: point.month, date: point.date, close: null, verification_status: 'unverified' }
+      : { month: point.month, date: point.date, close: point.close,
+          ...(point.verification_status === 'verified' ? { verification_status: 'verified' } : {}) });
 }
 
 const LIVE_QUOTE_RUN_PREFIX = 'market/yfinance/live_quote_runs/';
