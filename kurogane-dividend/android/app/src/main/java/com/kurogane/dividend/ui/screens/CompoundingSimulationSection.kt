@@ -43,6 +43,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
 
+@Suppress("UNUSED_PARAMETER") // Keep callers compatible; the historical estimate now uses its own eligible scope.
 @Composable
 internal fun CompoundingSimulationSection(
     viewModel: DividendViewModel,
@@ -59,13 +60,10 @@ internal fun CompoundingSimulationSection(
     LaunchedEffect(holdings.map { it.code }) { viewModel.refreshAnalysisFinancialDataIfDue() }
     val currentYear by viewModel.financialCalendarYear.collectAsStateWithLifecycle()
     val comparisonYears = remember(holdings, financialData, taxRateMode, currentYear) {
-        com.kurogane.dividend.model.DividendHistory.calculate(holdings, financialData, (currentYear - 5)..currentYear, taxRateMode)
+        com.kurogane.dividend.model.DividendHistory.calculate(holdings, financialData, (currentYear - 5) until currentYear, taxRateMode) +
+            com.kurogane.dividend.model.DividendHistory.currentEstimate(holdings, currentYear, taxRateMode)
     }
-    val years = remember(comparisonYears, totalAnnualDiv, currentYear) {
-        comparisonYears.drop(1).map { year ->
-            if (year.year == currentYear) year.copy(amount = totalAnnualDiv, pending = 0) else year
-        }
-    }
+    val years = remember(comparisonYears) { comparisonYears.drop(1) }
     var annualChartVisible by remember { mutableStateOf(false) }
     val annualBarsProgress = remember { Animatable(1f) }
     LaunchedEffect(isTabSelected) {
@@ -96,18 +94,13 @@ internal fun CompoundingSimulationSection(
         }
     }
     var selectedYearIndex by remember { mutableIntStateOf(4) }
-    val knownYears = years.filter { it.amount != null && it.pending == 0 }
-    val firstPoint = knownYears.firstOrNull()
-    val latestPoint = knownYears.lastOrNull()
-    val spanYears = if (firstPoint != null && latestPoint != null) latestPoint.year - firstPoint.year else 0
-    val increaseAmount = if (firstPoint != null && latestPoint != null) latestPoint.amount!! - firstPoint.amount!! else null
-    val increaseRate = if (firstPoint != null && latestPoint != null && firstPoint.amount!! > 0.0) {
-        (latestPoint.amount!! / firstPoint.amount!! - 1.0) * 100.0
-    } else null
-    val cagr = if (firstPoint != null && latestPoint != null && firstPoint.amount!! > 0.0 && spanYears > 0) {
-        (Math.pow(latestPoint.amount!! / firstPoint.amount!!, 1.0 / spanYears) - 1.0) * 100.0
-    } else null
-    val averageAnnualIncrease = if (increaseAmount != null && spanYears > 0) increaseAmount / spanYears else null
+    val trend = remember(years) { com.kurogane.dividend.model.DividendHistory.historicalTrend(years) }
+    val firstPoint = trend.first
+    val latestPoint = trend.last
+    val increaseAmount = trend.increaseAmount
+    val increaseRate = trend.increaseRate
+    val cagr = trend.cagr
+    val averageAnnualIncrease = trend.averageAnnualIncrease
     val maxValue = years.mapNotNull { it.amount }.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
     val selectedIndex = selectedYearIndex.coerceIn(years.indices)
     val selectedYear = years[selectedIndex]
@@ -157,6 +150,7 @@ internal fun CompoundingSimulationSection(
                 if (referenceHoldings.isNotEmpty()) {
                     Text("年間予想を確認できない銘柄は、直近の年間実績を参考に集計しています。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                 }
+                Text("国内株の現在の保有明細が対象。取得件数が不足した年や決算期参考の年は比較せず、過去年の増加率は実績のみで計算します。当年の前年差は見込との差です。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                 val restored = holdings.filter { h -> financialData[h.code]?.fiscalHistoryReferences?.keys?.any { it in currentYear-4 until currentYear } == true }
                 if (restored.isNotEmpty()) {
                     val codes = if (isPrivacyActive) "一部銘柄" else restored.map { it.code }.distinct().joinToString("、")
@@ -262,10 +256,18 @@ internal fun CompoundingSimulationSection(
                             Text(point.year.toString(), color = if (index == selectedIndex) PrimaryEmerald else OnSurfaceVariant,
                                 fontSize = AppTextSize.dense, fontWeight = if (index == selectedIndex) FontWeight.Bold else FontWeight.Normal,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                            if (point.pending > 0 || point.amount == null) {
-                                Text(stringResource(if (point.pending > 0) R.string.dividend_history_pending else R.string.not_available),
-                                    fontSize = AppTextSize.caption, color = OnSurfaceVariant, maxLines = 1, softWrap = false)
+                            Text("${point.covered}/${point.expected}件", fontSize = AppTextSize.caption,
+                                color = OnSurfaceVariant, maxLines = 1, softWrap = false)
+                            val coverageLabel = when {
+                                point.pending > 0 -> stringResource(R.string.dividend_history_pending)
+                                point.amount == null -> stringResource(R.string.not_available)
+                                point.forecast -> if (point.completeCoverage) "見込" else "見込一部"
+                                !point.completeCoverage -> "一部"
+                                point.referenceCount > 0 -> "参考"
+                                else -> null
                             }
+                            if (coverageLabel != null) Text(coverageLabel, fontSize = AppTextSize.caption,
+                                color = OnSurfaceVariant, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -274,8 +276,7 @@ internal fun CompoundingSimulationSection(
                     Text(stringResource(R.string.annual_dividend_text_42), color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
                     AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         years.forEachIndexed { index, point ->
-                            val previousAmount = comparisonYears.getOrNull(index)?.takeIf { it.pending == 0 }?.amount
-                            val yearChange = if (point.pending == 0 && point.amount != null && previousAmount != null) point.amount - previousAmount else null
+                            val yearChange = com.kurogane.dividend.model.DividendHistory.yearChange(comparisonYears.getOrNull(index), point)
                             val isSelected = index == selectedIndex
                             Card(Modifier.weight(1f).clickable { selectedYearIndex = index }, shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = if (isSelected) SurfaceContainerHigh else BackgroundDark), border = BorderStroke(0.5.dp, BorderBlue)) {
                                 Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -311,8 +312,12 @@ internal fun CompoundingSimulationSection(
                                 color = OnSurfaceVariant,
                                 fontSize = AppTextSize.dense
                             )
-                            val amountLabel = if (selectedYear.pending > 0 && selectedYear.amount == null)
-                                stringResource(R.string.dividend_history_pending) else money(selectedYear.amount)
+                            val amountLabel = when {
+                                selectedYear.pending > 0 && selectedYear.amount == null -> stringResource(R.string.dividend_history_pending)
+                                selectedYear.amount != null && !selectedYear.completeCoverage -> "一部 ${money(selectedYear.amount)}"
+                                selectedYear.referenceCount > 0 -> "参考 ${money(selectedYear.amount)}"
+                                else -> money(selectedYear.amount)
+                            }
                             AnimatedContent(targetState = amountLabel,
                                 transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
                                 label = "Selected year dividend") { amount ->
@@ -321,18 +326,14 @@ internal fun CompoundingSimulationSection(
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = if (selectedYear.year == currentYear) {
-                                    stringResource(R.string.annual_dividend_text_86)
-                                } else {
-                                    stringResource(R.string.annual_dividend_text_48, selectedYear.covered, selectedYear.expected)
-                                },
+                                text = "取得 ${selectedYear.covered}/${selectedYear.expected}件",
                                 color = OnSurfaceVariant,
                                 fontSize = AppTextSize.dense
                             )
                             if (selectedYear.pending > 0) {
                                 Text(stringResource(R.string.dividend_history_pending), color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                             }
-                            Text(stringResource(R.string.annual_dividend_text_49 , money(selectedYear.amount?.div(12))), color = PrimaryEmerald, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
+                            Text(stringResource(R.string.annual_dividend_text_49 , money(selectedYear.amount?.takeIf { selectedYear.comparable }?.div(12))), color = PrimaryEmerald, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

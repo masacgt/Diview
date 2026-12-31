@@ -109,7 +109,7 @@
     <string name="annual_dividend_text_24">"ポートフォリオ診断"</string>
     <string name="annual_dividend_portfolio_info_content_description">ポートフォリオ診断の説明</string>
     <string name="annual_dividend_portfolio_info_title">診断について</string>
-    <string name="annual_dividend_portfolio_info_description">ポートフォリオ診断に記載されている内容は、一般的な情報です。すべての状況に当てはまるとは限らず、必ずしも正しいとは限りません。将来の運用成果を保証するものでもありません。投資判断はご自身で行ってください。</string>
+    <string name="annual_dividend_portfolio_info_description">評価額と年間配当の取得件数を確認し、評価項目に未取得がある場合は総合評価を保留します。ポートフォリオ診断に記載されている内容は、一般的な情報です。すべての状況に当てはまるとは限らず、必ずしも正しいとは限りません。将来の運用成果を保証するものでもありません。投資判断はご自身で行ってください。</string>
     <string name="annual_dividend_text_25">"分散スコア &amp; リスク評価"</string>
     <string name="annual_dividend_text_26">"未評価: %1$s"</string>
     <string name="annual_dividend_text_27">"増配・非減配の実績"</string>
@@ -117,7 +117,7 @@
     <string name="annual_dividend_text_29">"年間配当推移"</string>
     <string name="annual_dividend_text_30">"%1$s年〜%2$s年・現在株数で換算した参考推移"</string>
     <string name="annual_dividend_text_31">"5期"</string>
-    <string name="annual_dividend_text_32">"過年度は取得済みの国内株実績配当を現在の保有株数で換算し、最新年は国内株・米国株・投資信託を含む現在の年間配当見込みを表示します。最新年は予想額のため、過年度の実績とは集計対象・基準が異なります。実際の受取履歴ではありません。税引後は現在の口座区分を適用します。"</string>
+    <string name="annual_dividend_text_32">"過年度は取得済みの国内株実績配当を現在の保有株数で換算し、最新年も同じ国内株の年間配当見込みを表示します。取得件数が不足する年、集計待ちの年、決算期参考の年は正確な比較に用いません。過年度の増加率・年平均増配率には最新年の見込みを含めません。実際の受取履歴ではありません。税引後は現在の口座区分を適用します。米国株・投資信託を含む年間配当見込みは上部の年間配当額で確認できます。"</string>
     <string name="annual_dividend_text_34">"一部の履歴を更新できませんでした。取得済みの値を表示しています。"</string>
     <string name="annual_dividend_text_35">"年間配当増加額"</string>
     <string name="annual_dividend_text_36">"%1$s → %2$s・年額差"</string>

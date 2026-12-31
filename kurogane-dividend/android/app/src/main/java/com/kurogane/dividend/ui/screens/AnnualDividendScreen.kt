@@ -409,7 +409,10 @@ fun AnnualDividendScreen(
             if (page == 2) {
                 item {
                     if (hasMissingValuation) {
-                        Text("価格または為替が未取得の銘柄があるため、構成分析を表示できません。", color = OnSurfaceVariant)
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text("価格または為替が未取得の銘柄があるため、構成分析を表示できません。", color = OnSurfaceVariant)
+                            PortfolioDiagnosisCard(holdings)
+                        }
                     } else {
                         CompositionAnalysisSection(holdings = holdings, taxRateMode = taxRateMode, totalAssets = totalAssets, totalAnnualDiv = totalAnnualDiv, compositionThreshold = compositionThreshold, compositionOtherEnabled = compositionOtherEnabled, viewModel = viewModel, onNavigateToDetail = onNavigateToDetail)
                     }

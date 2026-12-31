@@ -21,6 +21,10 @@ data class PortfolioDiagnosisFinding(
     val combinationDigit: Int
 )
 
+data class PortfolioDataCoverage(val covered: Int, val expected: Int) {
+    val complete: Boolean get() = expected > 0 && covered == expected
+}
+
 data class PortfolioDiagnosis(
     val score: Int?,
     val grade: String,
@@ -31,9 +35,11 @@ data class PortfolioDiagnosis(
     val combinationIndex: Long?,
     val possibleCombinations: Long,
     val dividendGrowthLabel: String,
-    val dividendRiskLabel: String
+    val dividendRiskLabel: String,
+    val valuationCoverage: PortfolioDataCoverage = PortfolioDataCoverage(0, 0),
+    val dividendCoverage: PortfolioDataCoverage = PortfolioDataCoverage(0, 0)
 ) {
-    val complete: Boolean get() = missingLabels.isEmpty()
+    val complete: Boolean get() = missingLabels.isEmpty() && valuationCoverage.complete && dividendCoverage.complete
 
     companion object {
         const val TOTAL_COMBINATIONS: Long = 170_859_375L // 15^7
@@ -179,7 +185,8 @@ object PortfolioDiagnosisGenerator {
         )
     )
 
-    fun generate(holdings: List<Holding>): PortfolioDiagnosis {
+    fun generate(positions: List<Holding>): PortfolioDiagnosis {
+        val holdings = positions.filter { it.shares > 0 }
         if (holdings.isEmpty()) {
             return PortfolioDiagnosis(
                 score = null,
@@ -195,17 +202,23 @@ object PortfolioDiagnosisGenerator {
             )
         }
 
-        val totalValue = holdings.sumOf { it.totalValuation.coerceAtLeast(0.0) }
-        val dividendHoldings = holdings.filter { it.annualDividend > 0.0 }
-        val totalDividend = dividendHoldings.sumOf { it.annualDividend }
+        val knownValuations = holdings.filter { it.valuationJpy?.value?.let { amount -> amount.isFinite() && amount > 0.0 } == true }
+        val knownDividends = holdings.filter { it.hasKnownAnnualDividend && it.annualDividendJpy?.value?.let { amount -> amount.isFinite() && amount >= 0.0 } == true }
+        val valuationCoverage = PortfolioDataCoverage(knownValuations.size, holdings.size)
+        val dividendCoverage = PortfolioDataCoverage(knownDividends.size, holdings.size)
+        // Never express ratios of a partial valuation or dividend denominator
+        // as if the unpriced/unknown holdings were zero.
+        val totalValue = knownValuations.sumOf { it.valuationJpy!!.value }.takeIf { valuationCoverage.complete && it.isFinite() }
+        val dividendHoldings = knownDividends.filter { it.annualDividendJpy!!.value > 0.0 }
+        val totalDividend = dividendHoldings.sumOf { it.annualDividendJpy!!.value }.takeIf { dividendCoverage.complete && it.isFinite() }
 
         val values = mapOf(
             "largest_holding_weight" to percentageValue(
-                if (totalValue > 0) holdings.maxOf { it.totalValuation.coerceAtLeast(0.0) } / totalValue * 100 else null,
+                if (totalValue != null && totalValue > 0) holdings.maxOf { it.totalValuation.coerceAtLeast(0.0) } / totalValue * 100 else null,
                 holdings.maxByOrNull { it.totalValuation.coerceAtLeast(0.0) }?.name ?: "最大銘柄"
             ),
             "top_three_dividend_share" to percentageValue(
-                if (totalDividend > 0) dividendHoldings.sortedByDescending { it.annualDividend }.take(3).sumOf { it.annualDividend } / totalDividend * 100 else null,
+                if (totalDividend != null && totalDividend > 0) dividendHoldings.sortedByDescending { it.annualDividend }.take(3).sumOf { it.annualDividend } / totalDividend * 100 else null,
                 "上位3銘柄"
             ),
             "largest_sector_weight" to percentageValue(
@@ -217,7 +230,7 @@ object PortfolioDiagnosisGenerator {
                 holdings.groupBy(::marketGroup).maxByOrNull { (_, group) -> group.sumOf { it.totalValuation.coerceAtLeast(0.0) } }?.key ?: "市場区分"
             ),
             "healthy_payout_share" to percentageValue(
-                if (totalDividend > 0 && dividendHoldings.all { it.financialProfile?.payoutRatio?.isFinite() == true }) dividendHoldings.filter { it.financialProfile!!.payoutRatio <= HEALTHY_PAYOUT_RATIO_MAX }
+                if (totalDividend != null && totalDividend > 0 && dividendHoldings.all { it.financialProfile?.payoutRatio?.isFinite() == true }) dividendHoldings.filter { it.financialProfile!!.payoutRatio <= HEALTHY_PAYOUT_RATIO_MAX }
                     .sumOf { it.annualDividend } / totalDividend * 100 else null,
                 ""
             ),
@@ -256,7 +269,8 @@ object PortfolioDiagnosisGenerator {
 
         val evaluatedKeys = findings.mapTo(mutableSetOf()) { it.key }
         val missingLabels = rules.filterNot { it.key in evaluatedKeys }.map { it.label }
-        val score = if (findings.isEmpty()) null else {
+        val assessmentComplete = missingLabels.isEmpty() && valuationCoverage.complete && dividendCoverage.complete
+        val score = if (!assessmentComplete) null else {
             val scoreByKey = findings.associate { it.key to it.score }
             val activeWeight = rules.filter { it.key in scoreByKey }.sumOf { it.weight }
             if (activeWeight == 0) null else rules.sumOf { rule -> (scoreByKey[rule.key] ?: 0) * rule.weight } / activeWeight
@@ -286,17 +300,18 @@ object PortfolioDiagnosisGenerator {
             findings.filter { it.key in keys }.takeIf { it.isNotEmpty() }?.joinToString(" ") { it.text }
         }
         val weakest = findings.minByOrNull { it.score }
-        val recommendation = weakest?.let(::recommendationFor)
+        val recommendation = if (assessmentComplete) weakest?.let(::recommendationFor) else null
         val narrative = buildList {
             addAll(paragraphs)
             if (recommendation != null) add(recommendation)
+            if (!assessmentComplete) add("未取得の項目があるため総合評価は保留しています。確認できた項目のみ参考として表示します。")
             if (missingLabels.isNotEmpty()) add("${missingLabels.joinToString("・")}はデータを確認できず、今回の評価に含めていません。")
         }.joinToString("\n\n")
         val growthYears = values["weighted_dividend_history"]?.value
         val healthyShare = values["healthy_payout_share"]?.value
         val dividendGrowthLabel = growthYears?.let { "配当額加重平均 ${format(it, 1)}年" } ?: "評価対象なし"
         val dividendRiskLabel = when {
-            healthyShare == null -> "判定材料なし"
+            !dividendCoverage.complete || healthyShare == null || growthYears == null -> "判定材料なし"
             healthyShare >= 80.0 && (growthYears ?: 0.0) >= 10.0 -> "低め"
             healthyShare >= 60.0 && (growthYears ?: 0.0) >= 5.0 -> "やや低め"
             healthyShare >= 40.0 -> "標準"
@@ -314,7 +329,9 @@ object PortfolioDiagnosisGenerator {
             combinationIndex = combinationIndex.takeIf { evaluatedCount == rules.size },
             possibleCombinations = 15.0.pow(evaluatedCount).toLong(),
             dividendGrowthLabel = dividendGrowthLabel,
-            dividendRiskLabel = dividendRiskLabel
+            dividendRiskLabel = dividendRiskLabel,
+            valuationCoverage = valuationCoverage,
+            dividendCoverage = dividendCoverage
         )
     }
 
@@ -324,8 +341,11 @@ object PortfolioDiagnosisGenerator {
         detail = detail
     )
 
-    private fun yearValue(dividendHoldings: List<Holding>, totalDividend: Double): MetricValue {
-        if (totalDividend <= 0.0 || dividendHoldings.any { it.financialProfile == null || it.financialProfile.noCutYears < 0 || it.financialProfile.consecutiveYears < 0 }) return MetricValue(null, "", "")
+    private fun yearValue(dividendHoldings: List<Holding>, totalDividend: Double?): MetricValue {
+        if (totalDividend == null || totalDividend <= 0.0 || dividendHoldings.any { holding ->
+            val profile = holding.financialProfile
+            profile == null || profile.noCutYears < 0 || profile.consecutiveYears < 0
+        }) return MetricValue(null, "", "")
         val weightedYears = dividendHoldings.sumOf { holding ->
             val profile = holding.financialProfile!!
             val years = ((profile.noCutYears + profile.consecutiveYears) / 2.0).coerceAtLeast(0.0)
@@ -336,10 +356,10 @@ object PortfolioDiagnosisGenerator {
 
     private fun largestGroupShare(
         holdings: List<Holding>,
-        totalValue: Double,
+        totalValue: Double?,
         groupBy: (Holding) -> String
     ): Double? {
-        if (totalValue <= 0.0) return null
+        if (totalValue == null || totalValue <= 0.0) return null
         return holdings.groupBy(groupBy).values.maxOfOrNull { group ->
             group.sumOf { it.totalValuation.coerceAtLeast(0.0) }
         }?.div(totalValue)?.times(100.0)
@@ -361,8 +381,8 @@ object PortfolioDiagnosisGenerator {
         return monthlyAmounts.maxOrNull()?.div(coveredDividend)?.times(100.0)
     }
 
-    private fun monthlyValue(holdings: List<Holding>, totalDividend: Double): MetricValue {
-        if (totalDividend <= 0.0) return MetricValue(null, "", "")
+    private fun monthlyValue(holdings: List<Holding>, totalDividend: Double?): MetricValue {
+        if (totalDividend == null || totalDividend <= 0.0 || holdings.any { holding -> holding.dividendMonths.none { it in 1..12 } }) return MetricValue(null, "", "")
         val coveredDividend = holdings.filter { holding ->
             holding.dividendMonths.distinct().any { it in 1..12 }
         }.sumOf { it.annualDividend }
