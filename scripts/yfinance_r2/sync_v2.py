@@ -18,6 +18,7 @@ from collections import Counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -503,6 +504,36 @@ def latest_completed_xtks_session(now: datetime | None = None) -> date:
 def year_end_price_years(as_of: date) -> tuple[int, int]:
     latest_year = as_of.year if as_of.month == 12 and is_last_market_session(as_of) else as_of.year - 1
     return latest_year - 7, latest_year
+
+
+@lru_cache(maxsize=32)
+def recent_year_end_target(as_of: date) -> date | None:
+    """Final December session and at most the next seven XTKS sessions."""
+    if as_of.month not in (12, 1):
+        return None
+    target = last_xtks_session_in_december(as_of.year if as_of.month == 12 else as_of.year - 1)
+    if as_of < target or (as_of - target).days > 21:
+        return None
+    import exchange_calendars as xcals
+    import pandas as pd
+
+    sessions = xcals.get_calendar("XTKS").sessions_in_range(pd.Timestamp(target), pd.Timestamp(as_of))
+    return target if 1 <= len(sessions) <= 8 and sessions[-1].date() == as_of else None
+
+
+def year_end_repair_due(prior_sync: dict[str, Any], as_of: date, target: date | None) -> bool:
+    return (target is not None
+            and prior_sync.get("year_end_price_verified_session") != target.isoformat()
+            and prior_sync.get("year_end_price_last_attempt_session") != as_of.isoformat())
+
+
+@lru_cache(maxsize=32)
+def latest_completed_year_end_session(as_of: date) -> date:
+    if as_of.month == 12:
+        this_year = last_xtks_session_in_december(as_of.year)
+        if as_of >= this_year:
+            return this_year
+    return last_xtks_session_in_december(as_of.year - 1)
 
 
 def safe_symbol(symbol: str) -> str:
@@ -1367,7 +1398,8 @@ def confirmed_legacy_resolution(conflicts: list[dict[str, Any]],
                and fresh[item["family"]].get(item["date"]) is not None for item in conflicts)
 
 
-def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date) -> list[dict[str, Any]]:
+def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date,
+                         exclude_session: date | None = None) -> list[dict[str, Any]]:
     first_year, latest_year = year_end_price_years(as_of)
     if initial:
         count_yfinance_call("history_year_end_prices_initial_8y")
@@ -1392,11 +1424,42 @@ def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date) -> list[dic
         point_date = date_value(timestamp)
         close = finite_number(row.get("Close"))
         if point_date and close and close > 0 and point_date.month == 12 and first_year <= point_date.year <= latest_year:
+            final_session = last_xtks_session_in_december(point_date.year)
+            if final_session > as_of or final_session == exclude_session:
+                continue
+            if not initial and point_date != final_session:
+                continue
             month = f"{point_date.year}-12"
-            point = {"month": month, "date": last_xtks_session_in_december(point_date.year).isoformat(), "close": close}
+            point = {"month": month, "date": final_session.isoformat(), "close": close}
             if month not in latest_by_month or point["date"] > latest_by_month[month]["date"]:
                 latest_by_month[month] = point
     return [latest_by_month[month] for month in sorted(latest_by_month)]
+
+
+def verified_year_end_point(ticker: Any, frame: Any, target: date, *,
+                            current_close: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Use the daily chart/current close, or fetch only the exact missing session."""
+    def exact_point(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        result = completed_close_for_session(rows, target)
+        return {"month": f"{target.year}-12", "date": target.isoformat(), "close": finite_number(result["close"])}
+
+    def frame_rows(chart: Any) -> list[dict[str, Any]]:
+        if chart is None or getattr(chart, "empty", True):
+            return []
+        return [{"date": day.isoformat(), "close": row.get("Close")}
+                for timestamp, row in chart.iterrows() if (day := date_value(timestamp)) is not None]
+
+    try:
+        return exact_point(frame_rows(frame) + ([current_close] if current_close else []))
+    except RuntimeError:
+        count_yfinance_call("history_year_end_price_exact_session")
+        chart = ticker.history(
+            start=target.isoformat(), end=(target + timedelta(days=1)).isoformat(),
+            interval="1d", auto_adjust=False, actions=False, repair=False,
+            timeout=float(os.environ.get("YFINANCE_HTTP_TIMEOUT_SECONDS", "30")),
+            raise_errors=True,
+        )
+        return exact_point(frame_rows(chart))
 
 
 def completed_close_for_session(daily: list[dict[str, Any]], session_date: date) -> dict[str, Any]:
@@ -2888,32 +2951,64 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     }
 
     previous_monthly = prior_sync.get("monthly_history_schema_version") == 2
-    update_monthly_now = year_end_price_refresh_required(
+    # Annual increments and January recovery are independent of the existing
+    # archive initialization/split refresh. A missing December daily close must
+    # not turn into an unbounded eight-year refetch.
+    update_monthly_archive = year_end_price_refresh_required(
         previous_monthly=previous_monthly,
-        refresh_monthly=refresh_monthly,
+        refresh_monthly=False,
         initialize_monthly=initialize_monthly,
         retry_monthly=retry_monthly,
         new_split_detected=new_split_detected,
     )
-    if update_monthly_now:
+    target = recent_year_end_target(as_of)
+    expected_year_end = latest_completed_year_end_session(as_of)
+    year_end_verified = prior_sync.get("year_end_price_verified_session")
+    year_end_attempted = prior_sync.get("year_end_price_last_attempt_session")
+    year_end_status = prior_sync.get("year_end_price_status")
+    year_end_due = year_end_repair_due(prior_sync, as_of, target)
+    monthly = []
+    archive_failed = False
+    monthly_status = prior_current.get("field_status", {}).get("monthly_prices", "not_scheduled")
+    if update_monthly_archive:
         try:
             monthly = monthly_history_rows(
                 ticker,
-                initial=(
-                    not previous_monthly
-                    or prior_sync.get("monthly_retry_pending") is True
-                    or new_split_detected
-                ),
+                initial=True,
                 as_of=as_of,
+                exclude_session=target,
             )
             monthly_status = "available" if monthly else "empty"
         except Exception as exc:
-            monthly = []
+            archive_failed = True
             monthly_status = "failed"
             print(f"Monthly history unavailable for {symbol}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
-    else:
-        monthly = []
-        monthly_status = prior_current.get("field_status", {}).get("monthly_prices", "not_scheduled")
+    year_end_point = None
+    if target is not None and (year_end_due or (new_split_detected and update_monthly_archive)):
+        year_end_attempted = as_of.isoformat()
+        try:
+            year_end_point = verified_year_end_point(
+                ticker, market_history_frame, target,
+                current_close=latest if price_status == "available" else None,
+            )
+            monthly.append(year_end_point)
+            year_end_verified = target.isoformat()
+            year_end_status = "verified"
+            if not archive_failed:
+                monthly_status = "available"
+        except Exception as exc:
+            year_end_status = "missing"
+            if not archive_failed:
+                monthly_status = "stale"
+            print(f"Year-end close unavailable for {symbol} {target}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
+    if year_end_verified != expected_year_end.isoformat():
+        if target is None:
+            # The bounded recovery interval elapsed (or was missed entirely).
+            # Preserve historical rows, but do not assert exact-day verification.
+            year_end_status = "unresolved"
+        if year_end_status in ("missing", "unresolved") and not archive_failed:
+            monthly_status = "stale"
+    update_monthly_now = update_monthly_archive or year_end_point is not None
     old_prices = old.get("price_history") or {}
     migrated_months = [
         {"month": str(row.get("date", ""))[:7], "date": row.get("date"), "close": row.get("close")}
@@ -2922,7 +3017,11 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     legacy_monthly_migration_pending = bool(migrated_months) and not bool(
         prior_sync.get("legacy_monthly_migrated")
     )
-    merged_months = {str(point["month"]): point for point in migrated_months}
+    # A legacy monthly row is not evidence of the exact latest closing session.
+    # Do not let it overwrite a verified point on an unrelated refresh.
+    merged_months = {str(point["month"]): point for point in migrated_months
+                     if legacy_monthly_migration_pending
+                     and (target is None or str(point["month"]) != f"{target.year}-12")}
     merged_months.update({str(point["month"]): point for point in monthly})
     monthly = [merged_months[month] for month in sorted(merged_months)]
     for point in monthly:
@@ -3318,12 +3417,16 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
         "last_success_at": iso_now(),
         "last_success_session_date": as_of.isoformat(),
         "monthly_history_initialized": bool(prior_sync.get("monthly_history_initialized")) or (
-            update_monthly_now and monthly_status != "failed"
+            update_monthly_archive and not archive_failed
         ),
         "monthly_history_schema_version": (
-            2 if previous_monthly or (update_monthly_now and monthly_status != "failed")
+            2 if previous_monthly or (update_monthly_archive and not archive_failed)
             else prior_sync.get("monthly_history_schema_version")
         ),
+        "year_end_price_verified_session": year_end_verified,
+        "year_end_price_last_attempt_session": year_end_attempted,
+        "year_end_price_target_session": expected_year_end.isoformat(),
+        "year_end_price_status": year_end_status,
         "legacy_monthly_migrated": bool(prior_sync.get("legacy_monthly_migrated")) or legacy_monthly_migration_pending,
         "full_history_initialized": bool(prior_sync.get("full_history_initialized")) or full_history_refreshed,
         "financials_initialized": bool(prior_sync.get("financials_initialized")) or (
@@ -3353,8 +3456,8 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             as_of.isoformat() if financial_attempted
             else prior_sync.get("financials_last_checked_session_date")
         ),
-        "monthly_retry_pending": monthly_status == "failed" or (
-            not update_monthly_now and bool(prior_sync.get("monthly_retry_pending"))
+        "monthly_retry_pending": archive_failed or (
+            not update_monthly_archive and bool(prior_sync.get("monthly_retry_pending"))
         ),
         "long_history_retry_pending": (
             action_retrieval.get("status") == "failed" and full_history_attempted
@@ -4185,7 +4288,6 @@ def run(
         initialize_monthly = bucket_for(code, FULL_HISTORY_BUCKETS) == full_history_bucket
         retry_monthly = (
             previous_sync.get("monthly_retry_pending") is True
-            or (december_end_session and previous_monthly)
             or (initialize_monthly and not previous_monthly)
         )
         running_sync = record_attempt_start(
