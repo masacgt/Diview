@@ -567,8 +567,12 @@ class CloudflareMarketRepository(
             isin = root.stringOrNull("isin"), identityStatus = identityStatus
         )
         val marketQuote = root.optJSONObject("market_price")
-        val detailPrice = marketQuote?.numberOrNull("close")
-            ?: root.numberOrNull("market_price")
+        val detailCurrency = marketQuote?.stringOrNull("currency")?.trim()
+            ?.uppercase(java.util.Locale.ROOT)?.takeIf(String::isNotEmpty)
+        val japaneseCode = normalizeJapaneseSecurityCode(normalized).matches(Regex("[0-9][A-Z0-9]{3,4}"))
+        val detailCurrencyValid = !japaneseCode || detailCurrency == null || detailCurrency == "JPY"
+        val detailPrice = (marketQuote?.numberOrNull("close") ?: root.numberOrNull("market_price"))
+            ?.takeIf { detailCurrencyValid && PortfolioMath.validMoney(it) && it > 0.0 }
         val detailQuoteDate = marketQuote?.optString("date")
             ?.takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
             ?: root.optString("quote_date").takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
@@ -592,13 +596,13 @@ class CloudflareMarketRepository(
                 ?.takeIf { PortfolioMath.validMoney(it) && it > 0.0 }
                 ?: catalogQuote?.price,
             marketPreviousClose = marketQuote?.numberOrNull("previous_close")
-                ?.takeIf { !catalogPriceIsNewer && PortfolioMath.validMoney(it) && it > 0.0 },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer && PortfolioMath.validMoney(it) && it > 0.0 },
             marketPriceChange = marketQuote?.numberOrNull("change")
-                ?.takeIf { !catalogPriceIsNewer },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer },
             marketPriceChangePercent = marketQuote?.numberOrNull("change_percent")
-                ?.takeIf { !catalogPriceIsNewer },
-            marketPriceDate = if (catalogPriceIsNewer) catalogQuote?.quoteDate else detailQuoteDate,
-            marketPriceCurrency = marketQuote?.stringOrNull("currency")?.takeUnless { catalogPriceIsNewer },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer },
+            marketPriceDate = if (catalogPriceIsNewer) catalogQuote?.quoteDate else detailQuoteDate?.takeIf { detailPrice != null },
+            marketPriceCurrency = detailCurrency?.takeIf { detailPrice != null && !catalogPriceIsNewer },
             marketYieldRate = if (root.hasUnknownDividendStatus()
                 && root.stringOrNull("market_yield_source") != "yfinance_reported_dividendYield") null else
                 root.numberOrNull("market_yield_rate")

@@ -712,4 +712,32 @@ class CloudflareMarketRepositoryTest {
         assertThrows(IllegalArgumentException::class.java) { runBlocking { repository(connection).searchSecurities("7203") } }
         assertTrue(connection.disconnected)
     }
+    @Test fun invalidJapaneseQuoteCurrencyOrAmountCannotLeakThroughDetailFallback() = runBlocking {
+        suspend fun detail(code: String, quote: String): CloudflareSecurity =
+            repository(Connection(200, """{"code":"$code","name":"Fixture","market_price":$quote}"""))
+                .getSecurity(code, allowCatalogFallback = false)!!
+        val badCurrency = detail("7203", """{"close":3429,"previous_close":3450,"currency":"USD","date":"2026-12-15"}""")
+        assertNull(badCurrency.marketPrice)
+        assertNull(badCurrency.marketPreviousClose)
+        assertNull(badCurrency.marketPriceCurrency)
+        assertNull(detail("7203", """{"close":1000000000001,"currency":"JPY"}""").marketPrice)
+        assertEquals(3429.0, detail("7203", """{"close":3429,"currency":"JPY"}""").marketPrice!!, 0.0)
+        assertEquals(3429.0, detail("7203", """{"close":3429}""").marketPrice!!, 0.0)
+        val usd = detail("AAPL", """{"close":200,"currency":"USD"}""")
+        assertEquals(200.0, usd.marketPrice!!, 0.0)
+        assertEquals("USD", usd.marketPriceCurrency)
+    }
+    @Test fun invalidDetailCurrencyUsesValidCatalogWithoutMixingPreviousClose() = runBlocking {
+        val responses = mutableListOf(
+            Connection(200, """{"code":"7203","name":"Fixture","market_price":{"close":50,"previous_close":40,"change":10,"change_percent":25,"currency":"USD","date":"2026-12-16"}}"""),
+            Connection(200, """{"items":[{"code":"7203","name":"Fixture","price":3000,"quote_date":"2026-12-15"}]}""")
+        )
+        val result = repository(responses, mutableListOf()).getSecurity("7203")!!
+        assertEquals(3000.0, result.marketPrice!!, 0.0)
+        assertEquals("2026-12-15", result.marketPriceDate)
+        assertNull(result.marketPreviousClose)
+        assertNull(result.marketPriceCurrency)
+        assertNull(result.marketPriceChange)
+        assertNull(result.marketPriceChangePercent)
+    }
 }

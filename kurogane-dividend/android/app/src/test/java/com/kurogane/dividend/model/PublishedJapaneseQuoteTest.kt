@@ -34,4 +34,16 @@ class PublishedJapaneseQuoteTest {
         assertEquals("+0 (+0.00%)",
             PublishedJapaneseQuote.from("7203", "2026-12-16", 3429.0, 3429.0, "JPY")?.movement())
     }
+    @Test fun explicitNonYenOrUnboundedCloseCannotBecomeJapanesePrice() {
+        listOf("USD", "EUR", "UNKNOWN").forEach { currency ->
+            assertNull(PublishedJapaneseQuote.from("7203", "2026-12-15", 3429.0, 3450.0, currency))
+        }
+        assertNull(PublishedJapaneseQuote.from("7203", "2026-12-15", 1.0e12 + 1, 3450.0, "JPY"))
+        // Catalog-only observations do not have currency or paired previous close;
+        // their historical legacy close remains usable, but movement is unavailable.
+        val legacy = PublishedJapaneseQuote.from("7203", "2026-12-15", 3429.0, 3450.0, null)!!
+        assertEquals(3429.0, legacy.close, 0.0)
+        assertNull(legacy.movement())
+        assertNull(PublishedJapaneseQuote.from("7203", "2026-12-15", 3429.0, 1.0e12 + 1, "JPY")!!.movement())
+    }
 }
