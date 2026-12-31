@@ -11,7 +11,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import fetch_and_upload as collector
-from sync_v2 import calendar_year_dividend_metrics, market_symbol, object_key, read_json, safe_symbol
+from calendar_year_completion import annual_completion_metrics
+from sync_v2 import market_symbol, object_key, read_json, safe_symbol
 
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -34,7 +35,14 @@ def reaggregate_security(client, bucket: str, code: str, as_of) -> dict:
     if not isinstance(previous_metrics, dict) or not isinstance(previous_metrics.get("annual_records"), list):
         return {"code": code, "status": "missing_annual_records"}
 
-    metrics = calendar_year_dividend_metrics([], previous_metrics, as_of)
+    # Stored annual records alone cannot authorize a newly completed year.
+    metrics = annual_completion_metrics(
+        [], previous_metrics, session=as_of, today=as_of,
+        retrieval=None, prior_retrieval=None,
+        action_status={"dividends": history_status, "splits": field_status.get("split_history")},
+        prior_action_status={}, updated_at=datetime.now(JST).isoformat(),
+        allow_new_records=False,
+    )
     same_metrics = (
         {key: value for key, value in metrics.items() if key != "updated_at"}
         == {key: value for key, value in previous_metrics.items() if key != "updated_at"}
