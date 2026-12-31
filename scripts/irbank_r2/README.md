@@ -82,6 +82,19 @@ revision if the canonical index write was attempted, including when the request
 may have succeeded without a response. An alternate `--key` writes and verifies
 only that index, without switching the active manifest or advancing the revision.
 
+For an existing active slot, preparation checks each target inactive object's
+bytes and serving metadata once before considering a write. An exact match is
+already verified and needs no PUT; a missing, changed, or incompatible shard
+uses the original PUT and read-back check. Unexpected read errors refuse
+publication before the canonical index is written. Initial publication without
+a valid active slot uses the original unconditional write path. This reduces
+Class A write operations on unchanged shard content without trusting stale
+manifest hashes or skipping publication timestamps, cursor/coverage metadata,
+the canonical index, manifest, or financial revision. It may require an
+additional Class B GET for each changed/missing shard; actual savings depend
+on the proportion of unchanged inactive shards and observed traffic.
+
+
 ### Issuer-confirmed share actions and normalized dividend events
 
 `refresh_corporate_actions.py` reads the issuer's annual-report disclosure list and section text from IRBANK Connect, extracts dated split/consolidation ratios, and requires an explicit verified amount basis before normalizing cash-dividend events to the latest share basis. Yahoo `repair=False` by itself is not evidence of an unadjusted input. If a later share action could affect an amount and the input basis is unknown, the run stops before publication, retaining the previous published documents. It is generic by security code; it contains no per-issuer ratio or dividend overrides. The derived action catalog is stored at `market/irbank/v1/events/share-splits/{code}.json`, and normalized events at `market/yfinance/v2/securities/{symbol}/dividend_basis/current.json`. Each event keeps the Yahoo raw amount, applied factor, and issuer filing references. Conflicts and incomplete disclosure retrieval stop publication; R2 writes are read back and SHA-256 checked, then one shared financial revision token is bumped to refresh app-side caches.

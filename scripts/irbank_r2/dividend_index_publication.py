@@ -16,6 +16,8 @@ DIVIDEND_SHARD_MANIFEST_KEY = "market/yfinance/v2/issuer_dividends/shards/curren
 DIVIDEND_SHARD_ROOT = "market/yfinance/v2/issuer_dividends/shards"
 DIVIDEND_SHARD_PREFIX_LENGTH = 2
 SECURITY_CODE_RE = re.compile(r"^[A-Z0-9]{4,5}$")
+JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+SHARD_CACHE_CONTROL = "public, max-age=300"
 
 
 def read_r2_document(client: Any, bucket: str, key: str) -> dict[str, Any] | None:
@@ -78,13 +80,42 @@ def _put_verified_r2_object(client: Any, bucket: str, key: str, payload: bytes) 
         Bucket=bucket,
         Key=key,
         Body=payload,
-        ContentType="application/json; charset=utf-8",
-        CacheControl="public, max-age=300",
+        ContentType=JSON_CONTENT_TYPE,
+        CacheControl=SHARD_CACHE_CONTROL,
     )
     saved = client.get_object(Bucket=bucket, Key=key)["Body"].read()
     if hashlib.sha256(saved).hexdigest() != digest:
         raise RuntimeError(f"IRBANK v2 dividend shard read-back mismatch: {key}")
     return digest
+
+
+def _ensure_verified_inactive_shard(
+    client: Any, bucket: str, key: str, payload: bytes, *, reuse_existing: bool,
+) -> str:
+    """Reuse only a directly verified inactive shard; never trust an old manifest digest.
+
+    A successful GET of identical content and serving metadata replaces the
+    PUT+read-back. A missing, changed or wrongly configured object still needs
+    the original verified write. On other storage errors stop before activating.
+    """
+    if reuse_existing:
+        try:
+            existing = client.get_object(Bucket=bucket, Key=key)
+        except Exception as error:
+            code = str(getattr(error, "response", {}).get("Error", {}).get("Code", ""))
+            if code not in {"NoSuchKey", "404", "NotFound"}:
+                raise
+        else:
+            current_payload = existing["Body"].read()
+            if (current_payload == payload
+                    and existing.get("ContentType") == JSON_CONTENT_TYPE
+                    and existing.get("CacheControl") == SHARD_CACHE_CONTROL
+                    and not any(existing.get(name) for name in (
+                        "ContentEncoding", "ContentDisposition", "ContentLanguage",
+                        "Expires", "WebsiteRedirectLocation", "Metadata",
+                    ))):
+                return hashlib.sha256(payload).hexdigest()
+    return _put_verified_r2_object(client, bucket, key, payload)
 
 
 def prepare_dividend_index_shards(client: Any, bucket: str, document: dict[str, Any]) -> dict[str, Any]:
@@ -93,7 +124,9 @@ def prepare_dividend_index_shards(client: Any, bucket: str, document: dict[str, 
     next_slot = "b" if active_slot == "a" else "a"
     payloads, manifest = build_dividend_index_shards(document, next_slot)
     digests = {
-        key: _put_verified_r2_object(client, bucket, key, payload)
+        key: _ensure_verified_inactive_shard(
+            client, bucket, key, payload, reuse_existing=active_slot in ("a", "b"),
+        )
         for key, payload in payloads.items()
     }
     manifest["shard_count"] = len(payloads)

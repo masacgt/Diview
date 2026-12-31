@@ -747,6 +747,79 @@ class IrbankDividendIndexShardTests(unittest.TestCase):
         self.assertIn(DEFAULT_R2_KEY, client.objects)
         bump.assert_called_once_with(client, "bucket")
 
+    def test_repeated_publication_reuses_only_verified_inactive_shards(self):
+        class TrackingR2(FakeR2Client):
+            def __init__(self):
+                super().__init__()
+                self.headers = {}
+                self.operations = []
+
+            def put_object(self, *, Bucket, Key, Body, **kwargs):
+                self.operations.append(("put", Key))
+                self.headers[Key] = dict(kwargs)
+                return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+
+            def get_object(self, *, Bucket, Key):
+                self.operations.append(("get", Key))
+                return {**super().get_object(Bucket=Bucket, Key=Key), **self.headers.get(Key, {})}
+
+        client = TrackingR2()
+        items = {f"{i:02d}01": {"actual_status": "empty"} for i in range(100)}
+
+        def publish(day):
+            client.operations.clear()
+            doc = {"generated_at": f"2027-01-0{day}T00:00:00Z", "items": items}
+            digest, _ = publish_index(client, "fixture", DEFAULT_R2_KEY, doc)
+            self.assertEqual(digest, hashlib.sha256(json_bytes(doc)).hexdigest())
+            self.assertEqual(client.objects[DEFAULT_R2_KEY], json_bytes(doc))
+            manifest = json.loads(client.objects[DIVIDEND_SHARD_MANIFEST_KEY])
+            expected_payloads, expected_manifest = build_dividend_index_shards(doc, manifest["slot"])
+            self.assertEqual(manifest["item_count"], expected_manifest["item_count"])
+            self.assertEqual(manifest["generated_at"], doc["generated_at"])
+            self.assertTrue(all(client.objects[key] == payload for key, payload in expected_payloads.items()))
+            return tuple(sum(op == kind for op, _ in client.operations) for kind in ("put", "get"))
+
+        # Initial slot, then the other initially missing slot: every shard
+        # needs a write+read-back; later unchanged inactive bytes can be reused.
+        self.assertEqual(publish(1), (103, 104))
+        self.assertEqual(publish(2), (103, 204))
+        self.assertEqual(publish(3), (3, 104))
+
+        slot_b = f"{DIVIDEND_SHARD_ROOT}/b"
+        # A corrected DPS, missing shard, wrong metadata and corrupt body each
+        # require verified writes. All remaining unchanged bytes can be reused.
+        items["0001"]["actual_status"] = "available"
+        items["0001"]["actual"] = {"annual_dps": 20}
+        del client.objects[f"{slot_b}/01.json"]
+        client.headers[f"{slot_b}/02.json"]["CacheControl"] = "no-store"
+        client.objects[f"{slot_b}/03.json"] = b"corrupt"
+        client.headers[f"{slot_b}/04.json"]["ContentEncoding"] = "gzip"
+        self.assertEqual(publish(4), (8, 109))
+        self.assertNotIn("ContentEncoding", client.headers[f"{slot_b}/04.json"])
+        self.assertEqual(client.headers[f"{slot_b}/02.json"]["CacheControl"], "public, max-age=300")
+
+    def test_inactive_shard_unexpected_read_error_refuses_activation(self):
+        class ReadFailure(FakeR2Client):
+            def get_object(self, *, Bucket, Key):
+                if Key.startswith(DIVIDEND_SHARD_ROOT + "/b/"):
+                    raise TimeoutError("inactive read timed out")
+                return super().get_object(Bucket=Bucket, Key=Key)
+
+        old_manifest = {"schema_version": 1, "slot": "a", "prefixes": ["72"]}
+        old_key = f"{DIVIDEND_SHARD_ROOT}/a/72.json"
+        old_index = b"previous-index"
+        client = ReadFailure({
+            DIVIDEND_SHARD_MANIFEST_KEY: old_manifest,
+            old_key: b"previous-shard", DEFAULT_R2_KEY: old_index,
+        })
+        with patch("refresh_v2_dividends.bump_financial_revision") as bump:
+            with self.assertRaisesRegex(TimeoutError, "inactive read timed out"):
+                publish_index(client, "fixture", DEFAULT_R2_KEY, {"items": {"7203": {"code": "7203"}}})
+        self.assertEqual(client.objects[DIVIDEND_SHARD_MANIFEST_KEY], old_manifest)
+        self.assertEqual(client.objects[DEFAULT_R2_KEY], old_index)
+        self.assertEqual(client.objects[old_key], b"previous-shard")
+        bump.assert_not_called()
+
     def test_manual_and_batch_publication_match_storage_operations_and_bytes(self):
         class RecordingR2(FakeR2Client):
             def __init__(self, objects):
@@ -799,7 +872,7 @@ class IrbankDividendIndexShardTests(unittest.TestCase):
                 if key == DEFAULT_R2_KEY:
                     shard = f"{DIVIDEND_SHARD_ROOT}/b/72.json"
                     self.assertEqual(batch.operations, [
-                        ("get", DIVIDEND_SHARD_MANIFEST_KEY), ("put", shard), ("get", shard),
+                        ("get", DIVIDEND_SHARD_MANIFEST_KEY), ("get", shard), ("put", shard), ("get", shard),
                         ("put", key), ("get", key), ("put", DIVIDEND_SHARD_MANIFEST_KEY),
                         ("get", DIVIDEND_SHARD_MANIFEST_KEY), ("revision", None),
                     ])
