@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="first_use_title">はじめての使い方</string>
+    <string name="first_use_intro">必要な項目から確認してください。通知やバックアップは任意です。このガイドだけでは登録や設定は変更されません。</string>
+    <string name="first_use_register_title">1. 保有銘柄を登録する</string>
+    <string name="first_use_register_body">資産管理の「＋」から銘柄を検索し、実際の保有数量・平均取得単価・口座区分を登録します。特定口座とNISAが混在する場合は、それぞれの数量を入力します。CSVがある場合は、設定のデータ管理から取り込めます。</string>
+    <string name="first_use_register_action">銘柄登録を開く</string>
+    <string name="first_use_csv_action">CSV取り込みを開く</string>
+    <string name="first_use_tax_title">2. 口座区分と税金を確認する</string>
+    <string name="first_use_tax_body">税引後の配当は登録した口座区分・数量に応じた概算です。米国株は、証券会社の記録で現在保有分の円換算取得総額を確認できる場合、資産管理で登録すると為替差込みの損益を表示できます。未登録の場合は為替差を含まない参考値です。実際の税額・入金額は証券会社の記録をご確認ください。</string>
+    <string name="first_use_notifications_title">3. 必要な通知を選ぶ</string>
+    <string name="first_use_notifications_body">設定の通知で必要な種類を選び、端末の通知を許可してください。株価通知はウォッチリストの対象銘柄で通知をONにします。株価は朝8:30頃と取引日19:45以降、配当関連は朝8:30・夕17:30頃に確認します。終値の公開、通信や端末の状態によって遅れることがあります。</string>
+    <string name="first_use_backup_title">4. バックアップを用意する</string>
+    <string name="first_use_backup_body">設定のデータ管理から、パスフレーズ付き暗号化バックアップをGoogleドライブに保存できます。パスフレーズは忘れると復元できません。ファイルを選んで内容を確認してから復元します。CSVは暗号化されていないため、保存先に注意してください。</string>
+    <string name="first_use_sources_title">5. データの出典と確認日を見る</string>
+    <string name="first_use_sources_body">株価や企業情報はYahoo Finance・IRBANKなどの公開データを利用しています。株価は主に終値で、リアルタイムではありません。取得できていない項目と、確認できたゼロを区別します。配当見込み・参考値は確定額ではありません。銘柄情報の確認日や公式情報を確認し、投資判断はご自身で行ってください。</string>
+    <string name="first_use_close">閉じる</string>
+    <string name="asset_empty_loading">保有銘柄を読み込み中</string>
+    <string name="asset_empty_loading_description">表示が更新されるまでお待ちください。</string>
+    <string name="asset_empty_unregistered">保有銘柄は未登録です</string>
+    <string name="asset_empty_unregistered_description">資産管理の「＋」から登録するか、設定のデータ管理からCSVを取り込めます。</string>
+    <string name="asset_empty_unavailable">保有銘柄の表示を準備しています</string>
+    <string name="asset_empty_unavailable_description">登録済みの銘柄が表示されるまでお待ちください。</string>
+    <string name="asset_empty_clear_filters">絞り込みを解除する</string>
+</resources>

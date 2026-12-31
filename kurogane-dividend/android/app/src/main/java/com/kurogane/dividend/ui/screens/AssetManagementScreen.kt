@@ -52,6 +52,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kurogane.dividend.model.AssetEmptyState
+import com.kurogane.dividend.model.assetEmptyState
+import com.kurogane.dividend.ui.components.FirstUseGuideDialog
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.ui.theme.*
@@ -84,6 +87,13 @@ fun AssetManagementScreen(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
+    var showFirstUseGuide by remember { mutableStateOf(false) }
+    if (showFirstUseGuide) {
+        FirstUseGuideDialog(
+            onDismiss = { showFirstUseGuide = false },
+            onRegister = { onOpenAddHolding("") }
+        )
+    }
     var editingAcquisitionJpy by remember { mutableStateOf<Holding?>(null) }
     editingAcquisitionJpy?.let { expected ->
         com.kurogane.dividend.ui.components.AcquisitionJpyBasisDialog(
@@ -757,10 +767,32 @@ fun AssetManagementScreen(
                         border = BorderStroke(1.dp, BorderBlue)
                     ) {
                         Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            val hasFilters = selectedMonth != null || selectedCategory != null || searchQuery.isNotEmpty()
+                            val emptyState = assetEmptyState(
+                                restored = holdingsRestored,
+                                listReady = listItemsSnapshot != null,
+                                hasRegisteredHoldings = holdingsSnapshot.isNotEmpty(),
+                                hasActiveFilters = hasFilters
+                            )
+                            val title = when (emptyState) {
+                                AssetEmptyState.LOADING -> R.string.asset_empty_loading
+                                AssetEmptyState.UNREGISTERED -> R.string.asset_empty_unregistered
+                                AssetEmptyState.FILTERED -> R.string.asset_management_text_9
+                                AssetEmptyState.UNAVAILABLE -> R.string.asset_empty_unavailable
+                            }
+                            val description = when (emptyState) {
+                                AssetEmptyState.LOADING -> stringResource(R.string.asset_empty_loading_description)
+                                AssetEmptyState.UNREGISTERED -> stringResource(R.string.asset_empty_unregistered_description)
+                                AssetEmptyState.FILTERED -> {
+                                    if (selectedMonth != null) resources.getString(R.string.asset_management_label_17, selectedMonth.toString())
+                                    else stringResource(R.string.asset_management_label_18)
+                                }
+                                AssetEmptyState.UNAVAILABLE -> stringResource(R.string.asset_empty_unavailable_description)
+                            }
                             Icon(Icons.Default.EventBusy, contentDescription = null, tint = SoftGray, modifier = Modifier.size(32.dp))
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                stringResource(R.string.asset_management_text_9),
+                                stringResource(title),
                                 modifier = Modifier.fillMaxWidth(),
                                 color = OnSurface,
                                 fontWeight = FontWeight.Bold,
@@ -768,11 +800,32 @@ fun AssetManagementScreen(
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                if (selectedMonth != null) resources.getString(R.string.asset_management_label_17, (selectedMonth).toString()) else resources.getString(R.string.asset_management_label_18),
+                                description,
                                 color = SoftGray,
                                 fontSize = AppTextSize.dense,
                                 textAlign = TextAlign.Center
                             )
+                            when (emptyState) {
+                                AssetEmptyState.UNREGISTERED -> {
+                                    Spacer(Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = { showFirstUseGuide = true },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("asset_first_use")
+                                    ) { Text(stringResource(R.string.first_use_title)) }
+                                }
+                                AssetEmptyState.FILTERED -> {
+                                    Spacer(Modifier.height(8.dp))
+                                    TextButton(
+                                        onClick = {
+                                            searchQuery = ""
+                                            selectedMonth?.let(viewModel::selectMonth)
+                                            viewModel.selectCategory(null)
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("asset_clear_empty_filters")
+                                    ) { Text(stringResource(R.string.asset_empty_clear_filters)) }
+                                }
+                                else -> Unit
+                            }
                         }
                     }
                 }
