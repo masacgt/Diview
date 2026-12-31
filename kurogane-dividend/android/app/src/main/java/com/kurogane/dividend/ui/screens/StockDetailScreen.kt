@@ -227,7 +227,7 @@ fun StockDetailScreen(
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
-            lookupFinished && lookupError == null -> 0.0
+            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" && resolvedSecurity?.identityStatus != "review_required" -> 0.0
             else -> holding.dps
         }
         val calculatedYield = com.kurogane.dividend.model.PortfolioMath.yieldPercent(dps, price)
@@ -349,19 +349,6 @@ fun StockDetailScreen(
         dividendEventsLoading = false
         dividendEventsLoadFailed = !loaded
     }
-    var selectedDividendYear by rememberSaveable(currentHolding.code) { mutableStateOf<Int?>(currentCalendarYear) }
-    LaunchedEffect(currentHolding.code, currentCalendarYear) {
-        if (selectedDividendYear == null) selectedDividendYear = currentCalendarYear
-    }
-    val selectedYearMonthlyDividends = remember(selectedDividendYear, chartDividendEvents) {
-        selectedDividendYear?.let { year ->
-            chartDividendEvents
-                .filter { it.date.year == year }
-                .groupBy { it.date.monthValue }
-                .toSortedMap()
-                .map { (month, events) -> month to events.sumOf { it.amountPerShare } }
-        }
-    }
     val chartUpcomingDividend = remember(currentHolding.code, dividendEventRevision) {
         viewModel.upcomingDividendEventFor(currentHolding.code)
     }
@@ -373,6 +360,20 @@ fun StockDetailScreen(
         useFiscalChart && !isJreit && financial.forecastAnnualDividend != null && it >= currentCalendarYear
     } ?: futureEventYear ?: currentCalendarYear
     val dividendHistoryYears = (chartForecastYear - 7..chartForecastYear).toList()
+    var manualDividendYear by rememberSaveable(currentHolding.code) { mutableStateOf<Int?>(null) }
+    val selectedDividendYear = com.kurogane.dividend.model.selectedHistoryYear(
+        manualDividendYear, dividendHistoryYears, currentCalendarYear
+    )
+    LaunchedEffect(dividendHistoryYears) {
+        if (manualDividendYear?.let { it !in dividendHistoryYears } == true) manualDividendYear = null
+    }
+    val selectedYearMonthlyDividends = remember(selectedDividendYear, chartDividendEvents) {
+        selectedDividendYear?.let { year ->
+            chartDividendEvents.filter { it.date.year == year }
+                .groupBy { it.date.monthValue }.toSortedMap()
+                .map { (month, events) -> month to events.sumOf { it.amountPerShare } }
+        }
+    }
     val currentYearForecastDps = com.kurogane.dividend.model.AnnualDividendResolver.eventForecast(
         chartDividendEvents, chartUpcomingDividend, currentCalendarDate
     )
@@ -381,16 +382,16 @@ fun StockDetailScreen(
     val issuerFiscalDividendsByYear = com.kurogane.dividend.model.AnnualDividendResolver.issuerFiscalHistory(financial)
     val sourceDividendsByYear = if (useFiscalChart || financial?.issuerDividends.orEmpty().isNotEmpty()) issuerFiscalDividendsByYear
         else financial?.dividends.orEmpty().associate { it.year to it.dps }
-    var yearEndPrices by remember(currentHolding.code) { mutableStateOf<Map<Int, Double>>(emptyMap()) }
-    LaunchedEffect(currentHolding.code, dividendHistoryYears) {
+    val requestedYearEnds = dividendHistoryYears.filter { it < chartForecastYear }.map { "$it-12" }
+    val publishedSession = publishedQuotes[normalizeJapaneseSecurityCode(currentHolding.code)]?.date
+    fun cachedYearEnds() = viewModel.cachedMonthlyPriceHistory(listOf(normalizedDividendCode), requestedYearEnds)
+        .firstOrNull()?.prices.orEmpty().associate { it.month.take(4).toInt() to it.close }
+    var yearEndPrices by remember(currentHolding.code, requestedYearEnds) { mutableStateOf(cachedYearEnds()) }
+    LaunchedEffect(currentHolding.code, requestedYearEnds, currentCalendarDate, publishedSession) {
         yearEndPrices = com.kurogane.dividend.data.runCatchingCancellable {
-            viewModel.loadMonthlyPriceHistory(
-                listOf(normalizedDividendCode),
-                dividendHistoryYears.filter { it < chartForecastYear }.map { "$it-12" }
-            ).firstOrNull()?.prices.orEmpty().associate { price ->
-                price.month.take(4).toInt() to price.close
-            }
-        }.getOrDefault(emptyMap())
+            viewModel.loadMonthlyPriceHistory(listOf(normalizedDividendCode), requestedYearEnds)
+                .firstOrNull()?.prices.orEmpty().associate { price -> price.month.take(4).toInt() to price.close }
+        }.getOrElse { cachedYearEnds() }
     }
     // Keep observed amounts separate from issuer results and from editable values.
     val observedFiscalTotals = dividendHistoryYears.mapNotNull { year ->
@@ -925,6 +926,27 @@ fun StockDetailScreen(
                 )
             }
 
+            if (currentHolding.category == com.kurogane.dividend.model.Category.JAPAN && resolvedSecurity != null) item {
+                val security = resolvedSecurity
+                val checkedAt = security?.listingCheckedAt?.take(10)
+                val status = when (security?.listingStatus) {
+                    "inactive" -> "取得元の銘柄一覧からは外れています（上場廃止は未確認）"
+                    "unknown" -> "銘柄の掲載状態は未確認です"
+                    else -> null
+                }
+                if (security?.identityStatus == "review_required") {
+                    StatusMessage("銘柄コードの識別情報が変更された可能性があります。保有・取引履歴と手動データを保持し、新しい市場データとの結合を停止しています。要確認。")
+                }
+                status?.let { StatusMessage(if (checkedAt != null) "$it　確認日: $checkedAt" else it) }
+                if (security?.quoteStatus == "unavailable") {
+                    val lastQuoteDate = publishedQuotes[normalizedSecurityCode]?.date?.toString()
+                    StatusMessage("最新の終値は未取得です。表示価格がある場合は保存済みの過去の価格です。" +
+                        (lastQuoteDate?.let { " 最終確認日: $it" } ?: ""))
+                } else {
+                    security?.marketPriceDate?.let { StatusMessage("終値の基準日: $it") }
+                }
+            }
+
             // 2. 1株配当金の推移 (最大8期) Bar Chart Card
             item {
                 Card(
@@ -1050,7 +1072,7 @@ fun StockDetailScreen(
                                             .weight(1f)
                                             .fillMaxHeight()
                                             .clickable(onClickLabel = if (useFiscalChart) "${history[index].year}年の配当イベントを表示" else "${term}の配当内訳を表示") {
-                                                selectedDividendYear = history[index].year
+                                                manualDividendYear = history[index].year
                                             }
                                     ) {
                                         BoxWithConstraints(
@@ -3145,7 +3167,7 @@ fun StockDetailScreen(
                         hasAnnualDividendOverride = dividendChanged
                     )
                 }
-                viewModel.saveDividendHistoryOverrides(normalizedDividendCode, overrides)
+                viewModel.saveDividendHistoryOverrides(normalizedDividendCode, editedRows.map { it.year }.toSet(), overrides)
                 showDividendHistoryEditor = false
             }
         )

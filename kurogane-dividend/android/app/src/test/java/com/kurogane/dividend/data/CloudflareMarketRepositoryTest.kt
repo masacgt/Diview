@@ -15,6 +15,51 @@ import java.net.SocketTimeoutException
 import java.net.URL
 
 class CloudflareMarketRepositoryTest {
+    @Test fun monthlyPriceUnverifiedMarkerClearsOnlyExplicitlyInvalidatedMonth() = runBlocking {
+        val prior = mapOf(
+            "2024-12" to CloudflareMonthlyPrice("2024-12", "2024-12-30", 100.0),
+            "2025-12" to CloudflareMonthlyPrice("2025-12", "2025-12-30", 124.0)
+        )
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(
+            Connection(200, """{"items":[{"code":"7203","prices":[]}]}"""),
+            Connection(200, """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":null,"verification_status":"unverified"}]}]}"""),
+            Connection(200, """{"items":[{"code":"7203","prices":[{"month":"2025-12","date":"2025-12-30","close":130,"verification_status":"verified"}]}]}""")
+        ), urls)
+        val requested = listOf("2024-12", "2025-12")
+        val empty = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertEquals(prior, mergeMonthlyPriceCache(prior, empty.prices.associateBy { it.month }, empty.unverifiedMonths))
+
+        val invalid = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertTrue(invalid.prices.isEmpty())
+        assertEquals(setOf("2025-12"), invalid.unverifiedMonths)
+        val removed = mergeMonthlyPriceCache(prior, invalid.prices.associateBy { it.month }, invalid.unverifiedMonths)
+        assertEquals(setOf("2024-12"), removed.keys)
+
+        val corrected = repo.fetchMonthlyPriceHistory(listOf("7203"), requested).single()
+        assertTrue(corrected.unverifiedMonths.isEmpty())
+        assertEquals(130.0, mergeMonthlyPriceCache(removed, corrected.prices.associateBy { it.month }, corrected.unverifiedMonths)["2025-12"]!!.close, 0.0)
+        assertEquals(3, urls.size)
+    }
+
+    @Test fun monthlyReferencePricesRequireVerificationAndValidSameMonthDate() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(200, """{"items":[{"code":"7203","prices":[
+            {"month":"2026-06","date":"2026-06-30","close":80},
+            {"month":"2026-07","date":"2026-07-31","close":100,"verification_status":"verified"},
+            {"month":"2026-08","date":"2026-08-31","close":null,"verification_status":"unverified"},
+            {"month":"2026-09","date":"2026-09-31","close":140,"verification_status":"verified"},
+            {"month":"2026-10","date":"2026-11-30","close":160,"verification_status":"verified"},
+            {"month":"2026-12","date":"2026-12-30","close":180}
+        ]}]}""")), urls)
+        val rows = repo.fetchMonthlyPriceHistory(listOf("7203"),
+            listOf("2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-12")).single()
+        assertEquals(listOf("2026-07", "2026-12"), rows.prices.map { it.month })
+        assertTrue(rows.prices.first().verifiedReferenceMonth)
+        assertFalse(rows.prices.last().verifiedReferenceMonth)
+        assertEquals(setOf("2026-08"), rows.unverifiedMonths)
+    }
+
     @Test fun searchQuoteCacheExpiresAndPreservesDividendStatus() {
         var now = 0L
         val cache = SearchQuoteCache(nowMillis = { now }, maxEntries = 2)
@@ -246,6 +291,47 @@ class CloudflareMarketRepositoryTest {
         assertFalse(stock.isNoDividendConfirmed)
         assertTrue(stock.hasDividendStatus)
         assertEquals("master_only", stock.dataRetrieval?.companyInfo?.status)
+    }
+
+    @Test fun listingGenerationAndExplicitRetirementInvalidateOldSearchEntries() {
+        val cache = SearchResultCache()
+        cache.observeGeneration("generation-one")
+        cache.put("old", listOf(CloudflareSearchHit("7203", "Old name", listingStatus = "active")))
+        assertNotNull(cache.get("old"))
+        cache.observeGeneration("generation-two")
+        assertNull(cache.get("old"))
+        cache.put("new", listOf(CloudflareSearchHit("7203", "New name", listingStatus = "active")))
+        cache.forgetCode("7203")
+        assertNull(cache.get("new"))
+    }
+
+    @Test fun issuerConflictRejectsEvenUnexpectedPriceAndDividendInResponse() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(200, """{"code":"7203","name":"Conflicting issuer",
+            "identity_status":"review_required","listing_status":"active","market_price":{"close":9999},
+            "dividend":{"annual_dps":123},"dividend_status":"available"}""")), urls)
+        val stock = repo.getSecurity("7203")!!
+        assertEquals("review_required", stock.identityStatus)
+        assertNull(stock.marketPrice)
+        assertNull(stock.annualDividendPerShare)
+        assertEquals(1, urls.size)
+    }
+
+    @Test fun explicitInactiveDetailNeverUsesStaleCatalogFallback() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(
+            Connection(200, """{"code":"7203","name":"Retired","listing_status":"inactive",
+                "listing_checked_at":"2026-12-29T00:00:00Z","quote_status":"unavailable",
+                "dividend_status":"unknown","market_price":null}""")
+        ), urls)
+        val stock = repo.getSecurity("7203")!!
+        assertEquals("inactive", stock.listingStatus)
+        assertEquals("2026-12-29T00:00:00Z", stock.listingCheckedAt)
+        assertEquals("unavailable", stock.quoteStatus)
+        assertNull(stock.marketPrice)
+        assertNull(stock.annualDividendPerShare)
+        assertFalse(stock.isNoDividendConfirmed)
+        assertEquals(1, urls.size)
     }
 
     @Test fun missingDividendAndNullPriceRemainUnknown() = runBlocking {
@@ -584,6 +670,21 @@ class CloudflareMarketRepositoryTest {
         assertEquals(2400.0, catalog.candidates.single().monthlyEstimatePer100Shares, 0.0)
         assertEquals(87, catalog.candidates.single().score)
         assertTrue(urls.single().endsWith("/api/v1/income-advice-candidates"))
+    }
+
+    @Test fun legacyMissingHistoryStatusIsDistinctFromExplicitUnavailability() = runBlocking {
+        val response = """{"as_of":"2026-10-25","items":[
+            {"symbol":"7203.T","months":[6,12]},
+            {"symbol":"2914.T","history_status":"not_fetched","months":[3,9]},
+            {"symbol":"1306.T","history_status":null,"months":[7]}
+        ]}"""
+        val result = repository(Connection(200, response)).fetchDividendMonths(listOf("7203.T", "2914.T", "1306.T"))
+        assertEquals(listOf(6,12), result.monthsBySymbol["7203.T"])
+        assertFalse(result.historyStatusBySymbol.containsKey("7203.T"))
+        assertEquals("not_fetched", result.historyStatusBySymbol["2914.T"])
+        assertTrue(result.historyStatusBySymbol.containsKey("1306.T"))
+        assertEquals(emptyMap<String, Set<Int>>(), result.verifiedEventYearsBySymbol)
+        assertTrue(result.eventsBySymbol.isEmpty())
     }
 
     @Test fun parsesCloudflareDividendMonthsAndKeepsOnlyRequestedSymbolsAndValidMonths() = runBlocking {

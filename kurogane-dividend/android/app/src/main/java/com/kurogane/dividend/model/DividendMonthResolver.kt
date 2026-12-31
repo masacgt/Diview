@@ -14,6 +14,13 @@ internal object DividendMonthResolver {
         return observed.filter { !it.date.isBefore(cutoff) }.map { it.date.monthValue }.distinct().sorted()
     }
 
+    /** Month-only legacy responses and partial available history provide positive
+     * observations, not proof that any previously known month should be erased. */
+    fun mergeObservedMonths(cached: List<Int>, observed: List<Int>, status: String?): List<Int> {
+        val trustedObservations = if (status == null || status == "available") observed else emptyList()
+        return (cached + trustedObservations).filter { it in 1..12 }.distinct().sorted()
+    }
+
     fun monthsFromResponse(
         cachedMonths: List<Int>, responseMonths: List<Int>, requestedYears: List<Int>, today: LocalDate
     ): List<Int> {

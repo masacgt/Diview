@@ -28,6 +28,7 @@ import com.kurogane.dividend.data.CloudflareStockAnalysis
 import com.kurogane.dividend.data.CloudflareSearchHit
 import com.kurogane.dividend.data.CloudflareSearchQuote
 import com.kurogane.dividend.data.CloudflareMonthlyPriceSeries
+import com.kurogane.dividend.data.mergeMonthlyPriceCache
 import com.kurogane.dividend.data.CloudflareDataRetrieval
 import com.kurogane.dividend.data.CloudflareCompanyInfoRetrieval
 import com.kurogane.dividend.data.CloudflareDividendHistoryRetrieval
@@ -37,6 +38,7 @@ import com.kurogane.dividend.data.DividendHistoryOverride
 import com.kurogane.dividend.data.PriceRefreshPolicy
 import com.kurogane.dividend.data.MarketFetchPolicy
 import com.kurogane.dividend.data.MarketCatalogRefreshGate
+import com.kurogane.dividend.data.ForegroundPriceRefreshPolicy
 import com.kurogane.dividend.notifications.NotificationPriceCache
 import com.kurogane.dividend.notifications.NotificationPriceTargets
 import com.kurogane.dividend.data.Tse33IndustryMaster
@@ -153,7 +155,9 @@ class DividendViewModel @JvmOverloads constructor(
     application: Application,
     private val refreshOnStart: Boolean = true,
     private val marketRepository: CloudflareMarketRepository = CloudflareMarketRepository(),
-    private val notificationScheduler: (Context, NotificationSettings) -> Unit = NotificationScheduler::sync
+    private val notificationScheduler: (Context, NotificationSettings) -> Unit = NotificationScheduler::sync,
+    private val priceClock: () -> Long = System::currentTimeMillis,
+    private val elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime
 ) : AndroidViewModel(application) {
 
     private val displayPreferences = application.getSharedPreferences("display_preferences", Context.MODE_PRIVATE)
@@ -172,6 +176,10 @@ class DividendViewModel @JvmOverloads constructor(
     private val _publishedJapaneseQuotes = MutableStateFlow<Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote>>(emptyMap())
     internal val publishedJapaneseQuotes = _publishedJapaneseQuotes.asStateFlow()
     private val marketCatalogRefreshGate = MarketCatalogRefreshGate()
+    private val startupPriceRefreshCompleted = CompletableDeferred<Unit>()
+    private val foregroundPriceRefreshPolicy = ForegroundPriceRefreshPolicy()
+    private var foregroundPriceRefreshJob: Job? = null
+    private var foregroundPriceActive = false
     private val incomeAdviceMutex = Mutex()
     private val _incomeAdviceCatalog = MutableStateFlow(loadCachedIncomeAdviceCatalog())
     val incomeAdviceCatalog: StateFlow<CloudflareIncomeAdviceCatalog?> = _incomeAdviceCatalog.asStateFlow()
@@ -888,14 +896,19 @@ class DividendViewModel @JvmOverloads constructor(
             cachedDividendMonths(symbol), dividendEventStore.dividendEventsForSymbol(symbol), LocalDate.now(ZoneId.of("Asia/Tokyo"))
         )
 
-    private fun storeDividendMonths(symbol: String, months: List<Int>, fetchedOnJapanDate: String) {
+    private fun storeDividendMonths(symbol: String, months: List<Int>, fetchedOnJapanDate: String?) {
         val rows = JSONArray()
         months.filter { it in 1..12 }.distinct().sorted().forEach(rows::put)
-        marketPreferences.edit()
-            .putString("dividend_months_$symbol", rows.toString())
-            .putString("dividend_months_fetched_jst_$symbol", fetchedOnJapanDate)
-            .apply()
+        val editor = marketPreferences.edit().putString("dividend_months_$symbol", rows.toString())
+        if (fetchedOnJapanDate != null) editor.putString("dividend_months_fetched_jst_$symbol", fetchedOnJapanDate)
+        editor.apply()
         _dividendEventRevision.update { it + 1 }
+    }
+
+    private fun storeObservedDividendMonths(symbol: String, months: List<Int>, status: String?) {
+        val cached = cachedDividendMonths(symbol)
+        val merged = com.kurogane.dividend.model.DividendMonthResolver.mergeObservedMonths(cached, months, status)
+        if (merged != cached) storeDividendMonths(symbol, merged, null)
     }
 
     private fun applyDividendMonths(symbol: String, months: List<Int>) {
@@ -985,9 +998,20 @@ class DividendViewModel @JvmOverloads constructor(
         return dividendEventStore.upcomingDividendEventForSymbol(normalized)
     }
 
+    private fun dividendHistoryInCooldown(now: Long): Boolean =
+        now < marketPreferences.getLong("dividend_history_retry_after_at", 0L)
+
+    private fun recordDividendHistoryRetryAfter(error: Throwable?) {
+        val seconds = (error as? com.kurogane.dividend.data.MarketHttpException)?.retryAfterSeconds
+        val deadline = dividendHistoryRetryAfterAt(System.currentTimeMillis(), seconds) ?: return
+        val stored = marketPreferences.getLong("dividend_history_retry_after_at", 0L)
+        if (deadline > stored) marketPreferences.edit().putLong("dividend_history_retry_after_at", deadline).apply()
+    }
+
     private suspend fun refreshDividendMonths(symbols: Collection<String>) = dividendMonthRefreshMutex.withLock {
         val today = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString()
         val now = System.currentTimeMillis()
+        if (dividendHistoryInCooldown(now)) return@withLock
         val dueSymbols = symbols.map { it.trim().uppercase(java.util.Locale.ROOT) }
             .distinct()
             .filter { symbol ->
@@ -996,29 +1020,45 @@ class DividendViewModel @JvmOverloads constructor(
                         ?: marketPreferences.getString("dividend_months_fetched_jst_$symbol", null))
             }
         if (dueSymbols.isEmpty()) return@withLock
-        val attemptEditor = marketPreferences.edit()
-        dueSymbols.forEach { symbol ->
-            attemptEditor.putLong("dividend_fetch_attempt_at_$symbol", now)
-                .putString("dividend_fetch_attempt_jst_$symbol", today)
-        }
-        attemptEditor.apply()
         for (batch in dueSymbols.chunked(50)) {
+            if (dividendHistoryInCooldown(System.currentTimeMillis())) break
+            val attemptEditor = marketPreferences.edit()
+            batch.forEach { symbol ->
+                attemptEditor.putLong("dividend_fetch_attempt_at_$symbol", now)
+                    .putString("dividend_fetch_attempt_jst_$symbol", today)
+            }
+            attemptEditor.apply()
             val result = runCatchingCancellable { marketRepository.fetchDividendMonths(batch) }
             if (result.isFailure) {
+                recordDividendHistoryRetryAfter(result.exceptionOrNull())
                 batch.forEach { recordFetchOutcome("dividend_fetch_attempt_at_$it", true) }
                 android.util.Log.w("CloudflareMarket", "配当月の取得に失敗しました", result.exceptionOrNull())
                 continue
             }
-            val monthsBySymbol = result.getOrThrow().monthsBySymbol
-            val eventsBySymbol = result.getOrThrow().eventsBySymbol
+            val history = result.getOrThrow()
             for (symbol in batch) {
-                val months = monthsBySymbol[symbol]
-                recordFetchOutcome("dividend_fetch_attempt_at_$symbol", months == null)
-                if (months == null) continue
-                storeDividendMonths(symbol, months, today)
-                dividendEventStore.storeDividendEvents(symbol, eventsBySymbol[symbol].orEmpty())
-                dividendEventStore.storeUpcomingDividendEvent(symbol, result.getOrThrow().upcomingEventsBySymbol[symbol])
-                marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
+                val months = history.monthsBySymbol[symbol]
+                val status = history.historyStatusBySymbol[symbol]
+                val verified = history.verifiedEventYearsBySymbol[symbol].orEmpty()
+                val asOf = history.asOf
+                val recentYears = setOf(asOf.year, asOf.minusDays(365).year)
+                val complete = months != null && authoritativeHistoryStatus(status) && verified.containsAll(recentYears)
+                recordFetchOutcome("dividend_fetch_attempt_at_$symbol", !complete)
+                if (months == null || (status != null && !authoritativeHistoryStatus(status))) continue
+                if (authoritativeHistoryStatus(status)) {
+                    val events = history.eventsBySymbol[symbol].orEmpty()
+                    dividendEventStore.storeDividendEvents(symbol, events, verified.intersect(recentYears), recentOnly = true)
+                }
+                if (complete) {
+                    storeDividendMonths(symbol, months, today)
+                    dividendEventStore.storeUpcomingDividendEvent(symbol, history.upcomingEventsBySymbol[symbol])
+                    marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
+                } else {
+                    storeObservedDividendMonths(symbol, months, status)
+                    if (authoritativeHistoryStatus(status)) {
+                        history.upcomingEventsBySymbol[symbol]?.let { dividendEventStore.storeUpcomingDividendEvent(symbol, it) }
+                    }
+                }
                 applyDividendMonths(symbol, effectiveDividendMonths(symbol))
             }
         }
@@ -1050,6 +1090,7 @@ class DividendViewModel @JvmOverloads constructor(
 
             val today = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString()
             val now = System.currentTimeMillis()
+            if (dividendHistoryInCooldown(now)) return@withLock false
             val recentAttemptKey = "dividend_fetch_attempt_at_$normalized"
             val recentAttemptDateKey = "dividend_fetch_attempt_jst_$normalized"
             val recentMonthDate = marketPreferences.getString("dividend_months_fetched_jst_$normalized", null)
@@ -1059,11 +1100,12 @@ class DividendViewModel @JvmOverloads constructor(
                 marketPreferences.getLong(recentAttemptKey, 0L),
                 marketPreferences.getString(recentAttemptDateKey, null) ?: recentEventsDate ?: recentMonthDate
             ) && (recentMonthDate != today || recentEventsDate != today)
+            val currentYear = LocalDate.parse(today).year
             val dueYears = years.filter { year ->
                 val fetchedKey = "dividend_year_events_fetched_jst_${normalized}_$year"
                 val attemptKey = "dividend_year_events_attempt_at_${normalized}_$year"
                 marketPreferences.getString(fetchedKey, null) != today &&
-                    now - marketPreferences.getLong(attemptKey, 0L) >= 30_000L
+                    now - marketPreferences.getLong(attemptKey, 0L) >= dividendHistoryRetryDelayMillis(year, currentYear)
             }
             val allYearsFetched = years.all { year ->
                 marketPreferences.getString("dividend_year_events_fetched_jst_${normalized}_$year", null) == today
@@ -1082,6 +1124,7 @@ class DividendViewModel @JvmOverloads constructor(
                 marketRepository.fetchDividendMonths(listOf(normalized), eventYears = dueYears.takeIf { it.isNotEmpty() })
             }
             if (result.isFailure) {
+                recordDividendHistoryRetryAfter(result.exceptionOrNull())
                 android.util.Log.w("CloudflareMarket", "銘柄詳細の配当履歴取得に失敗しました", result.exceptionOrNull())
                 return@withLock false
             }
@@ -1091,73 +1134,79 @@ class DividendViewModel @JvmOverloads constructor(
             if (months == null) {
                 return@withLock false
             }
-            // A partial historical-year response does not describe the full recent month window.
-            val selectedMonths = com.kurogane.dividend.model.DividendMonthResolver.monthsFromResponse(
-                cachedDividendMonths(normalized), months, dueYears, LocalDate.now(ZoneId.of("Asia/Tokyo"))
-            )
-            storeDividendMonths(normalized, selectedMonths, today)
-            applyDividendMonths(normalized, effectiveDividendMonths(normalized))
-
-            var fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+            // Acknowledgement is not evidence of coverage. Only explicitly verified
+            // years may replace existing records or be marked fetched.
+            var fetchedEvents = emptyList<CloudflareDividendEvent>()
             var fetchedYears = emptySet<Int>()
-            var yearFetchFailed = false
+            val status = history.historyStatusBySymbol[normalized]
+            val verified = history.verifiedEventYearsBySymbol[normalized].orEmpty()
+            val asOf = history.asOf
+            val recentYears = setOf(asOf.year, asOf.minusDays(365).year)
+            val completeRecent = dueYears.isEmpty() && authoritativeHistoryStatus(status) &&
+                verified.containsAll(recentYears)
             if (dueYears.isNotEmpty()) {
                 val acknowledgedYears = history.requestedEventYearsBySymbol[normalized]?.toSet()
                 if (acknowledgedYears == dueYears.toSet()) {
-                    val historyStatus = history.historyStatusBySymbol[normalized] ?: "not_fetched"
-                    if (fetchedEvents.isEmpty() && historyStatus in setOf("not_fetched", "failed", "unavailable")) {
-                        yearFetchFailed = true
-                    } else {
-                        fetchedYears = dueYears.toSet()
+                    if (authoritativeHistoryStatus(status)) {
+                        fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+                        fetchedYears = verified.intersect(dueYears.toSet())
                     }
-                } else {
-                    // Older deployed Workers ignore event_years. Fall back to their supported single-year query.
-                    val yearlyResults = supervisorScope {
-                        dueYears.map { year ->
-                            async {
-                                year to runCatchingCancellable {
-                                    marketRepository.fetchDividendMonths(listOf(normalized), eventYear = year)
-                                }
+                } else if (status != null) {
+                    // Legacy V2 Workers ignore event_years. Keep their single-year query
+                    // compatible, but never assume omitted coverage or erase cached history.
+                    val yearlyResults = buildList {
+                        // Sequential compatibility requests stop on a rate-limit
+                        // response instead of issuing the remaining years at once.
+                        for (year in dueYears) {
+                            if (dividendHistoryInCooldown(System.currentTimeMillis())) break
+                            val result = runCatchingCancellable {
+                                marketRepository.fetchDividendMonths(listOf(normalized), eventYear = year)
                             }
-                        }.awaitAll()
-                    }
-                    val successfulResults = yearlyResults.mapNotNull { (year, yearResult) ->
-                        val yearHistory = yearResult.getOrNull() ?: return@mapNotNull null
-                        val events = yearHistory.eventsBySymbol[normalized].orEmpty()
-                        val status = yearHistory.historyStatusBySymbol[normalized] ?: "not_fetched"
-                        if (events.isEmpty() && status in setOf("not_fetched", "failed", "unavailable")) {
-                            null
-                        } else {
-                            year to yearHistory
+                            recordDividendHistoryRetryAfter(result.exceptionOrNull())
+                            add(year to result)
                         }
                     }
-                    fetchedYears = successfulResults.map { it.first }.toSet()
-                    fetchedEvents = successfulResults.flatMap { (_, yearHistory) ->
-                        yearHistory.eventsBySymbol[normalized].orEmpty()
+                    val validResults = yearlyResults.mapNotNull { (year, result) ->
+                        val row = result.getOrNull() ?: return@mapNotNull null
+                        if (!authoritativeHistoryStatus(row.historyStatusBySymbol[normalized])) null else year to row
                     }
-                    yearFetchFailed = fetchedYears.size != dueYears.size
+                    fetchedYears = validResults.filter { (year, row) ->
+                        year in row.verifiedEventYearsBySymbol[normalized].orEmpty()
+                    }.map { it.first }.toSet()
+                    fetchedEvents = validResults.flatMap { (year, row) ->
+                        row.eventsBySymbol[normalized].orEmpty().filter { it.date.year == year }
+                    }
                 }
+                if (fetchedYears.isNotEmpty() || fetchedEvents.isNotEmpty()) {
+                    dividendEventStore.storeDividendEvents(normalized, fetchedEvents, fetchedYears)
+                }
+            } else if (authoritativeHistoryStatus(status)) {
+                fetchedEvents = history.eventsBySymbol[normalized].orEmpty()
+                dividendEventStore.storeDividendEvents(normalized, fetchedEvents,
+                    verified.intersect(recentYears), recentOnly = true)
+            }
+            if (completeRecent) {
+                storeDividendMonths(normalized, months, today)
+                dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
             } else {
-                val historyStatus = history.historyStatusBySymbol[normalized] ?: "not_fetched"
-                if (fetchedEvents.isEmpty() && historyStatus in setOf("not_fetched", "failed", "unavailable")) {
-                    return@withLock false
+                // A legacy month-only response ignores requested years; a V2
+                // partial historical response must cover the recent window before
+                // its months can inform the recent-month display.
+                if (status == null || dueYears.isEmpty() || dueYears.containsAll(recentYears)) {
+                    storeObservedDividendMonths(normalized, months, status)
+                }
+                if (authoritativeHistoryStatus(status)) {
+                    history.upcomingEventsBySymbol[normalized]?.let { dividendEventStore.storeUpcomingDividendEvent(normalized, it) }
                 }
             }
-
-            if (dueYears.isEmpty()) {
-                dividendEventStore.storeDividendEvents(normalized, fetchedEvents)
-            } else if (fetchedYears.isNotEmpty()) {
-                dividendEventStore.storeDividendEvents(normalized, fetchedEvents, fetchedYears)
-            }
-            // Newly fetched history can fill an empty month list without inventing events.
             applyDividendMonths(normalized, effectiveDividendMonths(normalized))
-            dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
             val successEditor = marketPreferences.edit()
-                .putString("dividend_events_fetched_jst_$normalized", today)
+            if (completeRecent) successEditor.putString("dividend_events_fetched_jst_$normalized", today)
             fetchedYears.forEach { year ->
                 successEditor.putString("dividend_year_events_fetched_jst_${normalized}_$year", today)
             }
             successEditor.apply()
+            val yearFetchFailed = dueYears.any { it !in fetchedYears }
 
             !yearFetchFailed && years.all { year ->
                 marketPreferences.getString("dividend_year_events_fetched_jst_${normalized}_$year", null) == today
@@ -1431,8 +1480,8 @@ class DividendViewModel @JvmOverloads constructor(
         }
     }
 
-    fun saveDividendHistoryOverrides(code: String, overrides: List<DividendHistoryOverride>) {
-        val normalized = normalizeJapaneseSecurityCode(code)
+    fun saveDividendHistoryOverrides(code: String, editedYears: Set<Int>, overrides: List<DividendHistoryOverride>) {
+        val normalized = PortfolioMath.normalizeCode(code).removeSuffix(".T")
         if (!normalized.matches(Regex("[A-Z0-9]{4,5}"))) return
         val valid = overrides.distinctBy { it.year }.filter { row ->
             row.year in 1900..2100 && (row.hasStockPriceOverride || row.hasAnnualDividendOverride) &&
@@ -1441,7 +1490,8 @@ class DividendViewModel @JvmOverloads constructor(
         }.sortedBy { it.year }
         _dividendHistoryOverrides.update { current ->
             current.toMutableMap().apply {
-                if (valid.isEmpty()) remove(normalized) else put(normalized, valid)
+                val merged = mergeDividendHistoryOverrides(current[normalized].orEmpty(), editedYears, valid)
+                if (merged.isEmpty()) remove(normalized) else put(normalized, merged)
             }
         }
         viewModelScope.launch {
@@ -1500,7 +1550,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     fun cachedCloudflareSearchMatches(query: String): List<CloudflareSearchHit> =
         marketRepository.cachedSearchMatches(query).map { hit ->
-            hit.copy(name = japaneseDisplayName(hit.code, hit.name))
+            hit.copy(name = if (hit.listingStatus == "active") hit.name else japaneseDisplayName(hit.code, hit.name))
         }
 
     suspend fun searchCloudflareSecurities(query: String): List<CloudflareSearchHit> {
@@ -1508,7 +1558,7 @@ class DividendViewModel @JvmOverloads constructor(
         val industries = withContext(Dispatchers.IO) { runCatching { Tse33IndustryMaster.industries(getApplication()) }.getOrDefault(emptyMap()) }
         return hits.map { hit ->
             hit.copy(
-                name = japaneseDisplayName(hit.code, hit.name),
+                name = if (hit.listingStatus == "active") hit.name else japaneseDisplayName(hit.code, hit.name),
                 industry = industries[hit.code.take(4).uppercase(java.util.Locale.ROOT)]
             )
         }
@@ -1542,7 +1592,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun registerResolvedAllocations(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, replaceExisting: Boolean = false): Boolean {
         restoration.await()
-        if (security != null && !security.code.equals(code, true)) return false
+        if (security != null && (!security.code.equals(code, true) || security.identityStatus == "review_required")) return false
         val registered = saveMutex.withLock {
             // Publish only after a durable save. Once writing starts, finish the transaction even
             // if the sheet closes; otherwise a retry could add the same shares twice.
@@ -1633,6 +1683,12 @@ class DividendViewModel @JvmOverloads constructor(
             marketPriceChangePercent = json.doubleOrNull("market_price_change_percent"),
             marketPriceDate = json.stringOrNull("market_price_date"),
             marketPriceCurrency = json.stringOrNull("market_price_currency"),
+            listingStatus = json.stringOrNull("listing_status"),
+            listingCheckedAt = json.stringOrNull("listing_checked_at"),
+            quoteStatus = json.stringOrNull("quote_status"),
+            edinetCode = json.stringOrNull("edinet_code"),
+            isin = json.stringOrNull("isin"),
+            identityStatus = json.stringOrNull("identity_status"),
             industry = json.stringOrNull("industry"),
             marketYieldRate = json.doubleOrNull("market_yield_rate"),
             isNoDividendConfirmed = json.optBoolean("is_no_dividend_confirmed"),
@@ -1694,6 +1750,12 @@ class DividendViewModel @JvmOverloads constructor(
             put("market_price_change_percent", security.marketPriceChangePercent ?: JSONObject.NULL)
             put("market_price_date", security.marketPriceDate ?: JSONObject.NULL)
             put("market_price_currency", security.marketPriceCurrency ?: JSONObject.NULL)
+            put("listing_status", security.listingStatus ?: JSONObject.NULL)
+            put("listing_checked_at", security.listingCheckedAt ?: JSONObject.NULL)
+            put("quote_status", security.quoteStatus ?: JSONObject.NULL)
+            put("edinet_code", security.edinetCode ?: JSONObject.NULL)
+            put("isin", security.isin ?: JSONObject.NULL)
+            put("identity_status", security.identityStatus ?: JSONObject.NULL)
             put("is_no_dividend_confirmed", security.isNoDividendConfirmed)
             put("has_dividend_status", security.hasDividendStatus)
             put("data_retrieval", retrieval ?: JSONObject.NULL)
@@ -1709,6 +1771,9 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     private fun cacheSecurityQuoteValues(security: CloudflareSecurity) {
+        // Removal from the source universe is not evidence of zero prices or dividends.
+        // Preserve the existing local observation; lifecycle metadata is cached separately.
+        if (security.listingStatus == "inactive" || security.identityStatus == "review_required") return
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
             val cachedPrices = quoteReader.readCachedPrices()
@@ -1813,9 +1878,18 @@ class DividendViewModel @JvmOverloads constructor(
                     quoteReader.readCachedPrices()[normalized] == null
                 recordFetchOutcome(attemptKey, missingPrice)
             }.getOrNull() ?: return cached
-            val enriched = withContext(Dispatchers.IO) {
+            val prior = cached
+            val mismatch = prior?.identityStatus == "review_required" || fetched.identityStatus == "review_required" ||
+                (prior?.edinetCode != null && fetched.edinetCode != null && prior.edinetCode != fetched.edinetCode) ||
+                (prior?.isin != null && fetched.isin != null && prior.isin != fetched.isin)
+            val enriched = if (mismatch) {
+                // Never relabel or import another issuer into existing local records.
+                (prior ?: fetched).copy(identityStatus = "review_required", quoteStatus = "unavailable",
+                    marketPrice = null, marketPriceDate = null, annualDividendPerShare = null,
+                    marketYieldRate = null, isNoDividendConfirmed = false, hasDividendStatus = false)
+            } else withContext(Dispatchers.IO) {
                 fetched.copy(
-                    name = japaneseDisplayName(fetched.code, fetched.name),
+                    name = if (fetched.listingStatus == "active") fetched.name else japaneseDisplayName(fetched.code, fetched.name),
                     industry = runCatching {
                         Tse33IndustryMaster.industries(getApplication())[fetched.code.take(4).uppercase(java.util.Locale.ROOT)]
                     }.getOrNull()
@@ -1854,6 +1928,7 @@ class DividendViewModel @JvmOverloads constructor(
         } else {
             cached
         } ?: return null
+        if (security.identityStatus == "review_required") return security
         if ((security.annualDividendPerShare ?: 0.0) <= 0.0) {
             runCatchingCancellable { fetchFinancialData(security.code) }
         }
@@ -1912,10 +1987,10 @@ class DividendViewModel @JvmOverloads constructor(
     fun cachedMonthlyPriceHistory(codes: List<String>, months: List<String>): List<CloudflareMonthlyPriceSeries> {
         val requestedMonths = months.toSet()
         return codes.distinct().mapNotNull { code ->
-            readCachedMonthlyPrices(code).values
-                .filter { it.month in requestedMonths }
-                .takeIf { it.isNotEmpty() }
-                ?.let { prices -> CloudflareMonthlyPriceSeries(code, prices.sortedBy { it.month }) }
+            val unverified = readUnverifiedMonthlyPrices(code).intersect(requestedMonths)
+            val prices = readCachedMonthlyPrices(code).values.filter { it.month in requestedMonths && it.month !in unverified }
+            if (prices.isEmpty() && unverified.isEmpty()) null
+            else CloudflareMonthlyPriceSeries(code, prices.sortedBy { it.month }, unverified)
         }
     }
 
@@ -2005,9 +2080,7 @@ class DividendViewModel @JvmOverloads constructor(
                     attemptEditor.apply()
                     try {
                         marketRepository.fetchMonthlyPriceHistory(codesForBatch, monthsForBatch).forEach { series ->
-                            val merged = readCachedMonthlyPrices(series.code).toMutableMap()
-                            series.prices.forEach { price -> merged[price.month] = price }
-                            if (merged.isNotEmpty()) saveCachedMonthlyPrices(series.code, merged)
+                            saveCachedMonthlyPrices(series.code, series.prices.associateBy { it.month }, series.unverifiedMonths)
                         }
                         codesForBatch.forEach { code -> monthBatch.filter { it in missingByCode[code].orEmpty() }.forEach { month ->
                             recordFetchOutcome("monthly_price_fetch_attempt_at_${code}_$month", false)
@@ -2031,27 +2104,76 @@ class DividendViewModel @JvmOverloads constructor(
             val month = row.optString("month")
             val date = row.optString("date")
             val close = row.optDouble("close", Double.NaN)
-            if (month.matches(Regex("\\d{4}-(0[1-9]|1[0-2])")) && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && close.isFinite() && close > 0.0)
-                com.kurogane.dividend.data.CloudflareMonthlyPrice(month, date, close) else null
+            val isReferenceMonth = !month.endsWith("-12")
+            val verifiedReference = row.optBoolean("verified_reference_month")
+            if (month.matches(Regex("\\d{4}-(0[1-9]|1[0-2])")) && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && close.isFinite() && close > 0.0 &&
+                (!isReferenceMonth || (verifiedReference && date.startsWith("$month-") && runCatching { LocalDate.parse(date) }.isSuccess)))
+                com.kurogane.dividend.data.CloudflareMonthlyPrice(month, date, close, verifiedReferenceMonth = isReferenceMonth) else null
         }.associateBy { it.month }
     }.getOrDefault(emptyMap())
 
-    private fun saveCachedMonthlyPrices(code: String, prices: Map<String, com.kurogane.dividend.data.CloudflareMonthlyPrice>) {
-        val merged = readCachedMonthlyPrices(code).toMutableMap().apply { putAll(prices) }
+    private fun saveCachedMonthlyPrices(code: String, prices: Map<String, com.kurogane.dividend.data.CloudflareMonthlyPrice>,
+                                        unverifiedMonths: Set<String> = emptySet()) {
         val current = readCachedMonthlyPrices(code)
-        if (merged == current) return
+        val priorUnverified = readUnverifiedMonthlyPrices(code)
+        val unverified = (priorUnverified - prices.keys) + unverifiedMonths
+        val merged = mergeMonthlyPriceCache(current, prices, unverified)
+        if (merged == current && unverified == priorUnverified) return
         val rows = JSONArray().apply {
-            merged.values.sortedBy { it.month }.forEach { put(JSONObject().put("month", it.month).put("date", it.date).put("close", it.close)) }
+            merged.values.sortedBy { it.month }.forEach { put(JSONObject().put("month", it.month).put("date", it.date).put("close", it.close)
+                .put("verified_reference_month", it.verifiedReferenceMonth)) }
         }
-        marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString()).apply()
+        marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString())
+            .putStringSet("monthly_prices_unverified_v2_$code", unverified).apply()
     }
 
-    private suspend fun refreshMarketPricesIfDue(onStartup: Boolean = false, pricesOnly: Boolean = false) =
-        marketCatalogRefreshGate.withLock { refreshMarketPricesWhileLocked(onStartup, pricesOnly) }
+    private fun readUnverifiedMonthlyPrices(code: String): Set<String> =
+        marketPreferences.getStringSet("monthly_prices_unverified_v2_$code", emptySet()).orEmpty().toSet()
 
-    private suspend fun refreshMarketPricesWhileLocked(onStartup: Boolean, pricesOnly: Boolean) {
+    internal fun setForegroundPriceActive(active: Boolean) {
+        foregroundPriceActive = active
+    }
+
+    /** Called by the activity only while resumed; an in-flight check may finish after pause. */
+    internal fun refreshForegroundPrices(): Job {
+        foregroundPriceRefreshJob?.takeIf { it.isActive }?.let { return it }
+        return viewModelScope.launch {
+            if (!refreshOnStart) return@launch
+            restoration.await()
+            startupPriceRefreshCompleted.await()
+            marketCatalogRefreshGate.withLock {
+                // Waiting for startup or a competing price refresh can outlive onPause.
+                // Do not begin new foreground network work after leaving the activity.
+                if (foregroundPriceActive) {
+                    refreshMarketPricesWhileLocked(onStartup = true, pricesOnly = true, foreground = true)
+                }
+            }
+        }.also { foregroundPriceRefreshJob = it }
+    }
+
+    internal fun nextForegroundPriceCheckAt(): Long = ForegroundPriceRefreshPolicy.nextCheckAt(
+        priceClock(),
+        marketPreferences.getLong("last_price_fetch_attempt_at", marketPreferences.getLong("last_price_fetch_at", 0L)),
+        marketPreferences.getString("last_price_fetch_attempt_jst_date", null)
+            ?: marketPreferences.getString("last_price_fetch_jst_date", null),
+        marketPreferences.getString("last_price_fetch_status", null)
+    )
+
+    private suspend fun refreshMarketPricesIfDue(onStartup: Boolean = false, pricesOnly: Boolean = false) =
+        marketCatalogRefreshGate.withLock {
+            try {
+                refreshMarketPricesWhileLocked(onStartup, pricesOnly)
+            } finally {
+                if (onStartup) {
+                    foregroundPriceRefreshPolicy.recordCheck(priceClock(), elapsedClock())
+                    startupPriceRefreshCompleted.complete(Unit)
+                }
+            }
+        }
+
+    private suspend fun refreshMarketPricesWhileLocked(onStartup: Boolean, pricesOnly: Boolean, foreground: Boolean = false) {
         val generation = dataGeneration.get()
-        val now = System.currentTimeMillis()
+        val now = priceClock()
         val lastFetchAt = marketPreferences.getLong(
             "last_price_fetch_attempt_at",
             marketPreferences.getLong("last_price_fetch_at", 0L)
@@ -2066,7 +2188,14 @@ class DividendViewModel @JvmOverloads constructor(
             now, lastFetchAt, lastFetchJstDate, marketPreferences.getString("last_price_fetch_status", null),
             priceRetryAfterAt
         ) else MarketFetchPolicy.shouldFetch(now, lastFetchAt, lastFetchJstDate, priceFetchFailed, priceRetryAfterAt)
-        val needsIrbankYieldRefresh = marketPreferences.getInt("irbank_yield_contract_version", 0) < IRBANK_YIELD_CONTRACT_VERSION
+        if (foreground) {
+            // Coalesce startup/resume/clock events while preserving the existing daily gate.
+            if (lastFetchJstDate != null && lastFetchJstDate > PriceRefreshPolicy.japanDate(now)) return
+            if (!foregroundPriceRefreshPolicy.shouldCheck(now, elapsedClock(), regularPriceRefreshDue)) return
+            foregroundPriceRefreshPolicy.recordCheck(now, elapsedClock())
+        }
+        val needsIrbankYieldRefresh = !foreground &&
+            marketPreferences.getInt("irbank_yield_contract_version", 0) < IRBANK_YIELD_CONTRACT_VERSION
         val notificationPriceCodes = NotificationPriceTargets.japaneseCodes(_holdings.value, _watchlist.value).toSet()
         val checkedRun = marketPreferences.getString("checked_price_run_id",
             marketPreferences.getString("applied_price_run_id", null))
@@ -2074,13 +2203,22 @@ class DividendViewModel @JvmOverloads constructor(
         val probe = if (onStartup && !regularPriceRefreshDue && !priceFetchFailed && notificationPriceCodes.isNotEmpty()) {
             runCatchingCancellable {
                 marketRepository.fetchTargetedPriceSnapshot(listOf(notificationPriceCodes.first()))
+            }.onFailure {
+                foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(),
+                    (it as? com.kurogane.dividend.data.MarketHttpException)?.retryAfterSeconds)
+            }.onSuccess {
+                foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(), it.retryAfterSeconds)
             }.getOrNull()
         } else null
+        if (foreground && probe != null && (!probe.isComplete || (probe.retryAfterSeconds ?: 0L) > 0L)) return
         if (generation != dataGeneration.get()) return
         val changedRun = probe?.generation?.let {
             it != checkedRun && (checkedRun == null || it.take(10) >= checkedRun.take(10))
         } == true
-        val shouldFetchPrices = regularPriceRefreshDue || changedRun
+        val changedIdentityReview = probe?.identityReviewRevision?.let {
+            it != marketPreferences.getString("checked_identity_review_revision", null)
+        } == true
+        val shouldFetchPrices = regularPriceRefreshDue || changedRun || changedIdentityReview
         if (pricesOnly && !shouldFetchPrices) return
         val needsAnnualDpsRefresh = marketPreferences.getInt("annual_dps_contract_version", 0) < ANNUAL_DPS_CONTRACT_VERSION
         val dpsAttemptKey = "annual_dps_contract_refresh_attempt_at"
@@ -2117,6 +2255,20 @@ class DividendViewModel @JvmOverloads constructor(
                 snapshot
             }
         } else null
+        val identitySnapshot = targetedPriceSnapshot?.getOrNull() ?: probe
+        identitySnapshot?.identityReviewCodes?.intersect(notificationPriceCodes)?.forEach { code ->
+            val prior = cachedCloudflareSecurity(code)
+            val name = prior?.name ?: _holdings.value.firstOrNull { normalizeJapaneseSecurityCode(it.code) == code }?.name ?: code
+            val marker = (prior ?: CloudflareSecurity(code, name, null, null)).copy(
+                identityStatus = "review_required", quoteStatus = "unavailable", marketPrice = null,
+                marketPriceDate = null, annualDividendPerShare = null, marketYieldRate = null,
+                isNoDividendConfirmed = false, hasDividendStatus = false
+            )
+            cacheCloudflareSecuritySnapshot(marker)
+        }
+        identitySnapshot?.takeIf { it.isComplete }?.identityReviewRevision?.let {
+            marketPreferences.edit().putString("checked_identity_review_revision", it).apply()
+        }
         val heldCodeSet = heldCodes.toSet()
         val reusedHeldQuotes = targetedPriceSnapshot?.getOrNull()?.quotes
             ?.filterKeys { it in heldCodeSet }
@@ -2309,10 +2461,11 @@ class DividendViewModel @JvmOverloads constructor(
                 val dividendJson = JSONObject().apply { cachedDividendsPerShare.forEach { (code, dps) -> put(code, dps) } }
                 val noDividendJson = JSONArray().apply { cachedNoDividendCodes.sorted().forEach { put(it) } }
                 val dividendStatusJson = JSONArray().apply { cachedDividendStatusCodes.sorted().forEach { put(it) } }
+                foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(), notificationRetryAfterSeconds)
                 val retryAfterAt = notificationRetryAfterSeconds
                     ?.coerceIn(1L, MAX_PRICE_RETRY_AFTER_SECONDS)
-                    ?.let { seconds -> System.currentTimeMillis() + seconds * 1_000L } ?: 0L
-                val completedAt = System.currentTimeMillis()
+                    ?.let { seconds -> priceClock() + seconds * 1_000L } ?: 0L
+                val completedAt = priceClock()
                 marketPreferences.edit()
                     .putString("prices", json.toString())
                     .putString("published_jp_quotes_v1", encodedQuoteCache.toString())
@@ -2363,10 +2516,11 @@ class DividendViewModel @JvmOverloads constructor(
                     notificationRetryAfterSeconds ?: 0L,
                     (error as? com.kurogane.dividend.data.MarketHttpException)?.retryAfterSeconds ?: 0L
                 ).takeIf { it > 0L }
+                foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(), notificationRetryAfterSeconds)
                 val retryAfterAt = notificationRetryAfterSeconds
                     ?.coerceIn(1L, MAX_PRICE_RETRY_AFTER_SECONDS)
-                    ?.let { seconds -> System.currentTimeMillis() + seconds * 1_000L } ?: 0L
-                val completedAt = System.currentTimeMillis()
+                    ?.let { seconds -> priceClock() + seconds * 1_000L } ?: 0L
+                val completedAt = priceClock()
                 marketPreferences.edit()
                     .putLong("last_price_fetch_attempt_at", completedAt)
                     .putString("last_price_fetch_attempt_jst_date", PriceRefreshPolicy.japanDate(completedAt))
@@ -2581,7 +2735,7 @@ class DividendViewModel @JvmOverloads constructor(
     private val holdingAllocator = HoldingAllocator({ _watchlist.value }, quoteReader::readCachedPrices)
 
     private fun allocatedHolding(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, holdings: List<Holding>, replaceExisting: Boolean = false): Holding? {
-        if (!restoration.isCompleted || holdingsLoadFailed) return null
+        if (!restoration.isCompleted || holdingsLoadFailed || security?.identityStatus == "review_required") return null
         return holdingAllocator.allocate(code, allocations, security, holdings, replaceExisting)
     }
 

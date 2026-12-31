@@ -27,7 +27,9 @@ data class CloudflareSearchHit(
     val industry: String? = null,
     val marketYieldRate: Double? = null,
     val isNoDividendConfirmed: Boolean = false,
-    val yieldSource: String? = null
+    val yieldSource: String? = null,
+    val listingStatus: String? = null,
+    val quoteDate: String? = null
 )
 
 data class CloudflareSearchQuote(
@@ -48,6 +50,18 @@ internal class SearchResultCache(
 ) {
     private data class Entry(val loadedAt: Long, val hits: List<CloudflareSearchHit>)
     private val entries = LinkedHashMap<String, Entry>(16, 0.75f, true)
+
+    private var generation: String? = null
+
+    @Synchronized fun observeGeneration(value: String?) {
+        if (value.isNullOrBlank()) return
+        if (generation != value) entries.clear()
+        generation = value
+    }
+
+    @Synchronized fun forgetCode(code: String) {
+        entries.entries.removeAll { entry -> entry.value.hits.any { it.code == code } }
+    }
 
     @Synchronized fun get(query: String): List<CloudflareSearchHit>? {
         val entry = entries[query] ?: return null
@@ -84,7 +98,7 @@ internal class SearchResultCache(
         // Search identity can be retained longer than market values. Quotes are refreshed separately.
         entries[query] = Entry(nowMillis(), hits.map { hit ->
             hit.copy(cachedPrice = null, annualDividendPerShare = null, marketYieldRate = null,
-                isNoDividendConfirmed = false, yieldSource = null)
+                isNoDividendConfirmed = false, yieldSource = null, quoteDate = null)
         })
         while (entries.size > maxEntries) entries.remove(entries.keys.first())
     }
@@ -140,7 +154,13 @@ data class CloudflareSecurity(
     val marketPriceChange: Double? = null,
     val marketPriceChangePercent: Double? = null,
     val marketPriceDate: String? = null,
-    val marketPriceCurrency: String? = null
+    val marketPriceCurrency: String? = null,
+    val listingStatus: String? = null,
+    val listingCheckedAt: String? = null,
+    val quoteStatus: String? = null,
+    val edinetCode: String? = null,
+    val isin: String? = null,
+    val identityStatus: String? = null
 )
 
 data class CloudflareDataRetrieval(
@@ -203,7 +223,9 @@ data class CloudflarePriceCatalogSnapshot(
     val marketDataDate: String?,
     val generation: String? = null,
     val isComplete: Boolean = true,
-    val retryAfterSeconds: Long? = null
+    val retryAfterSeconds: Long? = null,
+    val identityReviewRevision: String? = null,
+    val identityReviewCodes: Set<String> = emptySet()
 )
 
 data class CloudflareIncomeAdviceCandidate(
@@ -246,13 +268,25 @@ data class CloudflarePopularStocksPage(
 data class CloudflareMonthlyPrice(
     val month: String,
     val date: String,
-    val close: Double
+    val close: Double,
+    val verifiedReferenceMonth: Boolean = false
 )
 
 data class CloudflareMonthlyPriceSeries(
     val code: String,
-    val prices: List<CloudflareMonthlyPrice>
+    val prices: List<CloudflareMonthlyPrice>,
+    val unverifiedMonths: Set<String> = emptySet()
 )
+
+/** Explicit server invalidation is distinct from an omitted/not-yet-collected month. */
+internal fun mergeMonthlyPriceCache(
+    current: Map<String, CloudflareMonthlyPrice>,
+    incoming: Map<String, CloudflareMonthlyPrice>,
+    unverifiedMonths: Set<String>
+): Map<String, CloudflareMonthlyPrice> = current.toMutableMap().apply {
+    putAll(incoming)
+    unverifiedMonths.forEach { remove(it) }
+}
 
 data class CloudflareShareSplitEvent(
     val date: LocalDate,
@@ -271,7 +305,8 @@ data class CloudflareDividendMonths(
     val eventsBySymbol: Map<String, List<CloudflareDividendEvent>> = emptyMap(),
     val upcomingEventsBySymbol: Map<String, CloudflareUpcomingDividendEvent> = emptyMap(),
     val historyStatusBySymbol: Map<String, String> = emptyMap(),
-    val requestedEventYearsBySymbol: Map<String, List<Int>> = emptyMap()
+    val requestedEventYearsBySymbol: Map<String, List<Int>> = emptyMap(),
+    val verifiedEventYearsBySymbol: Map<String, Set<Int>> = emptyMap()
 )
 
 data class CloudflareDividendEvent(
@@ -315,6 +350,9 @@ class CloudflareMarketRepository(
         searchResults.get(key)?.let { return@withContext it }
         val encoded = URLEncoder.encode(key, Charsets.UTF_8.name())
         val root = getJson("/api/v1/security-search?q=$encoded")
+        searchResults.observeGeneration(root.stringOrNull("generation")?.let {
+            "$it|"+(root.stringOrNull("identity_review_revision") ?: "")
+        })
         val rows = root.optJSONArray("items") ?: return@withContext emptyList()
         val hits = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
@@ -330,7 +368,9 @@ class CloudflareMarketRepository(
                     annualDividendPerShare = row.annualDividendPerShareOrNull(),
                     marketYieldRate = row.numberOrNull("yield_rate")?.takeIf { it in 0.0..100.0 },
                     isNoDividendConfirmed = row.hasConfirmedNoDividend(),
-                    yieldSource = row.stringOrNull("yield_source")
+                    yieldSource = row.stringOrNull("yield_source"),
+                    listingStatus = row.stringOrNull("listing_status"),
+                    quoteDate = row.stringOrNull("quote_date")
                 )
             }
         }
@@ -440,6 +480,9 @@ class CloudflareMarketRepository(
     }
 
     private fun cacheSearchCatalog(root: JSONObject, loadedAt: Long): Map<String, CloudflareSearchQuote> {
+        searchResults.observeGeneration(root.stringOrNull("generation")?.let {
+            "$it|"+(root.stringOrNull("identity_review_revision") ?: "")
+        })
         val rows = root.optJSONArray("items")
             ?: throw IOException("Cloudflareの銘柄カタログにitemsがありません")
         val quotes = buildMap {
@@ -509,7 +552,20 @@ class CloudflareMarketRepository(
         val irbankDividend = dividend?.takeIf {
             it.has("yield_basis") || it.has("trailing_12_month_per_share") || it.optJSONObject("field_status") != null
         }
-        val catalogQuote = if (allowCatalogFallback) runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
+        val listingStatus = root.stringOrNull("listing_status")
+        val identityStatus = root.stringOrNull("identity_status")
+        if (listingStatus == "inactive" || identityStatus == "review_required") searchResults.forgetCode(normalized)
+        // Explicitly unavailable current listings must not be resurrected from an older bulk quote cache.
+        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && identityStatus != "review_required" &&
+            root.stringOrNull("quote_status") != "unavailable") runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
+        require(root.optString("code", normalized).equals(normalized, true)) { "Security response code mismatch" }
+        if (identityStatus == "review_required") return@withContext CloudflareSecurity(
+            code = normalized, name = root.optString("name").ifBlank { normalized },
+            annualDividendPerShare = null, marketPrice = null,
+            listingStatus = listingStatus, listingCheckedAt = root.stringOrNull("listing_checked_at"),
+            quoteStatus = "unavailable", edinetCode = root.stringOrNull("edinet_code"),
+            isin = root.stringOrNull("isin"), identityStatus = identityStatus
+        )
         val marketQuote = root.optJSONObject("market_price")
         val detailPrice = marketQuote?.numberOrNull("close")
             ?: root.numberOrNull("market_price")
@@ -551,6 +607,12 @@ class CloudflareMarketRepository(
                         !root.hasDividendStatus() || it.yieldSource == "yfinance_reported_dividendYield"
                     }?.yieldRate,
             marketYieldSource = root.stringOrNull("market_yield_source") ?: catalogQuote?.yieldSource,
+            listingStatus = listingStatus,
+            listingCheckedAt = root.stringOrNull("listing_checked_at"),
+            quoteStatus = root.stringOrNull("quote_status"),
+            edinetCode = root.stringOrNull("edinet_code"),
+            isin = root.stringOrNull("isin"),
+            identityStatus = identityStatus,
             isNoDividendConfirmed = if (root.hasDividendStatus()) root.hasConfirmedNoDividend()
                 else catalogQuote?.isNoDividendConfirmed == true,
             hasDividendStatus = root.hasDividendStatus() || catalogQuote?.hasDividendStatus == true,
@@ -662,6 +724,9 @@ class CloudflareMarketRepository(
 
         val requestedDate = marketDataDate.toString()
         var generation = expectedRunId
+        var identityRevision: String? = null
+        var identityRevisionObserved = false
+        val identityCodes = linkedSetOf<String>()
         val quotes = linkedMapOf<String, CloudflareMarketQuote>()
         for (batch in requestedCodes.chunked(NOTIFICATION_PRICE_BATCH_SIZE)) {
             val requestBody = JSONObject()
@@ -687,19 +752,23 @@ class CloudflareMarketRepository(
                 val retryable = error.status == 408 || error.status == 425 || error.status == 429 || error.status in 500..599
                 if (generation == null || !retryable) throw error
                 return@withContext CloudflarePriceCatalogSnapshot(
-                    quotes = quotes.toMap(),
+                    quotes = quotes.filterKeys { it !in identityCodes },
                     marketDataDate = generation.take(10),
                     generation = generation,
                     isComplete = false,
-                    retryAfterSeconds = error.retryAfterSeconds
+                    retryAfterSeconds = error.retryAfterSeconds,
+                    identityReviewRevision = identityRevision,
+                    identityReviewCodes = identityCodes.toSet()
                 )
             } catch (error: IOException) {
                 if (generation == null) throw error
                 return@withContext CloudflarePriceCatalogSnapshot(
-                    quotes = quotes.toMap(),
+                    quotes = quotes.filterKeys { it !in identityCodes },
                     marketDataDate = generation.take(10),
                     generation = generation,
-                    isComplete = false
+                    isComplete = false,
+                    identityReviewRevision = identityRevision,
+                    identityReviewCodes = identityCodes.toSet()
                 )
             }
             val responseGeneration = response.optString("run_id").trim()
@@ -714,9 +783,22 @@ class CloudflareMarketRepository(
                 throw IOException("Cloudflareの銘柄別価格応答でカタログ世代が一致しません")
             }
             generation = responseGeneration
+            val responseIdentityRevision = response.stringOrNull("identity_review_revision")
+            if (identityRevisionObserved && identityRevision != responseIdentityRevision)
+                throw IOException("Issuer identity review revision changed during price refresh")
+            identityRevision = responseIdentityRevision
+            identityRevisionObserved = true
+            response.optJSONArray("identity_review_codes")?.let { rows ->
+                for (i in 0 until rows.length()) {
+                    val code = rows.optString(i)
+                    if (isSecurityCode(code)) identityCodes += code
+                }
+            }
+            searchResults.observeGeneration("$generation|"+(identityRevision ?: ""))
             // Do not keep requesting additional batches if today's catalog is not published yet.
             if (requireExactSession && responseMarketDate != requestedDate) {
-                return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), responseMarketDate, generation)
+                return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), responseMarketDate, generation,
+                    identityReviewRevision = identityRevision, identityReviewCodes = identityCodes.toSet())
             }
 
             val items = response.optJSONArray("items")
@@ -747,7 +829,8 @@ class CloudflareMarketRepository(
                 )
             }
         }
-        CloudflarePriceCatalogSnapshot(quotes, generation?.take(10), generation)
+        CloudflarePriceCatalogSnapshot(quotes.filterKeys { it !in identityCodes }, generation?.take(10), generation,
+            identityReviewRevision = identityRevision, identityReviewCodes = identityCodes.toSet())
     }
 
     private fun isIsoDate(value: String): Boolean = runCatching {
@@ -860,17 +943,26 @@ class CloudflareMarketRepository(
             val code = row.optString("code").trim().uppercase(java.util.Locale.ROOT).removeSuffix(".T")
             if (code !in normalizedCodes) return@mapNotNull null
             val prices = row.optJSONArray("prices") ?: return@mapNotNull null
+            val unverifiedMonths = mutableSetOf<String>()
             val monthlyPrices = (0 until prices.length()).mapNotNull { priceIndex ->
                 val point = prices.optJSONObject(priceIndex) ?: return@mapNotNull null
                 val month = point.optString("month")
                 val date = point.optString("date")
+                if (month in monthKeys && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && date.startsWith("$month-") &&
+                    point.optString("verification_status") == "unverified") {
+                    unverifiedMonths.add(month)
+                    return@mapNotNull null
+                }
                 val close = point.numberOrNull("close") ?: return@mapNotNull null
                 if (month !in monthKeys || !date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) || close <= 0.0 || !close.isFinite()) {
                     return@mapNotNull null
                 }
-                CloudflareMonthlyPrice(month, date, close)
+                val isReferenceMonth = !month.endsWith("-12")
+                if (isReferenceMonth && (point.optString("verification_status") != "verified" ||
+                    !date.startsWith("$month-") || runCatching { LocalDate.parse(date) }.isFailure)) return@mapNotNull null
+                CloudflareMonthlyPrice(month, date, close, verifiedReferenceMonth = isReferenceMonth)
             }
-            CloudflareMonthlyPriceSeries(code, monthlyPrices)
+            CloudflareMonthlyPriceSeries(code, monthlyPrices.filterNot { it.month in unverifiedMonths }, unverifiedMonths)
         }
     }
 
@@ -971,7 +1063,11 @@ class CloudflareMarketRepository(
                 val row = rows.optJSONObject(index) ?: continue
                 val symbol = row.optString("symbol").trim().uppercase(java.util.Locale.ROOT)
                 if (symbol !in requested) continue
-                put(symbol, row.optString("history_status", "not_fetched").ifBlank { "not_fetched" })
+                // The original month-only endpoint had no status field. Keep
+                // absence distinct from an explicit unknown/failed response.
+                if (row.has("history_status")) {
+                    put(symbol, row.optString("history_status", "not_fetched").ifBlank { "not_fetched" })
+                }
             }
         }
         val requestedEventYearsBySymbol = buildMap {
@@ -981,6 +1077,20 @@ class CloudflareMarketRepository(
                 if (symbol !in requested) continue
                 val years = row.optJSONArray("requested_event_years") ?: continue
                 put(symbol, (0 until years.length()).mapNotNull { years.optInt(it, -1).takeIf { year -> year >= 1900 } })
+            }
+        }
+        val verifiedEventYearsBySymbol = buildMap {
+            for (index in 0 until rows.length()) {
+                val row = rows.optJSONObject(index) ?: continue
+                val symbol = row.optString("symbol").trim().uppercase(java.util.Locale.ROOT)
+                if (symbol !in requested) continue
+                val years = row.optJSONArray("verified_event_years") ?: continue
+                // Missing or malformed event rows cannot establish authoritative emptiness.
+                val rawEvents = row.optJSONArray("events") ?: continue
+                val parsedEvents = eventsBySymbol[symbol] ?: continue
+                if (rawEvents.length() != parsedEvents.size ||
+                    parsedEvents.groupBy { it.date }.any { (_, records) -> records.size > 1 }) continue
+                put(symbol, (0 until years.length()).mapNotNull { years.optInt(it, -1).takeIf { year -> year >= 1900 } }.toSet())
             }
         }
         val monthsBySymbol = buildMap {
@@ -999,7 +1109,7 @@ class CloudflareMarketRepository(
         }
         CloudflareDividendMonths(
             asOf, monthsBySymbol, eventsBySymbol, upcomingEventsBySymbol,
-            historyStatusBySymbol, requestedEventYearsBySymbol
+            historyStatusBySymbol, requestedEventYearsBySymbol, verifiedEventYearsBySymbol
         )
     }
 

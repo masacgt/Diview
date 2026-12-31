@@ -2,6 +2,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 
+test('monthly price history withholds explicitly unverified closes while preserving earlier and corrected points', async () => {
+  const root = 'market/yfinance/v2';
+  const base = `${root}/securities/7203.T/prices/monthly`;
+  const catalog = { generation: '2027-01-04', market_data_date: '2027-01-04', items: [] };
+  const retained = { month: '2025-12', date: '2025-12-30', close: 124, verification_status: 'unverified' };
+  const documents = new Map([
+    [`${root}/catalog/current.json`, catalog],
+    [`${root}/archive/prices/monthly/7203.T/2024.json`, { points: [{ month: '2024-12', date: '2024-12-30', close: 100 }] }],
+    [`${root}/archive/prices/monthly/7203.T/2025.json`, { points: [retained] }],
+    [`${base}/2025.json`, { points: [{ month: '2025-12', date: '2025-12-30', close: 129 }] }],
+    [`${base}/2026.json`, { points: [{ month: '2026-12', date: '2026-12-30', close: 130, verification_status: 'verified' }] }],
+  ]);
+  const reads = [];
+  const response = await worker.fetch(new Request('https://example.com/api/v1/monthly-price-history?codes=7203&months=2024-12,2025-12,2026-12'), dividendEnvironment(documents, true, reads));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items[0].prices, [
+    { month: '2024-12', date: '2024-12-30', close: 100 },
+    { month: '2025-12', date: '2025-12-30', close: null, verification_status: 'unverified' },
+    { month: '2026-12', date: '2026-12-30', close: 130, verification_status: 'verified' },
+  ]);
+  assert.equal(retained.close, 124);
+  assert.equal(reads.filter(key => key.includes('/prices/monthly/')).length, 6);
+  assert.equal(reads.some(key => key.endsWith('/sync.json')), false);
+});
+
 function rateLimiter(currentCount = 1, onRequest = null) {
   return {
     idFromName: name => name,
@@ -19,7 +44,7 @@ function environment(limit = 1, storageFails = false) {
     APP_DEFINITIONS: { get: async () => null },
     RATE_LIMITER: rateLimiter(limit),
     MARKET_DATA: {
-      get: async () => ({ json: async () => ({ security: { code: '7203' }, financials: { annual: [{ fiscal_year: '2026/03' }] }, dividends: { records: [{ fiscal_year: 2025, annual_dps_adjusted: 10 }] }, valuation: { history: [] }, officers: ['private-not-needed'] }) }),
+      get: async key => key === 'market/yfinance/v2/manifest.json' ? null : ({ json: async () => ({ security: { code: '7203' }, financials: { annual: [{ fiscal_year: '2026/03' }] }, dividends: { records: [{ fiscal_year: 2025, annual_dps_adjusted: 10 }] }, valuation: { history: [] }, officers: ['private-not-needed'] }) }),
       list: async () => ({ objects: [], truncated: false }),
     },
     DB: { prepare: sql => ({ bind: (...values) => ({
@@ -1155,6 +1180,7 @@ test('dividend-months returns sorted recent observed months from R2 for each req
     {
       symbol: '7203.T',
       history_status: 'available',
+      verified_event_years: [],
       amount_basis: 'yfinance_split_adjusted_assumption',
       months: [...new Set([Number(today.slice(5, 7)), Number(recentDate.slice(5, 7))])].sort((a, b) => a - b),
       events: [
@@ -1163,7 +1189,7 @@ test('dividend-months returns sorted recent observed months from R2 for each req
       ],
       upcoming_event: null,
     },
-    { symbol: 'MSFT', history_status: 'not_fetched', months: [], events: [], upcoming_event: null }
+    { symbol: 'MSFT', history_status: 'not_fetched', verified_event_years: [], months: [], events: [], upcoming_event: null }
   ]);
 });
 
@@ -1933,4 +1959,58 @@ test('notification storage failure never turns a saved feedback receipt into fai
   const response = await worker.fetch(request(payload()), env);
   assert.equal(response.status, 201);
   assert.equal((await response.json()).accepted, true);
+});
+test('dividend event verification distinguishes partitions, omitted years and confirmed empty coverage', async () => {
+  const today = japanToday();
+  const year = Number(today.slice(0, 4));
+  const older = year - 2;
+  const prior = year - 1;
+  const symbol = '7203.T';
+  const base = `market/yfinance/v2/securities/${symbol}`;
+  const env = dividendEnvironment(new Map([
+    [`${base}/current.json`, {
+      field_status: { dividend_history: 'available' },
+      action_history: { status: 'success', coverage_start: `${year}-01-01`, coverage_end: today },
+    }],
+    [`${base}/dividends/${older}.json`, { records: [{ date: `${older}-09-30`, amount: 25 }] }],
+    [`${base}/dividends/${prior}.json`, { records: [{ date: `${prior}-02-31`, amount: 20 }] }],
+  ]));
+  const response = await worker.fetch(new Request(
+    `https://example.com/api/v1/dividend-months?symbols=${symbol}&event_years=${older},${prior},${year}`
+  ), env);
+  const item = (await response.json()).items[0];
+  assert.deepEqual(item.verified_event_years, [older, year]);
+  assert.equal(item.events.length, 1);
+  const unavailable = dividendEnvironment(new Map([
+    [`${base}/current.json`, { field_status: { dividend_history: 'review_required' } }],
+    [`${base}/dividends/${older}.json`, { records: [{ date: `${older}-09-30`, amount: 25 }] }],
+  ]));
+  const conflict = await worker.fetch(new Request(
+    `https://example.com/api/v1/dividend-months?symbols=${symbol}&event_years=${older},${year}`
+  ), unavailable);
+  assert.deepEqual((await conflict.json()).items[0].verified_event_years, []);
+});
+test('monthly reference price returns verified daily closes, never an ordinary unverified monthly candle', async () => {
+  const root = 'market/yfinance/v2';
+  const base = `${root}/securities/7203.T/prices/monthly`;
+  const documents = new Map([
+    [`${root}/catalog/current.json`, { generation: '2027-01-04', market_data_date: '2027-01-04', items: [] }],
+    [`${base}/2026.json`, { points: [
+      { month: '2026-06', date: '2026-06-30', close: 80 },
+      { month: '2026-07', date: '2026-07-31', close: 100, verification_status: 'verified' },
+      { month: '2026-08', date: '2026-08-31', close: 140, verification_status: 'unverified' },
+      { month: '2026-09', date: '2026-10-30', close: 150, verification_status: 'verified' },
+      { month: '2026-12', date: '2026-12-30', close: 120 },
+    ] }],
+    [`${base}/2027.json`, { points: [{ month: '2027-01', date: '2027-01-29', close: 200, verification_status: 'verified' }] }],
+  ]);
+  const reads = [];
+  const response = await worker.fetch(new Request('https://example.com/api/v1/monthly-price-history?codes=7203&months=2026-06,2026-07,2026-08,2026-09,2026-12,2027-01'), dividendEnvironment(documents, true, reads));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items[0].prices, [
+    { month: '2026-07', date: '2026-07-31', close: 100, verification_status: 'verified' },
+    { month: '2026-08', date: '2026-08-31', close: null, verification_status: 'unverified' },
+    { month: '2026-12', date: '2026-12-30', close: 120 },
+  ]);
+  assert.equal(reads.filter(key => key.includes('/prices/monthly/')).length, 4);
 });

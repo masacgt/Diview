@@ -130,7 +130,7 @@ class LocalImportStore(context: Context) {
         val json = JSONObject().apply {
             overridesByCode.forEach { (rawCode, overrides) ->
                 val code = rawCode.trim().uppercase(java.util.Locale.ROOT).removeSuffix(".T")
-                if (!code.matches(Regex("[A-Z0-9]{4}"))) return@forEach
+                if (!code.matches(Regex("[A-Z0-9]{4,5}"))) return@forEach
                 put(code, JSONArray().apply {
                     overrides.filter { it.year in 1900..2100 && (it.hasStockPriceOverride || it.hasAnnualDividendOverride) }
                         .sortedBy { it.year }
@@ -158,7 +158,7 @@ class LocalImportStore(context: Context) {
                 while (codes.hasNext()) {
                     val rawCode = codes.next()
                     val code = rawCode.trim().uppercase(java.util.Locale.ROOT).removeSuffix(".T")
-                    if (!code.matches(Regex("[A-Z0-9]{4}"))) continue
+                    if (!code.matches(Regex("[A-Z0-9]{4,5}"))) continue
                     val rows = json.optJSONArray(rawCode) ?: continue
                     put(code, (0 until rows.length()).mapNotNull { index ->
                         val row = rows.optJSONObject(index) ?: return@mapNotNull null

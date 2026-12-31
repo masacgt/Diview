@@ -1,10 +1,14 @@
 import { annualOnly, applyDividendPolicy } from './dividend-policy.mjs';
 import { readFeedback, saveFeedback } from './feedback.mjs';
 import { safelyDeliverFeedbackEmail, retryFeedbackEmails } from './feedback-email.mjs';
+import { privacyPolicyResponse } from './privacy-policy.mjs';
 import financialUnitContract from './financial_unit_contract.json' with { type: 'json' };
 import jpxReitMarketMaster from './jpx_reit_market_master.json' with { type: 'json' };
 import { withMarketReadCache, sharedMarketJson, sharedMarketDocuments } from './market-read-cache.mjs';
 import { notificationPricesPostResponse } from './notification-prices.mjs';
+import { productionD1Mode, d1IndependentRead, enforceD1RateLimit, auditD1Definition,
+  d1DefinitionItems, d1DefinitionDocument, readD1DefinitionAudit, readD1AnalysisHistory,
+  readD1HealthRows, runD1ScheduledAnalysis } from './production-d1-adapter.mjs';
 
 // Synthetic 4,391-code replay measured at most 307 R2 calls per eight-security Cron batch; production skew and Cloudflare CPU remain unmeasured.
 const ANALYSIS_BATCH_SIZE = 8;
@@ -79,6 +83,7 @@ async function enforceRateLimit(request, env, route, limit, clientId = '', confi
   const activeConfig = config || await backendConfig(env);
   const windowSeconds = Number(activeConfig.rate_limit_window_seconds || 60);
   const key = await requestBucketKey(request, route, clientId);
+  if (productionD1Mode(env)) return enforceD1RateLimit(env, key, windowSeconds, limit, isoNow());
   if (!env.RATE_LIMITER) throw new Error('RATE_LIMITER binding is missing');
   const id = env.RATE_LIMITER.idFromName(key);
   const response = await env.RATE_LIMITER.get(id).fetch('https://rate-limit.internal/counter', {
@@ -186,13 +191,15 @@ function r2OnlyIfUnchanged(existing) {
 }
 
 async function analysisSourceTag(env, stockDefs, watchDefs, config) {
-  const [catalogObject, universeObject, financialRevisionObject] = await Promise.all([
+  const [catalogObject, universeObject, financialRevisionObject, manifestObject] = await Promise.all([
     env.MARKET_DATA.head(`${YFINANCE_V2_ROOT}/catalog/current.json`),
     env.MARKET_DATA.head(`${YFINANCE_V2_ROOT}/universe/current.json`),
     env.MARKET_DATA.head(`${YFINANCE_V2_ROOT}/financial_revision.json`),
+    env.MARKET_DATA.head(`${YFINANCE_V2_ROOT}/manifest.json`),
   ]);
   return JSON.stringify({
     analysis_contract: 4,
+    identity_manifest_etag: manifestObject?.httpEtag || manifestObject?.etag || null,
     catalog_etag: catalogObject?.httpEtag || catalogObject?.etag || null,
     universe_etag: universeObject?.httpEtag || universeObject?.etag || null,
     financial_revision_etag: financialRevisionObject?.httpEtag || financialRevisionObject?.etag || null,
@@ -228,6 +235,7 @@ async function advanceAnalysisSource(env, sourceTag, previousSourceTag) {
 }
 
 async function auditDefinition(env, key, definition) {
+  if (productionD1Mode(env)) return auditD1Definition(env, key, definition);
   if (!definition || !env.MARKET_DATA) return;
   const canonical = JSON.stringify(definition);
   const hash = await sha256Hex(canonical);
@@ -263,16 +271,17 @@ async function loadAnalysisDefinitions(env) {
     appDefinitionDocument(env, 'stock-analysis-definitions:v1'),
     appDefinitionDocument(env, 'watchlist-analysis-definitions:v1'),
   ]);
+  if (productionD1Mode(env)) return { stockDefs: stockDefs || {}, watchDefs: watchDefs || {} };
   if (stockDefs === null || watchDefs === null) throw new AnalysisDefinitionsUnavailableError();
   return { stockDefs, watchDefs };
 }
 
 async function appDefinitionItems(env, key) {
-  return readDefinitionFromR2(env, key);
+  return productionD1Mode(env) ? d1DefinitionItems(env, key) : readDefinitionFromR2(env, key);
 }
 
 async function appDefinitionDocument(env, key) {
-  return readDefinitionFromR2(env, key);
+  return productionD1Mode(env) ? d1DefinitionDocument(env, key) : readDefinitionFromR2(env, key);
 }
 
 async function latestMarketForSecurity(env, displayCode,
@@ -563,9 +572,18 @@ async function readIrbankDividendIndexesForCodes(env, codes) {
   return indexes;
 }
 
-function irbankDividendForCode(index, code) {
+function issuerNeedsReview(index, code, listing = null) {
+  const item = index?.items?.[yfinanceV2Code(code)];
+  return listing?.identity_status === 'review_required'
+    || ['conflict', 'unverified'].includes(item?.universe_identity_status)
+    || Boolean(item?.edinet_code && listing?.edinet_code && item.edinet_code !== listing.edinet_code)
+    || Boolean(item?.isin && listing?.isin && item.isin !== listing.isin);
+}
+
+function irbankDividendForCode(index, code, listing = null) {
   const normalized = yfinanceV2Code(code);
-  return normalized ? selectedIrbankDividend(index?.items?.[normalized]) : selectedIrbankDividend(null);
+  return normalized && !issuerNeedsReview(index, code, listing)
+    ? selectedIrbankDividend(index?.items?.[normalized]) : selectedIrbankDividend(null);
 }
 
 function yfinanceDividendYieldPercent(value) {
@@ -764,6 +782,52 @@ async function readCatalogGeneration(env, generation) {
     && Array.isArray(document.items) ? document : null;
 }
 
+function identityReviewCodes(manifestOrCatalog, includePending = true) {
+  const doc = manifestOrCatalog?.value ?? manifestOrCatalog;
+  const primary = doc?.identity_review_codes ?? [];
+  const pending = includePending ? (doc?.identity_pending_codes ?? []) : [];
+  if (!Array.isArray(primary) || !Array.isArray(pending)) throw new Error('invalid identity review manifest field');
+  const rows = [...primary, ...pending];
+  if (!Array.isArray(rows) || rows.some(code => typeof code !== 'string' || yfinanceV2Code(code) !== code)) {
+    throw new Error('invalid identity review manifest field');
+  }
+  return new Set(rows);
+}
+
+async function currentIdentityReviewCodes(env) {
+  const manifest = await readV2Manifest(env);
+  if (manifest && !manifestActiveGeneration(manifest)) throw new Error('invalid identity manifest');
+  if (!manifest) {
+    // A genuinely legacy catalog predates the pointer. A modern mirror must
+    // not become authoritative merely because its manifest is missing.
+    const mirror = await readV2Json(env, `${YFINANCE_V2_ROOT}/catalog/current.json`);
+    if (mirror?.listing_metadata_version === 1) throw new Error('modern identity manifest missing');
+  }
+  return identityReviewCodes(manifest);
+}
+
+function identityReviewResponse(code, fields = {}) {
+  return json({ error: 'issuer_identity_review_required', code, identity_status: 'review_required', ...fields }, 409);
+}
+
+function listingMasterMap(catalog) {
+  if (catalog?.listing_metadata_version !== 1 || !Array.isArray(catalog.listing_master)) return null;
+  return new Map(catalog.listing_master.map(row => [row.code, row]));
+}
+
+function listingMetadata(row, quoteDate = null) {
+  return {
+    listing_status: ['active', 'inactive'].includes(row?.listing_status) ? row.listing_status : 'unknown',
+    listing_checked_at: row?.listing_checked_at || null,
+    listing_source: row?.listing_source || null,
+    edinet_code: row?.edinet_code || null,
+    isin: row?.isin || null,
+    identity_status: row?.identity_status || 'unverified',
+    quote_status: quoteDate ? 'available' : 'unavailable',
+    quote_date: quoteDate,
+  };
+}
+
 function committedQuote(row, marketDataDate) {
   const close = finiteNumber(row?.price);
   if (!(close > 0) || row.quote_date !== marketDataDate || !validCatalogDay(marketDataDate)) return null;
@@ -809,10 +873,16 @@ async function readV2Catalog(env, requestedGeneration = '', knownManifest = unde
     catalog = await readV2Json(env, key);
   }
   if (!catalog || !Array.isArray(catalog.items)) return catalog;
+  if (!manifest && catalog.listing_metadata_version === 1) return null;
+  const blocked = identityReviewCodes(manifest);
+  for (const code of identityReviewCodes(catalog)) blocked.add(code);
   return {
     ...catalog,
+    identity_review_codes: [...new Set([...identityReviewCodes(manifest, false), ...identityReviewCodes(catalog, false)])],
+    identity_pending_codes: manifest?.value?.identity_pending_codes ?? catalog.identity_pending_codes ?? [],
+    identity_review_revision: manifest?.value?.identity_review_revision || null,
     [COMMITTED_CATALOG]: Boolean(manifest),
-    items: catalog.items.map(raw => {
+    items: catalog.items.filter(row => !blocked.has(row.code)).map(raw => {
       // A historical committed catalog can predate the collector's omission of
       // obsolete quote values, so normalize those on read as well.
       const row = manifest && !committedQuote(raw, catalog.market_data_date)
@@ -1131,7 +1201,9 @@ function quarantineIrbankOverview(code, overview) {
   return { ...overview, financials: { ...overview.financials, annual } };
 }
 
-async function readV2FinancialPayload(env, code) {
+class IssuerIdentityReviewError extends Error {}
+
+async function readV2FinancialPayload(env, code, listing = null) {
   const symbol = yfinanceV2Symbol(code);
   if (!symbol || !env.MARKET_DATA) return null;
   const base = `${YFINANCE_V2_ROOT}/securities/${symbol}`;
@@ -1151,6 +1223,9 @@ async function readV2FinancialPayload(env, code) {
       ? readV2Json(env, `market/irbank/v1/securities/${irbankR2Code(code)}/overview.json`)
       : Promise.resolve(null),
   ]);
+  if (issuerNeedsReview(irbankDividendIndex, code, listing)) throw new IssuerIdentityReviewError();
+  const overviewIssuer = irbankOverview?.edinet_code || irbankOverview?.security?.edinet_code;
+  if (overviewIssuer && listing?.edinet_code && overviewIssuer !== listing.edinet_code) throw new IssuerIdentityReviewError();
   if (!profile && !current && financialDocuments.length === 0 && dividendDocuments.length === 0
     && !irbankOverview && !irbankDividendIndex?.items?.[yfinanceV2Code(code)]) return null;
   const documentPeriodKey = document => financialPeriodKey(
@@ -1631,6 +1706,13 @@ async function readV2FinancialRevision(env) {
   };
 }
 
+function isValidDividendEventDate(value) {
+  const date = String(value || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const timestamp = Date.parse(date + 'T00:00:00.000Z');
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === date;
+}
+
 async function readV2DividendEvents(env, code, years) {
   const symbol = yfinanceV2Symbol(code);
   if (!symbol || !env.MARKET_DATA) return null;
@@ -1639,7 +1721,16 @@ async function readV2DividendEvents(env, code, years) {
     return readV2Json(env, key);
   }));
   if (documents.every(document => !document)) return null;
-  return documents.flatMap(document => Array.isArray(document?.records) ? document.records : []);
+  const validDocuments = documents.map((document, index) => ({
+    year: years[index], document,
+  })).filter(({ year, document }) => Array.isArray(document?.records)
+    && document.records.every(event => isValidDividendEventDate(event?.date)
+      && Number(String(event.date).slice(0, 4)) === year && finiteNumber(event.amount) > 0));
+  return {
+    records: documents.flatMap(document => Array.isArray(document?.records) ? document.records : []),
+    verifiedYears: validDocuments.map(({ year }) => year),
+    invalidYears: years.filter((year, index) => documents[index] && !validDocuments.some(value => value.year === year)),
+  };
 }
 
 async function readV2SplitEvents(env, code, years) {
@@ -1662,10 +1753,25 @@ async function readV2MonthlyPrices(env, code, months) {
     readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/prices/monthly/${year}.json`),
   ]));
   if (documents.every(document => !document)) return null;
-  const points = new Map(documents.flatMap(document => Array.isArray(document?.points) ? document.points : [])
-    .map(point => [String(point.month || ''), point]));
-  return months.map(month => points.get(month)).filter(point => point && finiteNumber(point.close) > 0)
-    .map(point => ({ month: point.month, date: point.date, close: point.close }));
+  const points = new Map();
+  for (const point of documents.flatMap(document => Array.isArray(document?.points) ? document.points : [])) {
+    if (!point || typeof point !== 'object') continue;
+    const month = String(point.month || '');
+    const previous = points.get(month);
+    if ((previous?.verification_status === 'unverified'
+        || (!month.endsWith('-12') && previous?.verification_status === 'verified'))
+        && point.verification_status !== 'verified' && point.verification_status !== 'unverified') continue;
+    points.set(month, point);
+  }
+  return months.map(month => points.get(month))
+    .filter(point => point && (point.verification_status === 'unverified'
+      || (finiteNumber(point.close) > 0 && (String(point.month).endsWith('-12')
+        || (point.verification_status === 'verified' && isValidDividendEventDate(point.date)
+          && String(point.date).slice(0, 7) === point.month)))))
+    .map(point => point.verification_status === 'unverified'
+      ? { month: point.month, date: point.date, close: null, verification_status: 'unverified' }
+      : { month: point.month, date: point.date, close: point.close,
+          ...(point.verification_status === 'verified' ? { verification_status: 'verified' } : {}) });
 }
 
 const LIVE_QUOTE_RUN_PREFIX = 'market/yfinance/live_quote_runs/';
@@ -1679,7 +1785,7 @@ async function loadSecurityAnalysisInput(env, security, marketContext = {}) {
   const symbol = yfinanceV2Symbol(security.security_code_display);
   const [marketData, v2Payload, yfinanceCurrent] = await Promise.all([
     latestMarketForSecurity(env, security.security_code_display, marketContext),
-    readV2FinancialPayload(env, security.security_code_display),
+    readV2FinancialPayload(env, security.security_code_display, marketContext.listing),
     symbol ? readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`) : null,
   ]);
   const latestV2Dividend = v2Payload?.dividends?.records?.at(-1) || null;
@@ -2051,6 +2157,13 @@ async function updateAnalysisRunSummary(env, runKey, summary, etag) {
 }
 
 async function runScheduledAnalysis(env) {
+  if (productionD1Mode(env)) return runD1ScheduledAnalysis(env, {
+    loadDefinitions: loadAnalysisDefinitions, backendConfig, readCatalog: readV2Catalog,
+    readManifest: readV2Manifest, manifestActiveGeneration,
+    identityReviewCodes, listingMasterMap, normalizeCode: yfinanceV2Code,
+    committedDate: catalog => catalog?.[COMMITTED_CATALOG] ? catalog.market_data_date : null,
+    concurrency: ANALYSIS_CONCURRENCY, loadInput: loadSecurityAnalysisInput, buildSnapshot: buildAnalysisSnapshot,
+  });
   if (!env.MARKET_DATA) throw new Error('MARKET_DATA binding is missing');
   const runStartedMs = Date.now();
   const startedAt = isoNow();
@@ -2075,7 +2188,10 @@ async function runScheduledAnalysis(env) {
     catalogItemsByCode.set(displayCode, row);
   }
   const seenActiveCodes = new Set();
-  const securities = universe.securities.filter(row => row?.status === 'active').map(row => {
+  const blocked = identityReviewCodes(catalog);
+  const scheduledListing = listingMasterMap(catalog);
+  const securities = universe.securities.filter(row => row?.status === 'active'
+    && row.identity_status !== 'review_required' && !blocked.has(yfinanceV2Code(row.code))).map(row => {
     const displayCode = yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol);
     if (!displayCode) throw new Error('R2 v2 security universe contains an invalid active security code');
     if (seenActiveCodes.has(displayCode)) throw new Error('R2 v2 security universe contains a duplicate active security code');
@@ -2298,6 +2414,7 @@ async function runScheduledAnalysis(env) {
       try {
         const input = await loadSecurityAnalysisInput(env, security, {
           catalogItem: catalogItemsByCode.get(security.security_code_display) || null,
+          listing: scheduledListing?.get(security.security_code_display),
           activeUniverseMember: true,
         });
         const snapshot = await buildAnalysisSnapshot(env, security, null, {
@@ -2696,8 +2813,14 @@ export class RateLimitCounter {
 
 export default {
   async fetch(request, env, ctx) {
-    env = withMarketReadCache(env);
     const url = new URL(request.url);
+
+    if ((url.pathname === '/privacy' || url.pathname === '/privacy-policy')
+        && (request.method === 'GET' || request.method === 'HEAD')) {
+      return privacyPolicyResponse(request.method);
+    }
+
+    env = withMarketReadCache(env);
 
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: json(null).headers });
 
@@ -2710,15 +2833,12 @@ export default {
     if (deviceManagedRoutes.has(url.pathname)) return json({ error: 'device_managed' }, 410);
 
     if (url.pathname === '/api/v1/income-advice-candidates' && request.method === 'GET') {
-      const config = await backendConfig(env);
-      if (!await enforceRateLimit(
-        request,
-        env,
-        `public:${publicRateLimitRoute(url.pathname)}`,
-        config.rate_limit_public,
-        '',
-        config,
-      )) return rateLimitedResponse(config);
+      if (!productionD1Mode(env)) {
+        const config = await backendConfig(env);
+        if (!await enforceRateLimit(
+          request, env, `public:${publicRateLimitRoute(url.pathname)}`, config.rate_limit_public, '', config,
+        )) return rateLimitedResponse(config);
+      }
       try {
         const object = await env.MARKET_DATA?.get(`${YFINANCE_V2_ROOT}/derived/income_advice/current.json`);
         if (!object) return json({ error: 'income_advice_unavailable' }, 503);
@@ -2726,9 +2846,8 @@ export default {
         if (!Array.isArray(catalog?.items) || !catalog?.generation || !catalog?.generated_at) {
           return json({ error: 'income_advice_invalid' }, 503);
         }
-        const response = json(catalog);
-        response.headers.set('cache-control', 'public, max-age=300');
-        return response;
+        const blocked = await currentIdentityReviewCodes(env);
+        return json({ ...catalog, items: catalog.items.filter(row => !blocked.has(yfinanceV2Code(row.code))) });
       } catch {
         return json({ error: 'income_advice_unavailable' }, 503);
       }
@@ -2745,6 +2864,7 @@ export default {
       let committedRows = null;
       let committedGeneration = null;
       let committedCatalogTime = null;
+      let committedReviewRevision = null;
       return notificationPricesPostResponse(request, env, {
         json,
         normalizeCode: yfinanceV2Code,
@@ -2753,6 +2873,8 @@ export default {
           if (!manifest) {
             if (publicationMode === 'committed') return null;
             publicationMode = 'legacy';
+            const mirror = await readV2Json(env, `${YFINANCE_V2_ROOT}/catalog/current.json`);
+            if (mirror?.listing_metadata_version === 1) return null;
             return readV2Json(env, `${YFINANCE_V2_ROOT}/publications/current.json`);
           }
           if (publicationMode === 'legacy') return null;
@@ -2760,15 +2882,22 @@ export default {
           const generation = manifestActiveGeneration(manifest);
           const publishedAt = manifest.value?.generated_at;
           if (!generation || typeof publishedAt !== 'string' || !Number.isFinite(Date.parse(publishedAt))) return null;
+          const revision = manifest.value?.identity_review_revision || null;
+          if (committedGeneration && committedReviewRevision !== revision) return null;
           if (!committedGeneration) {
+            committedReviewRevision = revision;
             const catalog = await readCatalogGeneration(env, generation);
             if (!catalog || !Number.isFinite(Date.parse(catalog.generated_at))
               || Date.parse(catalog.generated_at) > Date.parse(publishedAt)) return null;
             committedGeneration = generation;
             committedCatalogTime = catalog.generated_at;
-            committedRows = new Map(catalog.items.map(row => [String(row.code || '').toUpperCase(), row]));
+            const blocked = identityReviewCodes(manifest);
+            committedRows = new Map(catalog.items.filter(row => !blocked.has(row.code))
+              .map(row => [String(row.code || '').toUpperCase(), row]));
           }
-          return { generation, market_data_date: generation.slice(0, 10), last_completed_at: publishedAt };
+          return { generation, market_data_date: generation.slice(0, 10), last_completed_at: publishedAt,
+            ...(revision ? { identity_review_revision: revision,
+              identity_review_codes: [...identityReviewCodes(manifest, false)] } : {}) };
         },
         readSecurity: async (_requestEnv, code) => {
           if (publicationMode === 'committed') {
@@ -2819,7 +2948,8 @@ export default {
       return json({ error: 'method_not_allowed' }, 405);
     }
 
-    const rateLimitRoute = request.method === 'GET' ? publicRateLimitRoute(url.pathname) : null;
+    const rateLimitRoute = request.method === 'GET' &&
+      !(productionD1Mode(env) && d1IndependentRead(url.pathname)) ? publicRateLimitRoute(url.pathname) : null;
     if (rateLimitRoute && !await enforceRateLimit(request, env, `public:${rateLimitRoute}`, config.rate_limit_public, '', config)) {
       return rateLimitedResponse(config);
     }
@@ -2836,7 +2966,12 @@ export default {
     }
 
     if (url.pathname === '/api/v1/health' && request.method === 'GET') {
-      const [currentRunPointer, migratedRunPointer, v2Catalog] = await Promise.all([
+      let latestRun, quoteRun, v2Catalog, d1Available;
+      if (productionD1Mode(env)) {
+        ({ latestRun, quoteRun, d1Available } = await readD1HealthRows(env));
+        v2Catalog = await readV2Catalog(env);
+      } else {
+      const [currentRunPointer, migratedRunPointer, catalog] = await Promise.all([
         readV2Json(env, `${ANALYSIS_RUN_PREFIX}current.json`),
         readV2Json(env, `${SCHEDULED_RUN_PREFIX}legacy-d1/current.json`),
         readV2Catalog(env),
@@ -2848,14 +2983,17 @@ export default {
         ? migratedRunPointer
         : currentRunPointer;
       const runDocument = runPointer?.run_key ? await readV2Json(env, runPointer.run_key) : null;
-      const latestRun = runDocument ? {
+      latestRun = runDocument ? {
         started_at: runDocument.started_at,
         finished_at: runDocument.finished_at,
         status: runDocument.status,
         processed: runDocument.processed,
         failed: runDocument.failed,
       } : null;
-      const quoteRun = null;
+      quoteRun = null;
+      v2Catalog = catalog;
+      d1Available = !!env.DB;
+      }
       const marketRefreshObject = await env.MARKET_DATA?.get('market/yfinance/live_quotes_state.json');
       const marketRefresh = marketRefreshObject ? await marketRefreshObject.json() : {};
       const marketCompletionObject = await env.MARKET_DATA?.get('market/yfinance/live_quotes_completion.json');
@@ -2885,7 +3023,7 @@ export default {
         throw error;
       }
       const { stockDefs, watchDefs } = analysisDefinitions;
-      return json({ ok: true, checked_at: isoNow(), d1: !!env.DB, market: {
+      return json({ ok: true, checked_at: isoNow(), d1: d1Available, market: {
         available: !!marketObject || v2CatalogAvailable,
         uploaded: marketUploadedAt,
         snapshot_uploaded: legacySnapshotUploadedAt,
@@ -2943,6 +3081,7 @@ export default {
       const cutoff = new Date(Date.parse(`${asOf}T00:00:00.000Z`) - 365 * 24 * 60 * 60 * 1000)
         .toISOString().slice(0, 10);
       try {
+        const blocked = await currentIdentityReviewCodes(env);
         const rightsDatesObject = await env.MARKET_DATA.get(`${YFINANCE_V2_ROOT}/derived/rights_dates/current.json`);
         const rightsDatesDocument = rightsDatesObject ? await rightsDatesObject.json() : null;
         const rightsRecords = Array.isArray(rightsDatesDocument?.records) ? rightsDatesDocument.records : [];
@@ -2964,6 +3103,8 @@ export default {
           }
         }
         const items = await Promise.all(symbols.map(async symbol => {
+          if (blocked.has(yfinanceV2Code(symbol))) return {
+            symbol, history_status: 'review_required_issuer_identity', months: [], events: [], upcoming_event: null };
           const years = requestedYears != null
             ? requestedYears
             : [Number(asOf.slice(0, 4)), Number(asOf.slice(0, 4)) - 1];
@@ -2977,7 +3118,7 @@ export default {
           const basisCurrent = isCurrentDividendBasis(dividendBasis, current);
           const sourceEvents = basisFresh
             ? dividendBasis.records.filter(event => years.includes(Number(String(event?.date || '').slice(0, 4))))
-            : v2Events;
+            : v2Events?.records;
           const storedHistoryStatus = current?.field_status?.dividend_history
             || (sourceEvents ? (sourceEvents.length > 0 ? 'available' : 'empty') : 'not_fetched');
           const estimatedHistoryEvent = estimatedEventsBySymbol.get(symbol);
@@ -2985,6 +3126,26 @@ export default {
             ? dividendBasis.status || 'review_required'
             : estimatedHistoryEvent && ['empty', 'not_fetched'].includes(storedHistoryStatus)
               ? 'available' : storedHistoryStatus;
+          // Partition existence or explicit successful dated observation is evidence.
+          // A symbol-wide 'available'/'empty' status alone does not cover omitted years.
+          const actionHistory = current?.action_history;
+          const coverageStart = String(actionHistory?.coverage_start || '');
+          const coverageEnd = String(actionHistory?.coverage_end || '');
+          const verifiedEventYears = ['available', 'empty'].includes(storedHistoryStatus)
+            && ['available', 'empty'].includes(historyStatus)
+            ? years.filter(year => !(v2Events?.invalidYears || []).includes(year)
+              && (!basisFresh || (sourceEvents.filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
+                .every(event => isValidDividendEventDate(event?.date) && finiteNumber(event.amount) > 0)
+                && (v2Events?.records || []).filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
+                .every(raw => sourceEvents.some(event => event.date === raw.date))))
+              && ((v2Events?.verifiedYears || []).includes(year)
+              || (actionHistory?.status === 'success'
+                && isValidDividendEventDate(coverageStart)
+                && isValidDividendEventDate(coverageEnd)
+                && coverageStart <= (requestedYears == null ? [cutoff, `${year}-01-01`].sort().at(-1) : `${year}-01-01`)
+                && coverageEnd >= [asOf, `${year}-12-31`].sort()[0]
+                && !v2Events?.records.some(event => Number(String(event?.date || '').slice(0, 4)) === year))))
+            : [];
           const calendarExDate = String(current?.calendar?.ex_dividend_date || '');
           const rawUpcoming = finiteNumber(current?.statistics?.exDividendDate);
           const statisticsExDate = rawUpcoming ? new Date(rawUpcoming * 1000).toISOString().slice(0, 10) : null;
@@ -3027,7 +3188,7 @@ export default {
             for (const event of sourceEvents) {
               const eventDate = String(event?.date || '');
               const amount = finiteNumber(event?.amount);
-              if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || amount === null || amount <= 0) continue;
+              if (!isValidDividendEventDate(eventDate) || amount === null || amount <= 0) continue;
               const previous = selectedByDate.get(eventDate);
               if (previous && previous.amount !== amount) conflictingDates = true;
               else selectedByDate.set(eventDate, event);
@@ -3035,7 +3196,7 @@ export default {
             const events = [...selectedByDate.values()].filter(event => {
               const date = String(event?.date || '');
               const amount = finiteNumber(event?.amount);
-              return /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+              return isValidDividendEventDate(date) &&
                 (requestedYears != null
                   ? requestedYears.includes(Number(date.slice(0, 4))) && date <= asOf
                   : date >= cutoff && date <= asOf) && amount > 0;
@@ -3061,6 +3222,7 @@ export default {
             return {
               symbol,
               history_status: conflictingDates ? 'review_required_conflicting_same_date_values' : historyStatus,
+              verified_event_years: conflictingDates ? [] : verifiedEventYears,
               ...(rawEventYears == null ? {} : { requested_event_years: requestedYears }),
               amount_basis: basisCurrent ? dividendBasis.amount_basis
                 : current?.dividend?.event_amount_basis || 'yfinance_split_adjusted_assumption',
@@ -3074,6 +3236,7 @@ export default {
           return {
             symbol,
             history_status: historyStatus,
+            verified_event_years: verifiedEventYears,
             ...(rawEventYears == null ? {} : { requested_event_years: requestedYears }),
             months: [], events: [], upcoming_event: upcomingEvent,
           };
@@ -3104,7 +3267,9 @@ export default {
           ? '0000-00-00'
           : String(catalog.market_data_date || '');
       const legacyUnpublished = !publishedRunId && !!completion.last_completed_date;
+      const blocked = await currentIdentityReviewCodes(env);
       const candidates = (catalog.items || [])
+        .filter(row => !blocked.has(yfinanceV2Code(row.code)) && !issuerNeedsReview(irbankDividendIndex, row.code))
         .filter(row => irbankR2Code(String(row?.code || ''))
           && finiteNumber(row?.price) > 0
           && (!legacyUnpublished ? (!stableMarketDate || !row.quote_date || String(row.quote_date) <= stableMarketDate) : !row.quote_date)
@@ -3197,6 +3362,8 @@ export default {
         (_, index) => Number(from.slice(0, 4)) + index,
       );
       try {
+        const blocked = await currentIdentityReviewCodes(env);
+        if (blocked.has(code)) return identityReviewResponse(code);
         const [events, current, issuerActions] = await Promise.all([
           readV2SplitEvents(env, code, years),
           symbol ? readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`) : Promise.resolve(null),
@@ -3255,9 +3422,7 @@ export default {
           : uniqueRecords.length > 0
           ? 'available'
           : storedHistoryStatus || (events ? 'empty' : 'not_fetched');
-        const response = json({ code, history_status: historyStatus, events: uniqueRecords });
-        response.headers.set('cache-control', 'public, max-age=300');
-        return response;
+        return json({ code, history_status: historyStatus, events: uniqueRecords });
       } catch {
         return json({ error: 'share_split_history_unavailable' }, 503);
       }
@@ -3294,13 +3459,15 @@ export default {
         nextMonth.setUTCDate(0);
         return [month, nextMonth.toISOString().slice(0, 10)];
       });
+      const blocked = identityReviewCodes(catalog);
       const items = (await Promise.all(codes.map(async code => {
+        if (blocked.has(code)) return { code, prices: [], identity_status: 'review_required' };
         const v2Prices = await readV2MonthlyPrices(env, code, months);
-        return { code, prices: v2Prices || [] };
+        // A collection run may have written a month-end partition before the
+        // stable catalog changes. Do not expose a future close until publication.
+        return { code, prices: (v2Prices || []).filter(point => point.date <= stableMarketDate) };
       }))).filter(Boolean);
-      const response = json({ items, requested_months: months });
-      response.headers.set('cache-control', 'public, max-age=300');
-      return response;
+      return json({ items, requested_months: months });
     }
 
     if (url.pathname === '/api/v1/live-quotes') {
@@ -3330,6 +3497,7 @@ export default {
           ? await readIrbankDividendIndexesForCodes(env, requestedCodes)
           : null;
         const irbankDividendIndex = requestedCodes ? null : await readIrbankDividendIndex(env);
+        const listingMaster = listingMasterMap(catalog);
         const catalogItems = catalog.items || [];
         const offset = Math.min(catalogItems.length, Number.parseInt(cursor || '0', 10));
         const requestedItems = requestedCodes
@@ -3340,7 +3508,9 @@ export default {
           const issuerIndex = requestedCodes
             ? irbankDividendIndexes.get(code.slice(0, DIVIDEND_SHARD_PREFIX_LENGTH)) ?? irbankDividendIndexes.get('*')
             : irbankDividendIndex;
-          const issuerDividend = irbankDividendForCode(issuerIndex, code);
+          const listing = listingMaster?.get(code);
+          if (issuerNeedsReview(issuerIndex, code, listing)) return null;
+          const issuerDividend = irbankDividendForCode(issuerIndex, code, listing);
           const irbankDividend = searchDividend(row, issuerDividend, null);
           const catalogYield = row.yield_source === 'yfinance_reported_dividendYield' ? row.yield_rate : null;
           const itemYield = irbankDividend.dividend_status === 'unknown' ? null : irbankDividend.dividend_status === 'no_dividend' ? 0 : yieldFromDividend(
@@ -3406,8 +3576,11 @@ export default {
         }));
         const nextOffset = offset + items.length;
         const response = json({ run_id: generation, market_data_date: marketDataDate, complete: true,
-          items, next_cursor: requestedCodes ? null : nextOffset < catalogItems.length ? String(nextOffset) : null });
-        response.headers.set('cache-control', 'public, max-age=300');
+          items: items.filter(Boolean),
+          identity_review_revision: catalog.identity_review_revision || null,
+          identity_review_codes: catalog.identity_review_codes || [],
+          next_cursor: requestedCodes ? null : nextOffset < catalogItems.length ? String(nextOffset) : null });
+        if (!catalog.identity_review_revision) response.headers.set('cache-control', 'public, max-age=300');
         return response;
       } catch (error) {
         if (error instanceof UncommittedCatalogError) return json({ error: 'catalog_generation_mismatch' }, 409);
@@ -3459,10 +3632,13 @@ export default {
       const v2Catalog = await readV2Catalog(env);
       if (!v2Catalog) return json({ error: 'search_catalog_unavailable' }, 503);
       const irbankDividendIndex = await readIrbankDividendIndex(env);
+      const { listing_master, ...publicCatalog } = v2Catalog;
+      const master = listingMasterMap(v2Catalog);
       const response = json({
-        ...v2Catalog,
-        items: v2Catalog.items.map(({ income_advice, ...row }) => {
-          const dividend = searchDividend(row, irbankDividendForCode(irbankDividendIndex, row.code), null);
+        ...publicCatalog,
+        items: v2Catalog.items.filter(row => !issuerNeedsReview(irbankDividendIndex, row.code, master?.get(row.code)))
+          .map(({ income_advice, ...row }) => {
+          const dividend = searchDividend(row, irbankDividendForCode(irbankDividendIndex, row.code, master?.get(row.code)), null);
           const catalogYield = row.yield_source === 'yfinance_reported_dividendYield' ? row.yield_rate : null;
           const yieldRate = dividend.dividend_status === 'unknown' ? null : dividend.dividend_status === 'no_dividend' ? 0 : yieldFromDividend(
             row.price, dividend.annual_dps, dividend.yield_rate, null, catalogYield,
@@ -3486,18 +3662,17 @@ export default {
           };
         }),
       });
-      response.headers.set('cache-control', 'public, max-age=300');
+      if (!v2Catalog.identity_review_revision) response.headers.set('cache-control', 'public, max-age=300');
       return response;
     }
 
     if (url.pathname === '/api/v1/security-search') {
       const query = String(url.searchParams.get('q') || '').trim().slice(0, 100);
       if (!query) return json({ items: [] });
-      const [v2Catalog, irbankCatalog] = await Promise.all([
-        readV2Catalog(env),
-        readV2Json(env, 'market/irbank/v1/catalog.json'),
-      ]);
+      const v2Catalog = await readV2Catalog(env);
       if (!v2Catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const master = listingMasterMap(v2Catalog);
+      const irbankCatalog = master ? null : await readV2Json(env, 'market/irbank/v1/catalog.json');
       const irbankDividendIndex = await readIrbankDividendIndex(env);
       const normalizeSearchText = value => String(value || '').normalize('NFKC').toLowerCase();
       const needle = normalizeSearchText(query);
@@ -3524,7 +3699,23 @@ export default {
           itemsByCode.set(code, { code, name: irbankNamesByCode.get(code) || code });
         }
       }
+      if (master) {
+        // New master is authoritative for membership. Never revive missing or
+        // inactive issuers from the unrelated legacy IRBANK catalog.
+        for (const code of itemsByCode.keys()) {
+          if (master.get(code)?.listing_status !== 'active') itemsByCode.delete(code);
+        }
+        for (const [code, row] of master) {
+          if (row.listing_status !== 'active') continue;
+          itemsByCode.set(code, {
+            ...itemsByCode.get(code), ...row, code,
+            name: row.name || itemsByCode.get(code)?.name || code,
+          });
+        }
+      }
+      const blocked = identityReviewCodes(v2Catalog);
       const items = [...itemsByCode.values()]
+        .filter(row => !blocked.has(row.code) && !issuerNeedsReview(irbankDividendIndex, row.code, row))
         .filter(row => normalizeSearchText(row.code).includes(needle)
           || normalizeSearchText(row.name).includes(needle))
         .sort((a, b) => {
@@ -3535,7 +3726,7 @@ export default {
         })
         .slice(0, 30);
       const resultItems = await Promise.all(items.map(async row => {
-          const issuer = irbankDividendForCode(irbankDividendIndex, row.code);
+          const issuer = irbankDividendForCode(irbankDividendIndex, row.code, row);
           const symbol = yfinanceV2Symbol(row.code);
           const current = issuer.forecast == null && yahooForwardEligible(row) && symbol
             ? await readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${symbol}/current.json`) : null;
@@ -3549,6 +3740,8 @@ export default {
             code: row.code,
             name: row.name,
             price,
+            ...listingMetadata(row, price !== null && price !== undefined
+              ? (quote?.date || row.quote_date || current?.price?.date || null) : null),
             annual_dividend_per_share: dividend.annual_dps,
             trailing_12_month_distribution_per_share: row.trailing_12_month_distribution_per_share,
             dividend_period: dividend.dividend_period,
@@ -3563,7 +3756,8 @@ export default {
             dividend_source: selectedDividendSource(dividend),
           };
         }));
-      return json({ items: resultItems, generation: v2Catalog.generation || null });
+      return json({ items: resultItems, generation: v2Catalog.generation || null,
+        identity_review_revision: v2Catalog.identity_review_revision || null });
     }
 
     const securityMatch = url.pathname.match(/^\/api\/v1\/securities\/([A-Z0-9]{4,5})$/);
@@ -3571,19 +3765,22 @@ export default {
       if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
       const code = yfinanceV2Code(securityMatch[1]);
       if (!code) return json({ error: 'invalid_security_code' }, 400);
-      const [catalog, irbankCatalog] = await Promise.all([
-        readV2Catalog(env),
-        readV2Json(env, 'market/irbank/v1/catalog.json'),
-      ]);
+      const catalog = await readV2Catalog(env);
       if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const master = listingMasterMap(catalog);
+      let listing = master?.get(code);
+      if (identityReviewCodes(catalog, false).has(code)) listing = { ...listing, identity_status: 'review_required' };
+      else if (identityReviewCodes(catalog).has(code)) listing = { ...listing, identity_status: 'pending' };
       const item = (catalog.items || []).find(row => String(row.code || '').toUpperCase() === code);
+      const irbankCatalog = item || listing ? null : await readV2Json(env, 'market/irbank/v1/catalog.json');
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === code);
-      if (!item) {
-        const name = String(irbankMaster?.name || '').trim();
+      if (!item || ['review_required', 'pending'].includes(listing?.identity_status) || (master && (!listing || listing.listing_status === 'inactive'))) {
+        const name = String(listing?.name || irbankMaster?.name || item?.name || (listing?.identity_status === 'review_required' ? code : '')).trim();
         if (!name) return json({ error: 'not_found' }, 404);
         return json({
           code,
           name,
+          ...listingMetadata(listing),
           dividend: {
             annual_dps: null,
             annual_dps_adjusted: null,
@@ -3611,7 +3808,7 @@ export default {
           },
           data_retrieval: {
             yfinance_ticker: null,
-            source: 'IRBANK R2 catalog',
+            source: listing?.listing_source || 'IRBANK R2 catalog',
             currency: null,
             last_attempt_at: null,
             processing_status: 'master_only',
@@ -3666,6 +3863,11 @@ export default {
           : Promise.resolve({ status: 'not_requested', start: null, end: null }),
         readIrbankDividendIndex(env, code),
       ]);
+      if (issuerNeedsReview(irbankDividendIndex, code, listing)) {
+        return json({ code, name: listing?.name || code,
+          ...listingMetadata({ ...listing, identity_status: 'review_required' }),
+          market_price: null, dividend_status: 'unknown' });
+      }
       if (!profile || !current) return json({ error: 'security_data_unavailable' }, 503);
       const dividend = current.dividend || {};
       const actionHistory = current.action_history || {};
@@ -3673,7 +3875,7 @@ export default {
       const dividendHistoryStatus = current.field_status?.dividend_history
         || syncFieldStatus.dividend_history
         || null;
-      const selectedDividend = searchDividend(item, irbankDividendForCode(irbankDividendIndex, code), current);
+      const selectedDividend = searchDividend(item, irbankDividendForCode(irbankDividendIndex, code, listing), current);
       const selectedDps = selectedDividend.annual_dps;
       const price = catalog[COMMITTED_CATALOG] ? committedQuote(item, catalog.market_data_date) : current.price;
       const valuation = calculateDailyValuation({ ...current, price });
@@ -3697,7 +3899,8 @@ export default {
         || null;
       return json({
         code,
-        name: profile.display_name || profile.short_name || profile.long_name || profile.english_name || code,
+        name: listing?.name || profile.display_name || profile.short_name || profile.long_name || profile.english_name || code,
+        ...listingMetadata(listing, price?.date || null),
         dividend: {
           annual_dps: selectedDps,
           annual_dps_adjusted: selectedDps,
@@ -3799,19 +4002,27 @@ export default {
       if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
       const code = yfinanceV2Code(financialMatch[1]);
       if (!code) return json({ error: 'invalid_security_code' }, 400);
-      const v2Payload = await readV2FinancialPayload(env, code);
+      const manifest = await readV2Manifest(env);
+      if (manifest && !manifestActiveGeneration(manifest)) return json({ error: 'catalog_unavailable' }, 503);
+      if (!manifest) {
+        const mirror = await readV2Json(env, `${YFINANCE_V2_ROOT}/catalog/current.json`);
+        if (mirror?.listing_metadata_version === 1) return json({ error: 'catalog_unavailable' }, 503);
+      }
+      if (identityReviewCodes(manifest).has(code)) return identityReviewResponse(code);
+      const catalog = manifest ? await readV2Catalog(env, '', manifest) : null;
+      if (manifest && !catalog) return json({ error: 'catalog_unavailable' }, 503);
+      const listing = listingMasterMap(catalog)?.get(code);
+      let v2Payload;
+      try {
+        v2Payload = await readV2FinancialPayload(env, code, listing);
+      } catch (error) {
+        if (error instanceof IssuerIdentityReviewError) return identityReviewResponse(code);
+        throw error;
+      }
       if (!v2Payload) return json({ error: 'not_found' }, 404);
-      if (v2Payload.market) {
-        try {
-          const manifest = await readV2Manifest(env);
-          if (manifest) {
-            const catalog = await readV2Catalog(env, '', manifest);
-            const row = catalog?.items?.find(item => String(item.code || '').toUpperCase() === code);
-            v2Payload.market.price = committedQuote(row, catalog?.market_data_date);
-          }
-        } catch {
-          v2Payload.market.price = null;
-        }
+      if (v2Payload.market && manifest) {
+        const row = catalog?.items?.find(item => String(item.code || '').toUpperCase() === code);
+        v2Payload.market.price = committedQuote(row, catalog?.market_data_date);
       }
       return json(v2Payload);
     }
@@ -3820,6 +4031,7 @@ export default {
     if (irbankMatch) {
       const code = irbankR2Code(decodeURIComponent(irbankMatch[1]));
       if (!code) return json({ error: 'invalid_security_code' }, 400);
+      if ((await currentIdentityReviewCodes(env)).has(yfinanceV2Code(code))) return identityReviewResponse(code);
       const familyFile = irbankMatch[2] === 'prices'
         ? 'daily_prices.json'
         : irbankMatch[2] === 'weekly-margin'
@@ -3867,6 +4079,7 @@ export default {
     }
 
     if (url.pathname === '/api/v1/definition-audit') {
+      if (productionD1Mode(env)) return json(await readD1DefinitionAudit(env));
       if (!env.MARKET_DATA) return json({ error: 'market_data_unavailable' }, 503);
       const objects = [];
       let cursor;
@@ -3888,6 +4101,8 @@ export default {
       const requested = decodeURIComponent(historyMatch[1]);
       const code = normalizeCode(requested);
       if (!env.MARKET_DATA) return json({ error: 'market_data_unavailable' }, 503);
+      if ((await currentIdentityReviewCodes(env)).has(yfinanceV2Code(code))) return identityReviewResponse(code);
+      if (productionD1Mode(env)) return json(await readD1AnalysisHistory(env, code));
       const objects = [];
       let cursor;
       do {
@@ -3919,25 +4134,34 @@ export default {
       readV2Json(env, 'market/irbank/v1/catalog.json'),
       readV2Json(env, `${YFINANCE_V2_ROOT}/universe/current.json`)]);
       if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      if (identityReviewCodes(catalog).has(displayCode)) return identityReviewResponse(displayCode);
+      if (productionD1Mode(env) && listingMasterMap(catalog)?.get(displayCode)?.listing_status === 'inactive') {
+        return json({ error: 'security_listing_inactive', code: displayCode, listing_status: 'inactive' }, 409);
+      }
       const catalogItem = catalog.items?.find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === displayCode);
       const universeMember = (universe?.securities || []).find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const activeUniverseMember = universeMember?.status === 'active';
-      if (!currentProfile && !catalogItem && !irbankMaster && !activeUniverseMember) return json({ error: 'not_found' }, 404);
+      const priorD1Security = productionD1Mode(env) ? await env.DB.prepare(
+        'SELECT security_code, security_code_display, name, metrics_json FROM securities WHERE security_code = ? OR security_code_display = ? LIMIT 1'
+      ).bind(normalizeCode(requested), requested).first() : null;
+      if (!currentProfile && !catalogItem && !irbankMaster && !activeUniverseMember && !priorD1Security) return json({ error: 'not_found' }, 404);
       const security = {
+        ...priorD1Security,
         security_code: displayCode.length === 4 ? `${displayCode}0` : displayCode,
         security_code_display: displayCode,
         name: currentProfile?.display_name || currentProfile?.short_name || currentProfile?.long_name
-          || irbankMaster?.name || catalogItem?.name || universeMember?.name || universeMember?.display_name || displayCode,
+          || irbankMaster?.name || catalogItem?.name || universeMember?.name || universeMember?.display_name || priorD1Security?.name || displayCode,
       };
       const targetYield = url.searchParams.get('target_yield');
       try {
         return json(await buildAnalysisSnapshot(env, security, targetYield === null ? null : Number(targetYield), {
-          marketContext: { catalogItem, activeUniverseMember,
+          marketContext: { catalogItem, activeUniverseMember, listing: listingMasterMap(catalog)?.get(displayCode),
             committedMarketDate: catalog?.[COMMITTED_CATALOG] ? catalog.market_data_date : null },
         }));
       } catch (error) {
         if (error instanceof AnalysisDefinitionsUnavailableError) return json({ error: 'definitions_unavailable' }, 503);
+        if (error instanceof IssuerIdentityReviewError) return identityReviewResponse(displayCode);
         throw error;
       }
     }
@@ -4018,6 +4242,13 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
+    if (productionD1Mode(env)) {
+      if (controller?.cron !== '17 * * * *') return { maintenance: 'ignored_unscheduled_cron' };
+      ctx.waitUntil(retryFeedbackEmails(env));
+      ctx.waitUntil(env.DB.prepare("DELETE FROM support_feedback WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 days')").run());
+      ctx.waitUntil(runScheduledAnalysis(env));
+      return { maintenance: 'scheduled' };
+    }
     if (controller?.cron === '*/5 * * * *') {
       return compactAnalysisRetentionIfDue(env);
     }

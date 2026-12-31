@@ -47,7 +47,13 @@ internal class PortfolioImportCoordinator(private val localImportStore: LocalImp
         val nextBenefits = benefits.toMutableMap().apply { extras.forEach { putAll(it.shareholderBenefits) } }
         val nextExcludedCodes = excludedCodes + extras.flatMap { it.yieldExcludedCodes }
         val nextClimates = climates.toMutableMap().apply { extras.forEach { putAll(it.stockClimateOverrides) } }
-        val nextDividendHistory = history.toMutableMap().apply { extras.forEach { putAll(it.dividendHistoryOverrides) } }
+        val nextDividendHistory = history.toMutableMap().apply {
+            extras.forEach { extra ->
+                extra.dividendHistoryOverrides.forEach { (code, rows) ->
+                    put(code, mergeDividendHistoryOverrides(get(code).orEmpty(), rows.map { it.year }.toSet(), rows))
+                }
+            }
+        }
         withContext(Dispatchers.IO) {
             if (watchlistBackup != null) localImportStore.saveWatchlist(nextWatchlist)
             backups.forEach { preview -> localImportStore.saveBackup(preview.kind, preview.payload) }

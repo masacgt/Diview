@@ -1363,13 +1363,100 @@ class SyncPolicyTests(TestCase):
         with patch.object(sync, "year_end_price_years", return_value=(2019, 2026)), \
              patch.object(sync, "last_xtks_session_in_december", side_effect=lambda year: date(year, 12, 30)), \
              patch.object(sync, "count_yfinance_call"):
-            result = sync.monthly_history_rows(ticker, initial=True, as_of=date(2026, 10, 15))
+            result = sync.monthly_history_rows(ticker, initial=True, as_of=date(2027, 2, 1))
 
         self.assertEqual(ticker.kwargs["interval"], "1mo")
         self.assertEqual(ticker.kwargs["auto_adjust"], False)
         self.assertEqual(len(result), 8)
         self.assertTrue(all(item["month"].endswith("-12") for item in result))
         self.assertEqual([item["month"] for item in result], [f"{year}-12" for year in range(2019, 2027)])
+
+    def test_initial_monthly_prices_exclude_unclosed_december_and_recent_repair_target(self):
+        ticker = Mock()
+        ticker.history.return_value = pd.DataFrame(
+            {"Close": [99.0, 123.0]}, index=pd.DatetimeIndex(["2025-12-01", "2026-12-01"], tz="Asia/Tokyo"))
+        with patch.object(sync, "count_yfinance_call"):
+            before = sync.monthly_history_rows(ticker, initial=True, as_of=date(2026, 12, 29))
+            repair = sync.monthly_history_rows(ticker, initial=True, as_of=date(2027, 1, 4),
+                                               exclude_session=date(2026, 12, 30))
+        self.assertEqual(before, [{"month": "2025-12", "date": "2025-12-30", "close": 99.0}])
+        self.assertEqual(repair, before)
+
+    def test_incremental_year_end_selects_actual_final_session_not_first_row(self):
+        ticker = Mock()
+        ticker.history.return_value = pd.DataFrame(
+            {"Close": [124.0, 125.0, 128.0, 129.0, 130.0]},
+            index=pd.DatetimeIndex(["2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29", "2026-12-30"], tz="Asia/Tokyo"))
+        with patch.object(sync, "count_yfinance_call"):
+            result = sync.monthly_history_rows(ticker, initial=False, as_of=date(2026, 12, 30))
+        self.assertEqual(result, [{"month": "2026-12", "date": "2026-12-30", "close": 130.0}])
+
+    def test_incremental_year_end_does_not_relabel_earlier_day_or_invalid_close(self):
+        ticker = Mock()
+        ticker.history.return_value = pd.DataFrame(
+            {"Close": [129.0, float("nan"), 131.0]},
+            index=pd.DatetimeIndex(["2026-12-29", "2026-12-30", "2027-01-04"], tz="Asia/Tokyo"))
+        with patch.object(sync, "count_yfinance_call"):
+            result = sync.monthly_history_rows(ticker, initial=False, as_of=date(2027, 1, 4))
+        self.assertEqual(result, [])
+
+    def test_january_repair_reuses_daily_chart_without_extra_request(self):
+        ticker = Mock()
+        target = date(2026, 12, 30)
+        frame = pd.DataFrame({"Close": [129.0, 130.0, 131.0]},
+                             index=pd.DatetimeIndex(["2026-12-29", "2026-12-30", "2027-01-04"], tz="Asia/Tokyo"))
+        point = sync.verified_year_end_point(ticker, frame, target)
+        self.assertEqual(point, {"month": "2026-12", "date": "2026-12-30", "close": 130.0, "verification_status": "verified"})
+        ticker.history.assert_not_called()
+
+    def test_final_session_retry_reuses_available_exact_current_price(self):
+        ticker = Mock()
+        point = sync.verified_year_end_point(ticker, None, date(2026, 12, 30),
+                                              current_close={"date": "2026-12-30", "close": 130})
+        self.assertEqual(point["close"], 130)
+        ticker.history.assert_not_called()
+
+    def test_missing_daily_chart_uses_one_exact_date_request_not_full_history(self):
+        ticker = Mock()
+        target = date(2026, 12, 30)
+        ticker.history.return_value = pd.DataFrame({"Close": [130.0]},
+                                                   index=pd.DatetimeIndex(["2026-12-30"], tz="Asia/Tokyo"))
+        with patch.object(sync, "count_yfinance_call") as count:
+            point = sync.verified_year_end_point(ticker, None, target,
+                                                  current_close={"date": "2027-01-04", "close": 131.0})
+        self.assertEqual(point["close"], 130)
+        count.assert_called_once_with("history_year_end_price_exact_session")
+        ticker.history.assert_called_once()
+        self.assertEqual(ticker.history.call_args.kwargs["start"], "2026-12-30")
+        self.assertEqual(ticker.history.call_args.kwargs["end"], "2026-12-31")
+        self.assertNotIn("period", ticker.history.call_args.kwargs)
+
+    def test_missing_or_invalid_final_session_refuses_publication_even_after_exact_retry(self):
+        ticker = Mock()
+        ticker.history.return_value = pd.DataFrame({"Close": [129.0, 0.0, 131.0]},
+                                                   index=pd.DatetimeIndex(["2026-12-29", "2026-12-30", "2027-01-04"], tz="Asia/Tokyo"))
+        with patch.object(sync, "count_yfinance_call"), self.assertRaisesRegex(RuntimeError, "2026-12-30"):
+            sync.verified_year_end_point(ticker, None, date(2026, 12, 30))
+        ticker.history.assert_called_once()
+
+    def test_japan_year_end_repair_window_is_exact_final_and_seven_following_sessions(self):
+        target = date(2026, 12, 30)
+        self.assertIsNone(sync.recent_year_end_target(date(2026, 12, 29)))
+        self.assertEqual(sync.recent_year_end_target(target), target)
+        self.assertIsNone(sync.recent_year_end_target(date(2026, 12, 31)))
+        self.assertIsNone(sync.recent_year_end_target(date(2027, 1, 1)))
+        self.assertEqual(sync.recent_year_end_target(date(2027, 1, 4)), target)
+        self.assertEqual(sync.recent_year_end_target(date(2027, 1, 13)), target)
+        self.assertIsNone(sync.recent_year_end_target(date(2027, 1, 14)))
+        self.assertIsNone(sync.recent_year_end_target(date(2027, 2, 1)))
+
+    def test_repair_policy_skips_verified_and_same_session_attempt_but_recovers_missed_job(self):
+        target, january = date(2026, 12, 30), date(2027, 1, 4)
+        self.assertTrue(sync.year_end_repair_due({"last_success_session_date": "2026-12-29"}, january, target))
+        self.assertTrue(sync.year_end_repair_due({"year_end_price_last_attempt_session": "2026-12-30"}, january, target))
+        self.assertFalse(sync.year_end_repair_due({"year_end_price_last_attempt_session": "2027-01-04"}, january, target))
+        self.assertFalse(sync.year_end_repair_due({"year_end_price_verified_session": "2026-12-30"}, january, target))
+        self.assertFalse(sync.year_end_repair_due({}, january, None))
 
     def test_financial_refresh_on_new_reporting_period_marker(self):
         info = {"lastFiscalYearEnd": "2025-03-31", "mostRecentQuarter": "2025-12-31"}
@@ -1522,6 +1609,151 @@ class OfflineFinancialSyncTests(TestCase):
         }})
         ticker.get_valuation_measures.side_effect = AssertionError("unsupported valuation route")
         return ticker
+
+    def test_missing_december_close_is_repaired_on_first_january_session_without_archive_refetch(self):
+        prefix = sync.object_key("securities", "7203.T")
+        archive = sync.object_key("archive", "prices", "monthly", "7203.T", "2025.json")
+        hot = prefix + "/prices/monthly/2026.json"
+        old_point = {"month": "2025-12", "date": "2025-12-30", "close": 100.0}
+        store = self.Store({
+            prefix + "/profile.json": {"display_name": "Toyota"},
+            prefix + "/current.json": {
+                "price": {"date": "2026-12-29", "close": 129, "currency": "JPY"},
+                "field_status": {"price": "available", "monthly_prices": "available", "dividend_history": "available", "split_history": "available"},
+                "dividend": {"calendar_year_metrics": {"status": "available", "annual_records": []}},
+                "action_history": {"candidate_fingerprint": sync.action_event_fingerprint([], [])},
+            },
+            archive: {"schema_version": 1, "symbol": "7203.T", "year": 2025, "points": [old_point]},
+        })
+        prior = {"monthly_history_schema_version": 2, "monthly_history_initialized": True,
+                 "financials_initialized": True, "full_history_initialized": True,
+                 "financials_last_checked_session_date": "2026-12-29", "last_success_session_date": "2026-12-29"}
+        ticker = self.ticker()
+        ticker.calendar = {}
+        ticker.get_info.return_value = {"currency": "JPY"}
+        missing_chart = pd.DataFrame({"Close": [129.0], "Dividends": [0], "Stock Splits": [0]},
+                                     index=pd.DatetimeIndex(["2026-12-29"], tz="Asia/Tokyo"))
+        recovered_chart = pd.DataFrame({"Close": [130.0, 131.0], "Dividends": [0, 0], "Stock Splits": [0, 0]},
+                                       index=pd.DatetimeIndex(["2026-12-30", "2027-01-04"], tz="Asia/Tokyo"))
+        ticker.history.return_value = missing_chart
+        with patch.object(sync.yf, "Ticker", return_value=ticker), \
+             patch.object(sync, "read_json", side_effect=store.read), \
+             patch.object(sync, "put_json_if_changed", side_effect=store.write), \
+             patch.object(sync, "legacy_document", return_value={}), \
+             patch.object(sync, "delete_object_if_present", return_value=False), \
+             patch.object(sync, "fetch_session_history", side_effect=[
+                 ([{"date": "2026-12-29", "close": 129}], missing_chart),
+                 ([{"date": "2027-01-14", "close": 135}], pd.DataFrame()),
+                 ([{"date": "2027-01-04", "close": 131}], recovered_chart),
+             ]), \
+             patch.object(sync, "action_candidate_from_history", return_value=([], [], date(2025, 12, 30), date(2027, 1, 4))), \
+             patch.object(sync, "monthly_history_rows", side_effect=AssertionError("unnecessary archive fetch")):
+            sync.collect_symbol(store, "b", "7203", "7203.T", date(2026, 12, 30),
+                                prior_sync_document=prior, refresh_monthly=True)
+            first = store.documents[prefix + "/sync.json"]
+            self.assertEqual(first["year_end_price_status"], "missing")
+            self.assertFalse(first["monthly_retry_pending"])
+            self.assertNotIn(hot, store.documents)
+            self.assertEqual(store.documents[archive]["points"], [old_point])
+            missing_snapshot = deepcopy(store.documents)
+            # Simulate the pre-fix writer having saved an earlier close with the
+            # final date. The expired window never silently verifies or rewrites it.
+            wrongly_labeled = {"month": "2026-12", "date": "2026-12-30", "close": 124.0}
+            store.documents[hot] = {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [wrongly_labeled]}
+            ticker.history.reset_mock()
+            sync.collect_symbol(store, "b", "7203", "7203.T", date(2027, 1, 14), prior_sync_document=first)
+            unresolved = store.documents[prefix + "/sync.json"]
+            self.assertEqual(unresolved["year_end_price_status"], "unresolved")
+            self.assertEqual(unresolved["year_end_price_target_session"], "2026-12-30")
+            self.assertIsNone(unresolved["year_end_price_verified_session"])
+            self.assertEqual(store.documents[prefix + "/current.json"]["field_status"]["monthly_prices"], "stale")
+            self.assertEqual(store.documents[hot]["points"], [{**wrongly_labeled, "verification_status": "unverified"}])
+            ticker.history.assert_not_called()
+            # Alternate timeline: recover on the first eligible January session,
+            # replacing a pre-fix wrongly labeled point only with verified data.
+            store.documents = missing_snapshot
+            store.documents[hot] = {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [{**wrongly_labeled, "verification_status": "unverified"}]}
+            ticker.history.reset_mock()
+            sync.collect_symbol(store, "b", "7203", "7203.T", date(2027, 1, 4), prior_sync_document=first)
+            ticker.history.assert_not_called()
+        final = store.documents[prefix + "/sync.json"]
+        self.assertEqual(final["year_end_price_verified_session"], "2026-12-30")
+        self.assertEqual(final["year_end_price_status"], "verified")
+        self.assertEqual(store.documents[archive]["points"], [old_point])
+        self.assertEqual(store.documents[hot]["points"], [{"month": "2026-12", "date": "2026-12-30", "close": 130.0, "currency": "JPY", "verification_status": "verified"}])
+
+    def test_archive_rebuild_cannot_replace_quarantined_evidence_with_unverified_monthly_candle(self):
+        hot = sync.object_key("securities", "7203.T", "prices", "monthly", "2026.json")
+        retained = {"month": "2026-12", "date": "2026-12-30", "close": 124, "verification_status": "unverified"}
+        store = self.Store({hot: {"schema_version": 1, "symbol": "7203.T", "year": 2026, "points": [retained]}})
+        with patch.object(sync, "read_json", side_effect=store.read), patch.object(sync, "put_json_if_changed", side_effect=store.write):
+            sync.save_monthly_prices(store, "b", "7203.T", [{"month": "2026-12", "date": "2026-12-30", "close": 129}], as_of=date(2027, 1, 14))
+        self.assertEqual(store.documents[hot]["points"], [retained])
+
+    def test_reference_month_end_uses_exact_daily_rows_without_december_or_partial_month(self):
+        # February 2028 is a leap month; July 2027 closes on Friday 30.
+        as_of = date(2028, 3, 15)
+        sessions = sync.completed_month_sessions(as_of)
+        self.assertEqual(len(sessions), 12)
+        self.assertEqual(sessions[0], date(2027, 3, 31))
+        self.assertEqual(sessions[-1], date(2028, 2, 29))
+        self.assertIn(date(2027, 7, 30), sessions)
+        chart = pd.DataFrame({"Close": [90, 100, 130, 140, 200, 210, 300]},
+            index=pd.to_datetime(["2027-07-29", "2027-07-30", "2027-12-30",
+                                 "2028-02-28", "2028-02-29", "2028-02-29", "2028-03-15"]))
+        rows = sync.verified_reference_months(chart, as_of)
+        self.assertEqual(rows, [{"month": "2027-07", "date": "2027-07-30", "close": 100.0,
+                                 "verification_status": "verified"}])
+        last_day = date(2027, 7, 30)
+        rows = sync.verified_reference_months(None, last_day, {"date": last_day.isoformat(), "close": 111})
+        self.assertEqual(rows[0]["close"], 111)
+        self.assertEqual(sync.verified_reference_months(None, date(2027, 7, 29),
+                         {"date": "2027-07-29", "close": 111}), [])
+
+    def test_reference_refresh_keeps_daily_work_unchanged_after_month_check(self):
+        as_of = date(2027, 8, 2)
+        chart = pd.DataFrame({"Close": [100]}, index=pd.to_datetime(["2027-07-30"]))
+        rows, checked, incremental = sync.reference_month_refresh({}, as_of, chart, None,
+            full_daily_frame=False, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, None, "2027-07"))
+        previous = {"reference_monthly_incremental_through": incremental}
+        rows, checked, incremental = sync.reference_month_refresh(previous, as_of, chart, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, "2027-07", "2027-07"))
+        previous["reference_monthly_checked_through"] = checked
+        self.assertEqual(sync.reference_month_refresh(previous, date(2027, 8, 3), chart, None,
+            full_daily_frame=True, new_split=False), ([], checked, incremental))
+        previous["reference_monthly_split_refresh_pending"] = True
+        self.assertEqual(len(sync.reference_month_refresh(previous, as_of, chart, None,
+            full_daily_frame=True, new_split=False)[0]), 1)
+        missing = pd.DataFrame({"Close": [100]}, index=pd.to_datetime(["2027-06-30"]))
+        rows, checked, incremental = sync.reference_month_refresh({}, as_of, missing, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, "2027-07", None))
+        recovered, _, incremental = sync.reference_month_refresh(
+            {"reference_monthly_checked_through": checked}, as_of, chart, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(recovered), incremental), (1, "2027-07"))
+
+    def test_reference_month_storage_keeps_december_and_quarantines_old_split_basis(self):
+        hot = sync.object_key("securities", "7203.T", "prices", "monthly", "2027.json")
+        annual = sync.object_key("archive", "prices", "monthly", "7203.T", "2024.json")
+        old_dec = {"month": "2024-12", "date": "2024-12-30", "close": 250}
+        previous = {"month": "2027-06", "date": "2027-06-30", "close": 100, "verification_status": "verified"}
+        exact = {"month": "2027-07", "date": "2027-07-30", "close": 200, "verification_status": "verified"}
+        store = self.Store({hot: {"points": [previous]}, annual: {"points": [old_dec]}})
+        with patch.object(sync, "read_json", side_effect=store.read) as read, patch.object(sync, "put_json_if_changed", side_effect=store.write):
+            sync.save_monthly_prices(store, "b", "7203.T", [exact], as_of=date(2027, 8, 2),
+                                     invalidate_reference_months=True, reference_only=True)
+            self.assertFalse(any(call.args[2] == annual for call in read.call_args_list))
+            self.assertEqual(store.documents[hot]["points"], [{**previous, "verification_status": "unverified"}, exact])
+            self.assertEqual(store.documents[annual]["points"], [old_dec])
+            # An ordinary monthly candle cannot replace either the quarantined or verified point.
+            sync.save_monthly_prices(store, "b", "7203.T", [{**previous, "verification_status": None, "close": 1},
+                {**exact, "verification_status": None, "close": 1}], as_of=date(2027, 8, 3))
+            self.assertEqual(store.documents[hot]["points"], [{**previous, "verification_status": "unverified"}, exact])
+            sync.save_monthly_prices(store, "b", "7203.T", [previous], as_of=date(2027, 8, 3))
+            self.assertEqual(store.documents[hot]["points"], [previous, exact])
 
     def test_compact_statement_keys_and_unsupported_valuation(self):
         ticker = self.ticker()

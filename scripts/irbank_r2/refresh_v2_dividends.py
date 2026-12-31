@@ -61,16 +61,37 @@ class RequestBudget:
     def __init__(self, limit: int, *, used: int = 0):
         self.limit = max(0, limit)
         self.used = max(0, used)
+        self.provider_limit: int | None = None
         self._lock = threading.Lock()
 
     @property
     def remaining(self) -> int:
         with self._lock:
-            return max(0, self.limit - self.used)
+            limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
+            return max(0, limit - self.used)
+
+    def observe_daily_headers(self, headers: Any) -> None:
+        """IRBANK API+MCP shared daily quota; never interpret minute-limit headers."""
+        if headers is None:
+            return
+        try:
+            daily_limit = int(headers.get("X-RateLimit-Daily-Limit"))
+            remaining = int(headers.get("X-RateLimit-Daily-Remaining"))
+            reset = int(headers.get("X-RateLimit-Daily-Reset"))
+        except (AttributeError, TypeError, ValueError):
+            return
+        # Missing/invalid headers leave the prechecked /usage budget intact.
+        # A response from a prior day must never expand our local limit.
+        if not (0 <= remaining <= daily_limit and daily_limit > 0 and reset >= int(time.time()) - 60):
+            return
+        with self._lock:
+            observed = self.used + remaining
+            self.provider_limit = observed if self.provider_limit is None else min(self.provider_limit, observed)
 
     def consume(self, url: str) -> None:
         with self._lock:
-            if self.used >= self.limit:
+            limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
+            if self.used >= limit:
                 raise RequestBudgetExceeded(
                     f"IRBANK daily request limit reached before {url.split('?')[0]}"
                 )
@@ -106,11 +127,15 @@ def request_json(url: str, token: str | None = None, *, attempts: int = 5,
         request = Request(url, headers=headers)
         try:
             with urlopen(request, timeout=30) as response:
+                if token and budget and hasattr(budget, "observe_daily_headers"):
+                    budget.observe_daily_headers(getattr(response, "headers", None))
                 parsed = json.loads(response.read())
             if not isinstance(parsed, dict):
                 raise ValueError(f"Expected a JSON object from {url.split('?')[0]}")
             return parsed
         except HTTPError as error:
+            if token and budget and hasattr(budget, "observe_daily_headers"):
+                budget.observe_daily_headers(getattr(error, "headers", None))
             if error.code == 404:
                 raise ApiFailure(404, url) from error
             if error.code not in {408, 425, 429, 500, 502, 503, 504} or attempt + 1 >= attempts:
@@ -353,7 +378,14 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                           *, as_of: date | None = None,
                           budget: RequestBudget | None = None,
                           audit: dict[str, Any] | None = None,
-                          cached_forecast: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                          cached_forecast: dict[str, Any] | None = None,
+                          expected_edinet_code: str | None = None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    def check_explicit_issuer(obj: dict[str, Any]) -> None:
+        if not expected_edinet_code:
+            return
+        if obj.get("edinet_code") is not None and obj["edinet_code"] != expected_edinet_code:
+            raise ValueError("IRBANK forecast response issuer mismatch")
+
     as_of = as_of or datetime.now(timezone(timedelta(hours=9))).date()
     cached_doc_id = None
     cached_period_end = None
@@ -428,6 +460,7 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                 return finish(None, None, "not_supported_by_disclosure_api", "disclosure_list_404")
             raise
         pages_read += 1
+        check_explicit_issuer(listing)
         disclosures = listing.get("disclosures")
         if not isinstance(disclosures, list):
             raise ValueError("IRBANK disclosure list does not contain disclosures[]")
@@ -438,6 +471,7 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
         candidate_count += len(candidates)
 
         for row in candidates:
+            check_explicit_issuer(row)
             doc_id = str(row.get("doc_id") or "")
             if not doc_id:
                 continue
@@ -472,6 +506,9 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
                     continue
                 raise
 
+            check_explicit_issuer(document)
+            if isinstance(document.get("meta"), dict):
+                check_explicit_issuer(document["meta"])
             facts = document.get("xbrl_facts")
             if isinstance(facts, list):
                 xbrl_docs += 1
@@ -547,6 +584,10 @@ def fetch_dividend_record(security: dict[str, Any], token: str, from_fiscal_year
     code = str(security["code"]).upper()
     query = urlencode({"edinet_code": security["edinet_code"], "from_fiscal_year": from_fiscal_year})
     document = request_json(f"{API_BASE}/dividends?{query}", token, budget=budget)
+    # The endpoint is requested by EDINET; reject any explicit contradictory identity.
+    returned_issuer = document.get("edinet_code")
+    if returned_issuer is not None and returned_issuer != security["edinet_code"]:
+        raise ValueError("IRBANK dividend response issuer mismatch")
     actual = latest_actual(document.get("records"))
     result = {
         "code": code,

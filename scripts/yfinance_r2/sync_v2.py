@@ -18,6 +18,7 @@ from collections import Counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -31,7 +32,7 @@ yf.config.debug.hide_exceptions = False
 import fetch_and_upload as collector
 from financial_revision import bump_financial_revision
 from irbank_universe import IRBANK_UNIVERSE_R2_KEY, validate_snapshot
-from monthly_price_calendar import last_xtks_session_in_december, normalize_december_price_point as normalize_monthly_price_point
+from monthly_price_calendar import last_xtks_session_in_december, last_xtks_session_of_month, normalize_december_price_point as normalize_monthly_price_point
 
 
 UTC = timezone.utc
@@ -503,6 +504,36 @@ def latest_completed_xtks_session(now: datetime | None = None) -> date:
 def year_end_price_years(as_of: date) -> tuple[int, int]:
     latest_year = as_of.year if as_of.month == 12 and is_last_market_session(as_of) else as_of.year - 1
     return latest_year - 7, latest_year
+
+
+@lru_cache(maxsize=32)
+def recent_year_end_target(as_of: date) -> date | None:
+    """Final December session and at most the next seven XTKS sessions."""
+    if as_of.month not in (12, 1):
+        return None
+    target = last_xtks_session_in_december(as_of.year if as_of.month == 12 else as_of.year - 1)
+    if as_of < target or (as_of - target).days > 21:
+        return None
+    import exchange_calendars as xcals
+    import pandas as pd
+
+    sessions = xcals.get_calendar("XTKS").sessions_in_range(pd.Timestamp(target), pd.Timestamp(as_of))
+    return target if 1 <= len(sessions) <= 8 and sessions[-1].date() == as_of else None
+
+
+def year_end_repair_due(prior_sync: dict[str, Any], as_of: date, target: date | None) -> bool:
+    return (target is not None
+            and prior_sync.get("year_end_price_verified_session") != target.isoformat()
+            and prior_sync.get("year_end_price_last_attempt_session") != as_of.isoformat())
+
+
+@lru_cache(maxsize=32)
+def latest_completed_year_end_session(as_of: date) -> date:
+    if as_of.month == 12:
+        this_year = last_xtks_session_in_december(as_of.year)
+        if as_of >= this_year:
+            return this_year
+    return last_xtks_session_in_december(as_of.year - 1)
 
 
 def safe_symbol(symbol: str) -> str:
@@ -1367,7 +1398,8 @@ def confirmed_legacy_resolution(conflicts: list[dict[str, Any]],
                and fresh[item["family"]].get(item["date"]) is not None for item in conflicts)
 
 
-def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date) -> list[dict[str, Any]]:
+def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date,
+                         exclude_session: date | None = None) -> list[dict[str, Any]]:
     first_year, latest_year = year_end_price_years(as_of)
     if initial:
         count_yfinance_call("history_year_end_prices_initial_8y")
@@ -1392,11 +1424,116 @@ def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date) -> list[dic
         point_date = date_value(timestamp)
         close = finite_number(row.get("Close"))
         if point_date and close and close > 0 and point_date.month == 12 and first_year <= point_date.year <= latest_year:
+            final_session = last_xtks_session_in_december(point_date.year)
+            if final_session > as_of or final_session == exclude_session:
+                continue
+            if not initial and point_date != final_session:
+                continue
             month = f"{point_date.year}-12"
-            point = {"month": month, "date": last_xtks_session_in_december(point_date.year).isoformat(), "close": close}
+            point = {"month": month, "date": final_session.isoformat(), "close": close}
             if month not in latest_by_month or point["date"] > latest_by_month[month]["date"]:
                 latest_by_month[month] = point
     return [latest_by_month[month] for month in sorted(latest_by_month)]
+
+
+@lru_cache(maxsize=32)
+def completed_month_sessions(as_of: date) -> tuple[date, ...]:
+    """Twelve completed month ends; never assume today's partial month is final."""
+    month_index = as_of.year * 12 + as_of.month - 1
+    current_end = last_xtks_session_of_month(as_of.year, as_of.month)
+    if current_end > as_of:
+        month_index -= 1
+    return tuple(last_xtks_session_of_month(index // 12, index % 12 + 1)
+                 for index in range(month_index - 11, month_index + 1))
+
+
+def verified_reference_months(frame: Any, as_of: date,
+                              current_close: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Reuse the daily chart. December stays under the independent P1 policy."""
+    target_dates = {day for day in completed_month_sessions(as_of) if day.month != 12}
+    closes: dict[date, set[float]] = {}
+    if frame is not None and not getattr(frame, "empty", True):
+        for timestamp, row in frame.iterrows():
+            day = date_value(timestamp)
+            close = finite_number(row.get("Close"))
+            if day in target_dates and close is not None and close > 0:
+                closes.setdefault(day, set()).add(close)
+    if current_close:
+        day = date_value(current_close.get("date"))
+        close = finite_number(current_close.get("close"))
+        if day in target_dates and close is not None and close > 0:
+            closes.setdefault(day, set()).add(close)
+    return [{"month": day.strftime("%Y-%m"), "date": day.isoformat(),
+             "close": next(iter(values)), "verification_status": "verified"}
+            for day, values in sorted(closes.items()) if len(values) == 1]
+
+
+def reference_month_refresh(prior_sync: dict[str, Any], as_of: date,
+                            frame: Any, current_close: dict[str, Any] | None,
+                            *, full_daily_frame: bool, new_split: bool) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    checked = prior_sync.get("reference_monthly_checked_through")
+    incremental = prior_sync.get("reference_monthly_incremental_through")
+    latest = completed_month_sessions(as_of)[-1].strftime("%Y-%m")
+    if full_daily_frame and frame is not None and (checked != latest or new_split
+                                                    or prior_sync.get("reference_monthly_split_refresh_pending")):
+        rows = verified_reference_months(frame, as_of, current_close)
+        latest_observed = latest.endswith("-12") or any(row["month"] == latest for row in rows)
+        return rows, latest, latest if latest_observed else incremental
+    if incremental != latest and (frame is not None or current_close):
+        rows = [row for row in verified_reference_months(frame, as_of, current_close) if row["month"] == latest]
+        if rows:
+            return rows, checked, latest
+    return [], checked, incremental
+
+
+def verified_year_end_point(ticker: Any, frame: Any, target: date, *,
+                            current_close: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Use the daily chart/current close, or fetch only the exact missing session."""
+    def exact_point(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        result = completed_close_for_session(rows, target)
+        return {"month": f"{target.year}-12", "date": target.isoformat(), "close": finite_number(result["close"]),
+                "verification_status": "verified"}
+
+    def frame_rows(chart: Any) -> list[dict[str, Any]]:
+        if chart is None or getattr(chart, "empty", True):
+            return []
+        return [{"date": day.isoformat(), "close": row.get("Close")}
+                for timestamp, row in chart.iterrows() if (day := date_value(timestamp)) is not None]
+
+    try:
+        return exact_point(frame_rows(frame) + ([current_close] if current_close else []))
+    except RuntimeError:
+        count_yfinance_call("history_year_end_price_exact_session")
+        chart = ticker.history(
+            start=target.isoformat(), end=(target + timedelta(days=1)).isoformat(),
+            interval="1d", auto_adjust=False, actions=False, repair=False,
+            timeout=float(os.environ.get("YFINANCE_HTTP_TIMEOUT_SECONDS", "30")),
+            raise_errors=True,
+        )
+        return exact_point(frame_rows(chart))
+
+
+def quarantine_unverified_year_end(client: Any, bucket: str, symbol: str, target: date) -> bool:
+    """Retain old evidence, but tell readers that no authoritative close exists."""
+    safe = safe_symbol(symbol)
+    month = f"{target.year}-12"
+    keys = (object_key("archive", "prices", "monthly", safe, f"{target.year}.json"),
+            object_key("securities", safe, "prices", "monthly", f"{target.year}.json"))
+    found = False
+    for key in keys:
+        document = read_json(client, bucket, key)
+        if not isinstance(document, dict) or not isinstance(document.get("points"), list):
+            continue
+        found |= any(isinstance(point, dict) and point.get("month") == month for point in document["points"])
+        points = [({**point, "verification_status": "unverified"}
+                   if isinstance(point, dict) and point.get("month") == month
+                   and not (point.get("verification_status") == "verified"
+                            and point.get("date") == target.isoformat()
+                            and (finite_number(point.get("close")) or 0) > 0) else point)
+                  for point in document["points"]]
+        if points != document["points"]:
+            put_json_if_changed(client, bucket, key, {**document, "points": points})
+    return found
 
 
 def completed_close_for_session(daily: list[dict[str, Any]], session_date: date) -> dict[str, Any]:
@@ -1576,6 +1713,8 @@ def save_monthly_prices(
     fresh: list[dict[str, Any]],
     *,
     as_of: date,
+    invalidate_reference_months: bool = False,
+    reference_only: bool = False,
 ) -> None:
     safe = safe_symbol(symbol)
     month_index = as_of.year * 12 + as_of.month - 1 - 12
@@ -1586,9 +1725,13 @@ def save_monthly_prices(
         object_key("securities", safe, "prices", "monthly") + "/",
     )
     existing_keys = list_object_keys(client, bucket, monthly_prefixes)
-    # Keep only the eight most recent completed December closes. A close from
-    # the latest 13 months stays hot; older retained year-end prices are archived.
-    for year in range(as_of.year - 10, as_of.year + 1):
+    # Keep the eight December closes plus the recent twelve completed months.
+    # Only exact daily-verified non-December points are eligible.
+    recent_month_sessions = {day.strftime("%Y-%m"): day.isoformat() for day in completed_month_sessions(as_of)}
+    # Routine monthly reference updates touch only their rolling window, not
+    # every older December archive. The extra preceding partition permits expiry.
+    first_partition = min(int(month[:4]) for month in recent_month_sessions) - 1 if reference_only else as_of.year - 10
+    for year in range(first_partition, as_of.year + 1):
         hot_key = object_key("securities", safe, "prices", "monthly", f"{year}.json")
         archive_key = object_key("archive", "prices", "monthly", safe, f"{year}.json")
         for key in (hot_key, archive_key):
@@ -1601,21 +1744,43 @@ def save_monthly_prices(
             document = read_json(client, bucket, key)
             if document:
                 points.extend(row for row in document.get("points", []) if isinstance(row, dict))
+        if invalidate_reference_months:
+            # Split-adjusted prices from before a new split have an obsolete basis.
+            # Retain evidence but do not expose until exact daily rows are observed.
+            points = [({**point, "verification_status": "unverified"}
+                       if str(point.get("month", "")) in recent_month_sessions
+                       and not str(point.get("month", "")).endswith("-12") else point)
+                      for point in points]
         points.extend(point for point in fresh if point["month"].startswith(f"{year}-"))
         if not points:
             continue
-        unique = {str(item.get("month")): item for item in points if item.get("month")}
+        unique: dict[str, dict[str, Any]] = {}
+        for item in points:
+            month = str(item.get("month") or "")
+            if not month:
+                continue
+            previous = unique.get(month)
+            # An ordinary historical monthly candle cannot clear an explicit
+            # exact-session rejection, even if its timestamp was normalized.
+            if (previous and (previous.get("verification_status") == "unverified"
+                              or (not month.endswith("-12") and previous.get("verification_status") == "verified"))
+                    and item.get("verification_status") != "verified"):
+                continue
+            unique[month] = item
         merged = sorted(unique.values(), key=lambda item: item["month"])
         hot: list[dict[str, Any]] = []
         archived: list[dict[str, Any]] = []
         for point in merged:
             month = str(point["month"])
-            if not re.fullmatch(r"\d{4}-12", month):
+            if re.fullmatch(r"\d{4}-12", month):
+                point_year = int(month[:4])
+                if point_year < first_year or point_year > latest_year:
+                    continue
+                point, _ = normalize_december_price_point(point)
+            elif (month not in recent_month_sessions or point.get("verification_status") not in ("verified", "unverified")
+                  or point.get("date") != recent_month_sessions[month]
+                  or (finite_number(point.get("close")) or 0) <= 0):
                 continue
-            point_year = int(month[:4])
-            if point_year < first_year or point_year > latest_year:
-                continue
-            point, _ = normalize_december_price_point(point)
             month_date = date.fromisoformat(f"{month}-01")
             if month_date < cutoff_hot:
                 archived.append(point)
@@ -1647,6 +1812,8 @@ def save_monthly_prices(
             existing_keys.discard(archive_key)
 
     # Remove year partitions that are no longer part of the rolling eight-year window.
+    if reference_only:
+        return
     expired_year = as_of.year - 10
     for key in existing_keys:
         match = re.search(r"/(\d{4})\.json$", key)
@@ -2598,6 +2765,7 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     }
     prior_price = prior_current.get("price") if isinstance(prior_current.get("price"), dict) else {}
     market_history_frame = None
+    full_daily_price_frame = False
     market_history_error: Exception | None = None
     if (same_session_retry and str(prior_price.get("date") or "")[:10] == as_of.isoformat()
             and (finite_number(prior_price.get("close")) or 0) > 0
@@ -2606,12 +2774,13 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
         price_status = str(prior_field_status.get("price") or "available")
     else:
         def fetch_daily_close():
-            nonlocal market_history_frame, market_history_error
+            nonlocal market_history_frame, market_history_error, full_daily_price_frame
             try:
                 quote_period = "5d" if forced_repair_expected or skip_action_retry else "1y"
                 daily_rows, market_history_frame = profile_recovery_history or fetch_session_history(
                     ticker, as_of, quote_period,
                 )
+                full_daily_price_frame = quote_period == "1y" or profile_recovery_history is not None
                 return daily_rows
             except Exception as exc:
                 market_history_error = exc
@@ -2888,32 +3057,76 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     }
 
     previous_monthly = prior_sync.get("monthly_history_schema_version") == 2
-    update_monthly_now = year_end_price_refresh_required(
+    # Annual increments and January recovery are independent of the existing
+    # archive initialization/split refresh. A missing December daily close must
+    # not turn into an unbounded eight-year refetch.
+    update_monthly_archive = year_end_price_refresh_required(
         previous_monthly=previous_monthly,
-        refresh_monthly=refresh_monthly,
+        refresh_monthly=False,
         initialize_monthly=initialize_monthly,
         retry_monthly=retry_monthly,
         new_split_detected=new_split_detected,
     )
-    if update_monthly_now:
+    target = recent_year_end_target(as_of)
+    expected_year_end = latest_completed_year_end_session(as_of)
+    year_end_verified = prior_sync.get("year_end_price_verified_session")
+    year_end_attempted = prior_sync.get("year_end_price_last_attempt_session")
+    year_end_status = prior_sync.get("year_end_price_status")
+    year_end_quarantined = prior_sync.get("year_end_price_quarantined_session")
+    year_end_due = year_end_repair_due(prior_sync, as_of, target)
+    monthly = []
+    archive_failed = False
+    monthly_status = prior_current.get("field_status", {}).get("monthly_prices", "not_scheduled")
+    if update_monthly_archive:
         try:
             monthly = monthly_history_rows(
                 ticker,
-                initial=(
-                    not previous_monthly
-                    or prior_sync.get("monthly_retry_pending") is True
-                    or new_split_detected
-                ),
+                initial=True,
                 as_of=as_of,
+                exclude_session=target,
             )
             monthly_status = "available" if monthly else "empty"
         except Exception as exc:
-            monthly = []
+            archive_failed = True
             monthly_status = "failed"
             print(f"Monthly history unavailable for {symbol}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
-    else:
-        monthly = []
-        monthly_status = prior_current.get("field_status", {}).get("monthly_prices", "not_scheduled")
+    year_end_point = None
+    if target is not None and (year_end_due or (new_split_detected and update_monthly_archive)):
+        year_end_attempted = as_of.isoformat()
+        try:
+            year_end_point = verified_year_end_point(
+                ticker, market_history_frame, target,
+                current_close=latest if price_status == "available" else None,
+            )
+            monthly.append(year_end_point)
+            year_end_verified = target.isoformat()
+            year_end_status = "verified"
+            if not archive_failed:
+                monthly_status = "available"
+        except Exception as exc:
+            year_end_status = "missing"
+            if not archive_failed:
+                monthly_status = "stale"
+            print(f"Year-end close unavailable for {symbol} {target}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
+    tracked_target = (target is not None or as_of.month == 1
+                      or (prior_sync.get("year_end_price_target_session") == expected_year_end.isoformat()
+                          and year_end_status in ("missing", "unresolved"))
+                      or ((last_success := date_value(prior_sync.get("last_success_session_date"))) is not None
+                          and last_success < expected_year_end <= as_of))
+    if year_end_verified != expected_year_end.isoformat() and tracked_target:
+        if target is None:
+            # The bounded recovery interval elapsed (or was missed entirely).
+            # Preserve historical rows, but do not assert exact-day verification.
+            year_end_status = "unresolved"
+        if year_end_status in ("missing", "unresolved") and not archive_failed:
+            monthly_status = "stale"
+    reference_rows, reference_checked, reference_incremental = reference_month_refresh(
+        prior_sync, as_of, market_history_frame, latest if price_status == "available" else None,
+        full_daily_frame=full_daily_price_frame, new_split=new_split_detected,
+    )
+    reference_split_pending = bool(prior_sync.get("reference_monthly_split_refresh_pending") or new_split_detected) and not full_daily_price_frame
+    monthly.extend(reference_rows)
+    update_monthly_now = update_monthly_archive or year_end_point is not None
     old_prices = old.get("price_history") or {}
     migrated_months = [
         {"month": str(row.get("date", ""))[:7], "date": row.get("date"), "close": row.get("close")}
@@ -2922,7 +3135,11 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     legacy_monthly_migration_pending = bool(migrated_months) and not bool(
         prior_sync.get("legacy_monthly_migrated")
     )
-    merged_months = {str(point["month"]): point for point in migrated_months}
+    # A legacy monthly row is not evidence of the exact latest closing session.
+    # Do not let it overwrite a verified point on an unrelated refresh.
+    merged_months = {str(point["month"]): point for point in migrated_months
+                     if legacy_monthly_migration_pending
+                     and (target is None or str(point["month"]) != f"{target.year}-12")}
     merged_months.update({str(point["month"]): point for point in monthly})
     monthly = [merged_months[month] for month in sorted(merged_months)]
     for point in monthly:
@@ -3277,8 +3494,17 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             else:
                 delete_object_if_present(client, bucket, hot_key)
 
-    if update_monthly_now or legacy_monthly_migration_pending:
-        save_monthly_prices(client, bucket, symbol, monthly, as_of=as_of)
+    if update_monthly_now or legacy_monthly_migration_pending or reference_rows:
+        save_monthly_prices(client, bucket, symbol, monthly, as_of=as_of,
+                            invalidate_reference_months=new_split_detected,
+                            reference_only=not (update_monthly_now or legacy_monthly_migration_pending))
+    if (tracked_target and year_end_verified != expected_year_end.isoformat()
+            and year_end_status in ("missing", "unresolved")
+            and (year_end_quarantined != expected_year_end.isoformat() or update_monthly_now
+                 or legacy_monthly_migration_pending)):
+        found_retained_point = quarantine_unverified_year_end(client, bucket, symbol, expected_year_end)
+        if found_retained_point or target is None:
+            year_end_quarantined = expected_year_end.isoformat()
     valuation_by_period = {str(row.get("period_end", ""))[:10]: row for row in valuation}
     for row in statements:
         period_end = str(row.get("period_end", ""))[:10]
@@ -3318,12 +3544,20 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
         "last_success_at": iso_now(),
         "last_success_session_date": as_of.isoformat(),
         "monthly_history_initialized": bool(prior_sync.get("monthly_history_initialized")) or (
-            update_monthly_now and monthly_status != "failed"
+            update_monthly_archive and not archive_failed
         ),
         "monthly_history_schema_version": (
-            2 if previous_monthly or (update_monthly_now and monthly_status != "failed")
+            2 if previous_monthly or (update_monthly_archive and not archive_failed)
             else prior_sync.get("monthly_history_schema_version")
         ),
+        "reference_monthly_checked_through": reference_checked,
+        "reference_monthly_incremental_through": reference_incremental,
+        "reference_monthly_split_refresh_pending": reference_split_pending,
+        "year_end_price_verified_session": year_end_verified,
+        "year_end_price_last_attempt_session": year_end_attempted,
+        "year_end_price_target_session": expected_year_end.isoformat(),
+        "year_end_price_quarantined_session": year_end_quarantined,
+        "year_end_price_status": year_end_status,
         "legacy_monthly_migrated": bool(prior_sync.get("legacy_monthly_migrated")) or legacy_monthly_migration_pending,
         "full_history_initialized": bool(prior_sync.get("full_history_initialized")) or full_history_refreshed,
         "financials_initialized": bool(prior_sync.get("financials_initialized")) or (
@@ -3353,8 +3587,8 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
             as_of.isoformat() if financial_attempted
             else prior_sync.get("financials_last_checked_session_date")
         ),
-        "monthly_retry_pending": monthly_status == "failed" or (
-            not update_monthly_now and bool(prior_sync.get("monthly_retry_pending"))
+        "monthly_retry_pending": archive_failed or (
+            not update_monthly_archive and bool(prior_sync.get("monthly_retry_pending"))
         ),
         "long_history_retry_pending": (
             action_retrieval.get("status") == "failed" and full_history_attempted
@@ -3847,6 +4081,8 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
     items: list[dict[str, Any]] = []
     for security in universe:
         code = security["security_code_display"]
+        if security.get("identity_status") == "review_required" or security.get("identity_pending"):
+            continue
         old_item = old_items.get(code)
         item = processed_items.get(code)
         if item is None and old_item and old_item.get("dividend_period") == "trailing_12_months":
@@ -3906,7 +4142,8 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
 
 
 def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
-                                previous: dict[str, Any] | None, universe_size: int) -> None:
+                                previous: dict[str, Any] | None, universe_size: int,
+                                identity_review_codes: set[str] | None = None) -> None:
     """Never advance the public catalog on widespread quote loss."""
     day = session_date.isoformat()
     items = catalog["items"]
@@ -3922,7 +4159,7 @@ def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
         raise RuntimeError(f"Refusing catalog publication: less than 95% current closes for {day}")
     if len(fresh) * 100 < universe_size * 90:
         raise RuntimeError(f"Refusing catalog publication: less than 90% universe coverage for {day}")
-    lost = prior - fresh
+    lost = prior - fresh - (identity_review_codes or set())
     if (previous or {}).get("market_data_date") == day and any(
         row["code"] in lost and row.get("quote_date") == day
         for row in previous["items"]
@@ -3949,7 +4186,33 @@ def write_sync_metrics_artifact(path: str | Path, report: dict[str, Any]) -> Non
     temporary.replace(output)
 
 
-def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], session_date: date) -> list[dict[str, Any]]:
+def security_identity(previous: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Evidence-based identity, never silently rebind existing symbol history."""
+    previous_edinet = previous.get("known_edinet_code") or previous.get("edinet_code")
+    previous_isin = previous.get("known_isin") or previous.get("isin")
+    new_edinet = current.get("edinet_code")
+    new_isin = current.get("isin")
+    matches = bool((previous_edinet and previous_edinet == new_edinet)
+                   or (previous_isin and previous_isin == new_isin))
+    differs = bool((previous_edinet and new_edinet and previous_edinet != new_edinet)
+                   or (previous_isin and new_isin and previous_isin != new_isin))
+    # After a listing interruption, EDINET alone identifies an issuer but
+    # cannot prove that this is the same tradable security. Require matching ISIN.
+    same_security_after_gap = bool(previous_isin and previous_isin == new_isin)
+    blocked = (previous.get("identity_status") == "review_required" or differs
+               or (previous.get("status") == "inactive" and previous.get("delisting_confirmed") is True
+                   and not same_security_after_gap))
+    return {
+        "identity_status": "review_required" if blocked else "verified" if matches else "unverified",
+        "known_edinet_code": previous_edinet or new_edinet,
+        "known_isin": previous_isin or new_isin,
+        "edinet_code": new_edinet,
+        "isin": new_isin,
+    }
+
+
+def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], session_date: date,
+                    source_fetched_at: str | None = None) -> list[dict[str, Any]]:
     old = read_json(client, bucket, object_key("universe", "current.json")) or {}
     old_by_code = {str(row.get("code")): row for row in old.get("securities", []) if isinstance(row, dict)}
     rows = []
@@ -3966,18 +4229,62 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
             "jpx_source_url": entry.get("jpx_source_url") or previous.get("jpx_source_url"),
             "jpx_reit_listing_date": entry.get("jpx_reit_listing_date") or previous.get("jpx_reit_listing_date"),
             "jpx_reit_source_url": entry.get("jpx_reit_source_url") or previous.get("jpx_reit_source_url"),
-            "status": "active",
+            "status": entry.get("listing_status", "active"),
+            "delisting_confirmed": entry.get("listing_status") == "inactive" and entry.get("collection_eligible") is False,
+            "identity_pending": entry.get("identity_pending", False),
+            "name": entry.get("name") or previous.get("name"),
+            **security_identity(previous, entry),
+            **({"identity_status": "review_required"} if entry.get("identity_status") == "review_required" else {}),
+            "listing_checked_at": (entry.get("detail_verified_at") if entry.get("listing_status") == "inactive" else None)
+                                  or entry.get("listing_checked_at") or source_fetched_at,
             "first_seen": previous.get("first_seen") or session_date.isoformat(),
-            "last_seen": session_date.isoformat(),
+            "last_seen": session_date.isoformat() if entry.get("irbank_present", True)
+                         else previous.get("last_seen"),
             "industry_source": "android_asset_master",
             "irbank_source_code": entry.get("irbank_source_code") or code,
         })
     current_codes = {row["code"] for row in rows}
     for code, previous in old_by_code.items():
         if code not in current_codes:
-            rows.append({**previous, "status": "inactive", "inactive_since": previous.get("inactive_since") or session_date.isoformat()})
+            # Absence from a source list alone is never confirmed delisting.
+            rows.append({**previous, "status": "inactive" if previous.get("status") == "inactive" and previous.get("delisting_confirmed") is True else "unknown",
+                         "listing_checked_at": source_fetched_at})
     rows.sort(key=lambda row: row["code"])
     return rows
+
+
+def attach_listing_master(catalog: dict[str, Any], universe_rows: list[dict[str, Any]],
+                          previous_catalog: dict[str, Any] | None, source: str) -> None:
+    """Keep the quote completeness denominator untouched; include no-price and inactive codes separately."""
+    quote_rows = {row["code"]: row for row in catalog.get("items", [])}
+    prior = previous_catalog or {}
+    prior_names = {row.get("code"): row.get("name") for row in prior.get("items", [])}
+    prior_names.update({row.get("code"): row.get("name") for row in prior.get("listing_master", [])
+                        if row.get("name")})
+    master = []
+    for row in universe_rows:
+        code = row["code"]
+        quote = quote_rows.get(code, {})
+        status = row.get("status")
+        master.append({
+            "code": code,
+            "name": row.get("name") or quote.get("name") or prior_names.get(code) or code,
+            "listing_status": status if status in {"active", "inactive"} else "unknown",
+            "listing_checked_at": row.get("listing_checked_at"),
+            "listing_source": source,
+            "edinet_code": row.get("edinet_code"),
+            "isin": row.get("isin"),
+            "identity_status": "pending" if row.get("identity_pending") and row.get("identity_status") != "review_required"
+                              else row.get("identity_status", "unverified"),
+            "security_type": row.get("security_type"),
+            "quote_status": "available" if quote.get("price") is not None else "unavailable",
+        })
+    catalog["listing_metadata_version"] = 1
+    catalog["listing_master"] = master
+    catalog["identity_review_codes"] = sorted(row["code"] for row in master
+                                               if row["identity_status"] == "review_required")
+    catalog["identity_pending_codes"] = sorted(row["code"] for row in master
+                                                if row["identity_status"] == "pending")
 
 
 def publication_exit_code(failures: dict[str, str], unavailable: set[str]) -> int:
@@ -4018,7 +4325,10 @@ def run(
             f"IRBANK universe snapshot is missing from R2: {IRBANK_UNIVERSE_R2_KEY}; "
             "run the IRBANK universe refresh workflow before daily sync"
         )
-    fetched = validate_snapshot(universe_snapshot)
+    all_fetched = validate_snapshot(universe_snapshot)
+    fetched = [row for row in all_fetched if row.get("collection_eligible", True)]
+    confirmed_delisted_codes = {row["security_code_display"] for row in all_fetched
+                                if row.get("collection_eligible") is False}
     universe_source = str(universe_snapshot["source"])
     universe_fetched_at = str(universe_snapshot["fetched_at"])
     universe_code_sha256 = str(universe_snapshot["security_code_sha256"])
@@ -4109,7 +4419,47 @@ def run(
     )
     if refresh_company_info:
         print("Manual full-universe mode: forcing yfinance Ticker.get_info() for every active security.", flush=True)
-    securities = [row["security_code_display"] for row in fetched]
+    # One existing index read per daily collection, not per symbol: old issuer
+    # financial records may already establish a conflict on first metadata upgrade.
+    issuer_index = read_json(client, bucket, object_key("issuer_dividends", "current.json"))
+    if issuer_index is not None and not isinstance(issuer_index.get("items"), dict):
+        raise RuntimeError("Cannot verify issuer identity: invalid IRBANK dividend index")
+    issuer_items = (issuer_index or {}).get("items", {})
+    # Apply the same identity evidence before any per-symbol Yahoo/R2 collection.
+    prior_blocked = set((prior_manifest or {}).get("identity_review_codes", []))
+    for security in fetched:
+        code = security["security_code_display"]
+        security.update(security_identity(old_status.get(code, {}), security))
+        issuer_item = issuer_items.get(code) or {}
+        edinet_mismatch = (issuer_item.get("edinet_code") and security.get("edinet_code")
+                           and issuer_item["edinet_code"] != security["edinet_code"])
+        isin_mismatch = (issuer_item.get("isin") and security.get("isin")
+                         and issuer_item["isin"] != security["isin"])
+        if (code in prior_blocked or edinet_mismatch or isin_mismatch
+                or issuer_item.get("universe_identity_status") in {"conflict", "unverified"}):
+            security["identity_status"] = "review_required"
+    identity_review_codes = {row["security_code_display"] for row in fetched
+                             if row.get("identity_status") == "review_required"}
+    identity_pending_codes = {row["security_code_display"] for row in fetched if row.get("identity_pending")}
+
+    # Keep an existing committed generation visible for healthy codes, but
+    # quarantine a proven identity conflict immediately even if later quote coverage fails.
+    if isinstance(prior_manifest, dict):
+        prior_blocked = set(prior_manifest.get("identity_review_codes", []))
+        known_blocked = sorted(prior_blocked | identity_review_codes)
+        old_pending = set(prior_manifest.get("identity_pending_codes", []))
+        # Pending evidence may resolve later; do not turn absence into a sticky conflict.
+        if set(known_blocked) != prior_blocked or identity_pending_codes != old_pending:
+            if read_json(client, bucket, manifest_key) != prior_manifest:
+                raise RuntimeError("Catalog manifest changed before issuer quarantine")
+            pending = sorted(identity_pending_codes)
+            prior_manifest = {**prior_manifest, "identity_review_codes": known_blocked,
+                              "identity_pending_codes": pending,
+                              "identity_review_revision": hashlib.sha256(("\n".join(known_blocked)
+                                  + "|pending|" + "\n".join(pending)).encode()).hexdigest()}
+            put_json_if_changed(client, bucket, manifest_key, prior_manifest)
+    securities = [row["security_code_display"] for row in fetched
+                  if row["security_code_display"] not in identity_review_codes | identity_pending_codes]
     security_by_code = {row["security_code_display"]: row for row in fetched}
     results: dict[str, dict[str, Any]] = {}
     failures: dict[str, str] = {}
@@ -4185,7 +4535,6 @@ def run(
         initialize_monthly = bucket_for(code, FULL_HISTORY_BUCKETS) == full_history_bucket
         retry_monthly = (
             previous_sync.get("monthly_retry_pending") is True
-            or (december_end_session and previous_monthly)
             or (initialize_monthly and not previous_monthly)
         )
         running_sync = record_attempt_start(
@@ -4319,7 +4668,7 @@ def run(
     phase_seconds["security_collection"] = round(collection_ended - phase_started, 3)
     collection_activity = r2_metrics.activity.snapshot(phase_started, collection_ended)
     phase_started = time.perf_counter()
-    universe_rows = active_universe(client, bucket, fetched, session_date)
+    universe_rows = active_universe(client, bucket, all_fetched, session_date, universe_fetched_at)
     for row in universe_rows:
         code = row["code"]
         if row["status"] != "active":
@@ -4345,10 +4694,12 @@ def run(
         processed_items=processed_items, failures=failures,
     )
     try:
-        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched))
+        validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched),
+                                    identity_review_codes | identity_pending_codes | confirmed_delisted_codes)
     except RuntimeError as exc:
         save_run_metrics("rejected_coverage", rejection=str(exc))
         raise
+    attach_listing_master(catalog, universe_rows, previous_catalog, universe_source)
     generation = catalog["generation"]
     income_advice_catalog = {
         "schema_version": 1,
@@ -4437,8 +4788,13 @@ def run(
                                if isinstance(value, str)
                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:-[0-9a-f]{32})?", value)
                                and date_value(value[:10]) is not None)
+    review_codes = sorted(set(catalog.get("identity_review_codes", []))
+                          | set((prior_manifest or {}).get("identity_review_codes", [])))
     put_json_if_changed(client, bucket, manifest_key, {
         "schema_version": 1, "active_generation": generation,
+        "identity_review_codes": review_codes,
+        "identity_pending_codes": sorted(identity_pending_codes),
+        "identity_review_revision": hashlib.sha256(("\n".join(review_codes) + "|pending|" + "\n".join(sorted(identity_pending_codes))).encode()).hexdigest(),
         "previous_active_generations": list(dict.fromkeys(previous_active))[:8],
         "generated_at": iso_now(), "source": "Yahoo Finance via yfinance",
         "yfinance_version": yf.__version__,

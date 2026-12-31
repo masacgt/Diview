@@ -271,3 +271,92 @@ test('explicit history-scan opt-out preserves all security fields except the omi
   assert.equal(lean.lists.length, 0);
   assert.ok(lean.reads.length < full.reads.length);
 });
+
+test('authoritative listing master excludes retired and legacy-only search codes while retaining detail states', async () => {
+  const f = marketReadFixture('7203');
+  const catalog = f.documents.get('market/yfinance/v2/catalog/current.json');
+  catalog.listing_metadata_version = 1;
+  const generation = catalog.market_data_date + '-a'.concat('a'.repeat(31));
+  catalog.generation = generation;
+  f.documents.set('market/yfinance/v2/manifest.json', { active_generation: generation });
+  f.documents.set('market/yfinance/v2/catalog/generations/' + generation + '.json', catalog);
+  catalog.listing_master = [
+    { code: '7203', name: 'Current issuer name', listing_status: 'active', edinet_code: 'E00001',
+      listing_checked_at: '2026-12-30T00:00:00Z', listing_source: 'Shared verified universe' },
+    { code: '130A', name: 'Newly listed but no quote', listing_status: 'active' },
+    { code: '4444', name: 'Removed from source', listing_status: 'inactive' },
+  ];
+  f.documents.set('market/irbank/v1/catalog.json', {
+    securities: [{ code: '7203', name: 'Old issuer name' }, { code: '4444', name: 'Retired' },
+      { code: '5555', name: 'Legacy only' }],
+  });
+  const fetch = async path => {
+    const response = await worker.fetch(new Request('https://example.com' + path), f.env);
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
+  const active = await fetch('/api/v1/security-search?q=7203');
+  assert.equal(active.items[0].name, 'Current issuer name');
+  assert.equal(active.items[0].listing_status, 'active');
+  assert.equal(active.items[0].edinet_code, 'E00001');
+  assert.equal(f.reads.includes('market/irbank/v1/catalog.json'), false);
+  for (const query of ['4444', '5555', 'Old issuer name']) {
+    assert.deepEqual((await fetch('/api/v1/security-search?q=' + encodeURIComponent(query))).items, []);
+  }
+  const newListing = (await fetch('/api/v1/security-search?q=130A')).items[0];
+  assert.equal(newListing.listing_status, 'active');
+  assert.equal(newListing.quote_status, 'unavailable');
+  assert.equal(newListing.price, null);
+  const detail = await fetch('/api/v1/securities/4444');
+  assert.equal(detail.listing_status, 'inactive');
+  assert.equal(detail.market_price, null);
+  assert.equal(detail.dividend_status, 'unknown');
+  const legacy = await fetch('/api/v1/securities/5555');
+  assert.equal(legacy.listing_status, 'unknown');
+  const newDetail = await fetch('/api/v1/securities/130A');
+  assert.equal(newDetail.listing_status, 'active');
+  assert.equal(newDetail.quote_status, 'unavailable');
+});
+
+test('same-generation issuer quarantine blocks search, quotes, detail and historical endpoints', async () => {
+  const f = marketReadFixture('7203');
+  const catalog = f.documents.get('market/yfinance/v2/catalog/current.json');
+  const generation = catalog.market_data_date + '-b'.concat('b'.repeat(31));
+  catalog.generation = generation;
+  catalog.generated_at = catalog.market_data_date + 'T07:00:00Z';
+  catalog.listing_metadata_version = 1;
+  catalog.listing_master = [{ code: '7203', name: 'Old issuer', listing_status: 'active', edinet_code: 'E00001' }];
+  f.documents.set('market/yfinance/v2/catalog/generations/' + generation + '.json', catalog);
+  const manifestKey = 'market/yfinance/v2/manifest.json';
+  f.documents.set(manifestKey, { active_generation: generation, generated_at: catalog.generated_at,
+    identity_review_codes: [], identity_review_revision: 'revision-one' });
+  const request = path => worker.fetch(new Request('https://example.com' + path), f.env);
+  assert.equal((await (await request('/api/v1/security-search?q=7203')).json()).items.length, 1);
+  f.documents.set(manifestKey, { active_generation: generation, generated_at: catalog.generated_at,
+    identity_review_codes: ['7203'], identity_review_revision: 'revision-two' });
+  f.reads.length = 0;
+  assert.equal((await (await request('/api/v1/security-search?q=7203')).json()).items.length, 0);
+  assert.equal((await (await request('/api/v1/live-quotes?codes=7203')).json()).items.length, 0);
+  const detail = await (await request('/api/v1/securities/7203')).json();
+  assert.equal(detail.identity_status, 'review_required');
+  assert.equal(detail.market_price, null);
+  for (const path of ['/api/v1/financial-data/7203', '/api/v1/share-split-history?code=7203&from=2025-01-01&to=2025-12-31',
+      '/api/v1/irbank/securities/7203', '/api/v1/analysis-history/7203', '/api/v1/analysis/7203']) {
+    const result = await request(path);
+    assert.equal(result.status, 409, path);
+    assert.equal((await result.json()).identity_status, 'review_required');
+  }
+  const notice = await worker.fetch(new Request('https://example.com/api/v1/notification-prices', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ codes: ['7203'], market_data_date: catalog.market_data_date }),
+  }), f.env);
+  assert.equal(notice.status, 200);
+  const body = await notice.json();
+  assert.deepEqual(body.items, []);
+  assert.equal(body.identity_review_revision, 'revision-two');
+  assert.deepEqual(body.identity_review_codes, ['7203']);
+  // A missing pointer must not allow a modern compatibility mirror to revive a quarantined issuer.
+  f.documents.delete(manifestKey);
+  assert.equal((await request('/api/v1/security-search?q=7203')).status, 503);
+  assert.equal((await request('/api/v1/financial-data/7203')).status, 503);
+});

@@ -252,6 +252,7 @@ test('scheduled analysis persists the active universe on any v2 source change an
   assert.equal((await f.run()).source_changed, false);
   assert.deepEqual(new Set(f.state.headKeys.filter(key => key.startsWith(f.root))), new Set([
     `${f.root}/catalog/current.json`, `${f.root}/universe/current.json`, `${f.root}/financial_revision.json`,
+    `${f.root}/manifest.json`,
   ]));
   assert.equal(f.state.d1Reads, 0);
 });

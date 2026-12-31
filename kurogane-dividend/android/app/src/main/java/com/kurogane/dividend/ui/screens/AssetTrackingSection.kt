@@ -55,24 +55,41 @@ internal fun AssetTrackingSection(
     loadMonthlyPriceHistory: suspend (List<String>, List<String>) -> List<CloudflareMonthlyPriceSeries>
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
-    val currentYear = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).year
-    // 1. Dynamic states for user interactivity
-    var selectedYearIndex by remember { mutableIntStateOf(4) }
+    val japanZone = ZoneId.of("Asia/Tokyo")
+    var today by remember { mutableStateOf(LocalDate.now(japanZone)) }
+    var referenceMonths by remember { mutableStateOf(com.kurogane.dividend.model.completedReferenceMonths(java.time.ZonedDateTime.now(japanZone))) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = java.time.ZonedDateTime.now(japanZone)
+            today = now.toLocalDate()
+            referenceMonths = com.kurogane.dividend.model.completedReferenceMonths(now)
+            kotlinx.coroutines.delay(60_000)
+        }
+    }
+    val currentYear = today.year
+    var manualYear by remember { mutableStateOf<Int?>(null) }
     // Adapt to actual portfolio data or fallback to image defaults if empty
     val realCost = totalCost.coerceAtLeast(0.0)
     val realAssets = totalAssets.coerceAtLeast(0.0)
 
     val yearLabels = (currentYear - 4..currentYear).toList()
-    val yearMonths = yearLabels.map { if (it == currentYear) YearMonth.now(ZoneId.of("Asia/Tokyo")).toString() else "$it-12" }
+    val selectedYear = com.kurogane.dividend.model.selectedHistoryYear(manualYear, yearLabels, currentYear)
+    val selectedYearIndex = (selectedYear?.let { yearLabels.indexOf(it) } ?: 0).coerceAtLeast(0)
+    LaunchedEffect(yearLabels) { if (manualYear?.let { it !in yearLabels } == true) manualYear = null }
+    val latestCompleted = referenceMonths.last()
+    val yearMonths = yearLabels.map { year ->
+        if (year == currentYear) latestCompleted.takeIf { it.year == year }?.toString() ?: "$year-01"
+        else "$year-12"
+    }
     val domesticHoldings = holdings.filter { it.category == Category.JAPAN && it.shares > 0 }
     fun normalizedCode(code: String): String = code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
         if (it.length == 5 && it.endsWith('0')) it.dropLast(1) else it
     }
     val codes = domesticHoldings.map { normalizedCode(it.code) }.distinct()
-    val requestedYearMonths = (yearMonths + yearMonths.map { YearMonth.parse(it).minusMonths(1).toString() }).distinct()
+    val requestedYearMonths = yearMonths.distinct()
     var annualPrices by remember(codes, yearMonths) { mutableStateOf<List<CloudflareMonthlyPriceSeries>>(emptyList()) }
     var annualHistoryFailed by remember(codes, yearMonths) { mutableStateOf(false) }
-    LaunchedEffect(codes, requestedYearMonths, selectedPeriod) {
+    LaunchedEffect(codes, requestedYearMonths, selectedPeriod, today) {
         if (selectedPeriod == "5y" && codes.isNotEmpty()) {
             com.kurogane.dividend.data.runCatchingCancellable { loadMonthlyPriceHistory(codes, requestedYearMonths) }
                 .onSuccess { annualPrices = it; annualHistoryFailed = false }
@@ -80,21 +97,15 @@ internal fun AssetTrackingSection(
         }
     }
     val priceMap = annualPrices.associate { it.code to it.prices.associateBy { price -> price.month } }
+    val unverifiedPriceMonths = annualPrices.associate { it.code to it.unverifiedMonths }
     val domesticCost = domesticHoldings.sumOf { it.totalCost }
     val costs = List(5) { domesticCost }
     fun priceForMonth(code: String, month: String): CloudflareMonthlyPrice? =
-        priceMap[normalizedCode(code)]?.let { prices ->
-            prices[month] ?: prices[YearMonth.parse(month).minusMonths(1).toString()]
-        }
+        if (month in unverifiedPriceMonths[normalizedCode(code)].orEmpty()) null
+        else priceMap[normalizedCode(code)]?.get(month)
     val assets = yearMonths.map { month ->
         if (domesticHoldings.isEmpty() || domesticHoldings.any { priceForMonth(it.code, month) == null }) Double.NaN
         else domesticHoldings.sumOf { it.shares * priceForMonth(it.code, month)!!.close }
-    }
-    val usedPreviousMonth = yearMonths.any { month ->
-        domesticHoldings.any { holding ->
-            val prices = priceMap[normalizedCode(holding.code)]
-            prices?.get(month) == null && prices?.get(YearMonth.parse(month).minusMonths(1).toString()) != null
-        }
     }
     val gains = assets.map { it - domesticCost }
     val gainsPct = gains.map { if (domesticCost > 0) it / domesticCost * 100 else Double.NaN }
@@ -107,7 +118,6 @@ internal fun AssetTrackingSection(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (annualHistoryFailed) Text(stringResource(R.string.annual_dividend_text_53), color = OnSurfaceVariant, fontSize = AppTextSize.caption)
-        if (selectedPeriod == "5y" && usedPreviousMonth) Text("一部銘柄は前月末の株価を使用しています。", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
         // A. Header Title row with switch pills
         AdaptiveRow(
             modifier = Modifier.fillMaxWidth(),
@@ -135,7 +145,7 @@ internal fun AssetTrackingSection(
                     )
                 }
                 Text(
-                    if (selectedPeriod == "5y") resources.getString(R.string.annual_dividend_label_22, (currentYear - 4).toString(), (currentYear).toString()) else resources.getString(R.string.annual_dividend_label_23),
+                    if (selectedPeriod == "5y") "${yearLabels.first()}年〜${yearLabels.last()}年・現在の保有数で参考評価" else resources.getString(R.string.annual_dividend_label_23),
                     style = MaterialTheme.typography.labelSmall.copy(color = OnSurfaceVariant, fontSize = AppTextSize.dense)
                 )
             }
@@ -436,7 +446,7 @@ internal fun AssetTrackingSection(
                         Card(
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable { selectedYearIndex = idx },
+                                .clickable { manualYear = yearLabels[idx] },
                             shape = RoundedCornerShape(8.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = if (isSelected) SurfaceContainerHigh else BackgroundDark
@@ -478,7 +488,7 @@ internal fun AssetTrackingSection(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // E. Selected Year Summary Card details block
-                val selYearStr = "${currentYear - 4 + selectedYearIndex}年末株価比較"
+                val selYearStr = "${yearMonths[selectedYearIndex]} 月末株価による参考評価"
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = BackgroundDark,
@@ -651,6 +661,8 @@ internal fun AssetTrackingSection(
                 holdings = holdings,
                 isPrivacyActive = isPrivacyActive,
                 currencyFormat = currencyFormat,
+                months = referenceMonths,
+                today = today,
                 loadMonthlyPriceHistory = loadMonthlyPriceHistory
             )
         }
@@ -662,52 +674,51 @@ private fun AssetTrackingTwelveMonthSection(
     holdings: List<Holding>,
     isPrivacyActive: Boolean,
     currencyFormat: NumberFormat,
+    months: List<YearMonth>,
+    today: LocalDate,
     loadMonthlyPriceHistory: suspend (List<String>, List<String>) -> List<CloudflareMonthlyPriceSeries>
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
-    val months = remember {
-        val currentMonth = YearMonth.now(ZoneId.of("Asia/Tokyo"))
-        (11 downTo 0).map { currentMonth.minusMonths(it.toLong()) }
-    }
     val targetHoldings = remember(holdings) {
         holdings.filter { holding ->
             holding.category == Category.JAPAN && holding.shares > 0 &&
                 holding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
-                    it.matches(Regex("[A-Z0-9]{4}0?"))
+                    it.matches(Regex("[A-Z0-9]{4,5}"))
                 }
         }
     }
     val targetCodes = remember(targetHoldings) {
         targetHoldings.map { it.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let { code -> if (code.length == 5 && code.endsWith('0')) code.dropLast(1) else code } }.distinct()
     }
-    val monthKeys = remember(months) { listOf(months.first().minusMonths(1).toString()) + months.map { it.toString() } }
+    val monthKeys = remember(months) { months.map { it.toString() } }
     var monthlyPriceHistory by remember(targetCodes, monthKeys) { mutableStateOf<Map<String, Map<String, CloudflareMonthlyPrice>>>(emptyMap()) }
+    var monthlyUnverifiedPrices by remember(targetCodes, monthKeys) { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
     var isHistoryLoading by remember(targetCodes, monthKeys) { mutableStateOf(false) }
     var historyLoadFailed by remember(targetCodes, monthKeys) { mutableStateOf(false) }
-    LaunchedEffect(targetCodes, monthKeys) {
+    LaunchedEffect(targetCodes, monthKeys, today) {
         if (targetCodes.isEmpty()) return@LaunchedEffect
         isHistoryLoading = true
         historyLoadFailed = false
         com.kurogane.dividend.data.runCatchingCancellable { loadMonthlyPriceHistory(targetCodes, monthKeys) }
             .onSuccess { series ->
                 monthlyPriceHistory = series.associate { row -> row.code to row.prices.associateBy { it.month } }
+                monthlyUnverifiedPrices = series.associate { row -> row.code to row.unverifiedMonths }
             }
             .onFailure {
-                monthlyPriceHistory = emptyMap()
                 historyLoadFailed = true
             }
         isHistoryLoading = false
     }
     val currentCost = targetHoldings.sumOf { it.totalCost }
-    var usedPreviousMonth = false
-    val monthlySnapshots = remember(targetHoldings, months, monthlyPriceHistory) {
+    val monthlySnapshots = remember(targetHoldings, months, monthlyPriceHistory, monthlyUnverifiedPrices) {
         months.map { month ->
             val prices = targetHoldings.mapNotNull { holding ->
                 val code = holding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
                     if (it.length == 5 && it.endsWith('0')) it.dropLast(1) else it
                 }
                 val series = monthlyPriceHistory[code]
-                val price = series?.get(month.toString()) ?: series?.get(month.minusMonths(1).toString())
+                val price = if (month.toString() in monthlyUnverifiedPrices[code].orEmpty()) null
+                    else series?.get(month.toString())
                 price?.let { holding to it.close }
             }
             val value = if (targetHoldings.isNotEmpty() && prices.size == targetHoldings.size) {
@@ -720,15 +731,6 @@ private fun AssetTrackingTwelveMonthSection(
                 value = value,
                 gain = value?.minus(currentCost)
             )
-        }
-    }
-    usedPreviousMonth = months.any { month ->
-        targetHoldings.any { holding ->
-            val code = holding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T").let {
-                if (it.length == 5 && it.endsWith('0')) it.dropLast(1) else it
-            }
-            monthlyPriceHistory[code]?.get(month.toString()) == null &&
-                monthlyPriceHistory[code]?.get(month.minusMonths(1).toString()) != null
         }
     }
     val latest = monthlySnapshots.last()
@@ -938,7 +940,6 @@ private fun AssetTrackingTwelveMonthSection(
                 text = buildString {
                     append(resources.getString(R.string.annual_dividend_label_56))
                     if (unsupportedCount > 0) append(resources.getString(R.string.annual_dividend_label_57, (unsupportedCount).toString()))
-                    if (usedPreviousMonth) append(" 一部銘柄は前月末の株価を使用しています。")
                     if (historyLoadFailed) append(resources.getString(R.string.annual_dividend_label_58))
                     else if (targetHoldings.isEmpty()) append(resources.getString(R.string.annual_dividend_label_59))
                     else if (!isHistoryLoading && monthlySnapshots.none { it.value != null }) append(resources.getString(R.string.annual_dividend_label_60))

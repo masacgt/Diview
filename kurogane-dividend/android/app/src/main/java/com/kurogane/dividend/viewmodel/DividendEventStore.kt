@@ -89,19 +89,14 @@ internal class DividendEventStore(
     fun storeDividendEvents(
         symbol: String,
         events: List<CloudflareDividendEvent>,
-        replaceYears: Set<Int>? = null
+        verifiedYears: Set<Int>,
+        recentOnly: Boolean = false
     ) {
         val normalized = symbol.uppercase(java.util.Locale.ROOT)
         val existing = dividendEventsForSymbol(normalized)
         val recentCutoff = LocalDate.now(ZoneId.of("Asia/Tokyo")).minusDays(365)
-        val retained = if (replaceYears == null) {
-            existing.filter { it.date < recentCutoff }
-        } else {
-            existing.filter { it.date.year !in replaceYears }
-        }
-        val mergedEvents = (retained + events)
-            .distinctBy { it.date to it.amountPerShare }
-            .sortedBy { it.date }
+        val mergedEvents = mergeFetchedDividendEvents(existing, events, verifiedYears,
+            recentCutoff.takeIf { recentOnly })
         val rows = JSONArray()
         mergedEvents.forEach { event ->
             rows.put(JSONObject()
