@@ -201,7 +201,15 @@ class PriorityBudget:
     def observe_daily_headers(self, headers: Any) -> None:
         self.parent.observe_daily_headers(headers)
 
+    def stop_for_systemic_failure(self, error: refresh.ApiFailure) -> None:
+        self.parent.stop_for_systemic_failure(error)
+
+    def ensure_not_stopped(self) -> None:
+        self.parent.ensure_not_stopped()
+
     def consume(self, url: str) -> None:
+        if self.parent.systemic_failure:
+            raise self.parent.systemic_failure
         if not self.remaining:
             raise refresh.RequestBudgetExceeded("IRBANK priority allowance reached")
         self.parent.consume(url)
@@ -450,6 +458,11 @@ def main() -> int:
         if not codes:
             print("::warning::No verified issuer identities can be processed; index preserved.")
             return 0
+    previous_batch = existing.get("batch_sync") or {}
+    cooldown = previous_batch.get("provider_retry_not_before")
+    if isinstance(cooldown, int) and cooldown > int(refresh.time.time()):
+        print("::warning::IRBANK Retry-After still active; existing dividend index preserved.")
+        return 1
     token = refresh.required_env("IRBANK_API_KEY")
 
     # The usage lookup is counted as one of the daily requests to keep the cap
@@ -521,10 +534,11 @@ def main() -> int:
     first_deferred_code = None
     next_code = ordered[0]
     stopped_for_budget = False
+    systemic_failure = None
     security_by_code = {str(row["code"]).upper(): row for row in securities}
 
     def refresh_actual(code: str, request_budget: refresh.RequestBudget | PriorityBudget) -> bool:
-        nonlocal failures, actual_updates
+        nonlocal failures, actual_updates, systemic_failure
         security = security_by_code[code]
         item = items[code]
         try:
@@ -536,23 +550,23 @@ def main() -> int:
         except refresh.RequestBudgetExceeded:
             return False
         except Exception as error:
-            if isinstance(error, refresh.ApiFailure) and error.status == 404 and not isinstance(item.get("actual"), dict):
-                fetched = {"code": code, "name": str(security.get("name") or code),
-                           "edinet_code": security.get("edinet_code"), "actual_status": "empty", "actual": None}
-            else:
-                failures += 1
-                record_failure(item, "actual", error, attempted_at)
-                record_batch_failure(failure_class_counts, failure_samples,
-                                     code=code, kind="actual", error=error)
-                actual_attempted.add(code)
-                return True
+            failures += 1
+            record_failure(item, "actual", error, attempted_at)
+            record_batch_failure(failure_class_counts, failure_samples,
+                                 code=code, kind="actual", error=error)
+            actual_attempted.add(code)
+            if isinstance(error, refresh.ApiFailure) and error.systemic:
+                systemic_failure = error
+                budget.stop_for_systemic_failure(error)
+                return False
+            return True
         update_actual(item, fetched, attempted_at)
         actual_updates += 1
         actual_attempted.add(code)
         return True
 
     def refresh_forecast(code: str, forecast_budget: refresh.RequestBudget | PriorityBudget) -> bool:
-        nonlocal failures, forecast_updates, forecast_cache_reuses
+        nonlocal failures, forecast_updates, forecast_cache_reuses, systemic_failure
         item = items[code]
         try:
             forecast_audit: dict[str, Any] = {}
@@ -576,6 +590,11 @@ def main() -> int:
             record_failure(item, "forecast", error, attempted_at)
             record_batch_failure(failure_class_counts, failure_samples,
                                  code=code, kind="forecast", error=error)
+            if isinstance(error, refresh.ApiFailure) and error.systemic:
+                systemic_failure = error
+                budget.stop_for_systemic_failure(error)
+                forecast_attempted.add(code)
+                return False
         forecast_attempted.add(code)
         return True
 
@@ -597,7 +616,9 @@ def main() -> int:
 
     priority_requests_used = priority_budget.used
 
-    for index, code in enumerate(ordered):
+    # If the priority pass encountered an account-wide failure, do not advance
+    # the regular cursor or make a second provider request.
+    for index, code in enumerate(ordered if systemic_failure is None else []):
         item = items[code]
         actual_due = (code not in actual_attempted and not target_codes and not args.forecasts_only
                       and is_due(item, "actual", generated_at, now, args.refresh_days)
@@ -758,6 +779,8 @@ def main() -> int:
             else "irbank_securities_api_partial_snapshot"
         ) if args.universe_json else "irbank_worker_catalog",
         "last_run_stopped_for_budget": stopped_for_budget,
+        "last_run_systemic_provider_failure": systemic_failure.status if systemic_failure else None,
+        "provider_retry_not_before": systemic_failure.retry_not_before if systemic_failure else None,
     })
 
     updated = dict(existing)
@@ -803,6 +826,8 @@ def main() -> int:
         "failures": failures,
         "failure_class_counts": failure_class_counts,
         "failure_sample_count": len(failure_samples),
+        "systemic_provider_failure": systemic_failure.status if systemic_failure else None,
+        "provider_retry_not_before": systemic_failure.retry_not_before if systemic_failure else None,
         "failure_samples": failure_samples,
         "next_code": next_code,
         "coverage_complete": sync["coverage_complete"],

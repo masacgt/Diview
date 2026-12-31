@@ -1,6 +1,11 @@
 package com.kurogane.dividend.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import android.app.backup.BackupManager
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -21,8 +26,21 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+data class LocalAutoBackupStatus(
+    val pending: Boolean = false,
+    val lastVerifiedAtMillis: Long? = null,
+    val recoveryRequired: Boolean = false
+)
+
+private class BackupRecoveryRequiredException(cause: Exception? = null) : IllegalStateException("Local backup requires recovery", cause)
+
 /** App-private encrypted storage. Nothing in this class performs network access. */
-class LocalImportStore(context: Context) {
+class LocalImportStore internal constructor(
+    context: Context, private val keyAlias: String,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val onBackupStale: () -> Unit
+) {
+    constructor(context: Context, onBackupStale: () -> Unit = {}) : this(context, KEY_ALIAS, onBackupStale = onBackupStale)
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
     private val autoBackup = AutoBackupSnapshot(File(appContext.filesDir, "diview_auto_backup.json"))
@@ -31,8 +49,7 @@ class LocalImportStore(context: Context) {
     fun hasHoldings(): Boolean = prefs.contains("holdings") || autoBackup.exists()
 
     fun saveHoldings(holdings: List<Holding>) {
-        save("holdings", JSONArray().apply { holdings.forEach { put(it.toJson()) } }.toString().toByteArray())
-        writeAutoBackupSnapshot(holdings, loadWatchlist().orEmpty())
+        saveWithAutoBackup("holdings", JSONArray().apply { holdings.forEach { put(it.toJson()) } }.toString().toByteArray())
     }
     fun loadHoldings(): List<Holding>? = load("holdings")?.let { bytes ->
         val array = JSONArray(bytes.toString(Charsets.UTF_8))
@@ -43,8 +60,7 @@ class LocalImportStore(context: Context) {
         }
     }
     fun saveBackup(kind: DvmBackupKind, plaintext: ByteArray) {
-        save("dvm_${kind.name}", plaintext)
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+        saveWithAutoBackup("dvm_${kind.name}", plaintext)
     }
     fun readBackup(kind: DvmBackupKind): ByteArray? = load("dvm_${kind.name}")
         ?: autoBackup.readBackup(kind)?.also { bytes ->
@@ -70,8 +86,7 @@ class LocalImportStore(context: Context) {
                 })
             }
         }
-        save("shareholder_benefits", json.toString().toByteArray(Charsets.UTF_8))
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+        saveWithAutoBackup("shareholder_benefits", json.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadShareholderBenefits(): Map<String, List<ShareholderBenefit>> =
@@ -92,8 +107,7 @@ class LocalImportStore(context: Context) {
 
     fun saveYieldExcludedCodes(codes: Set<String>) {
         val json = JSONObject().apply { codes.forEach { put(it, true) } }
-        save("yield_excluded_codes", json.toString().toByteArray(Charsets.UTF_8))
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+        saveWithAutoBackup("yield_excluded_codes", json.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadYieldExcludedCodes(): Set<String> = loadPortableOverride("yield_excluded_codes")?.let { bytes ->
@@ -110,8 +124,7 @@ class LocalImportStore(context: Context) {
 
     fun saveStockClimateOverrides(overrides: Map<String, StockClimate>) {
         val json = JSONObject().apply { overrides.forEach { (code, climate) -> put(code, climate.name) } }
-        save("stock_climate_overrides", json.toString().toByteArray(Charsets.UTF_8))
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+        saveWithAutoBackup("stock_climate_overrides", json.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadStockClimateOverrides(): Map<String, StockClimate> =
@@ -146,8 +159,7 @@ class LocalImportStore(context: Context) {
                 })
             }
         }
-        save("dividend_history_overrides", json.toString().toByteArray(Charsets.UTF_8))
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+        saveWithAutoBackup("dividend_history_overrides", json.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun loadDividendHistoryOverrides(): Map<String, List<DividendHistoryOverride>> =
@@ -177,16 +189,15 @@ class LocalImportStore(context: Context) {
 
     fun clearFeedbackDraft() { check(prefs.edit().remove("feedback_draft").commit()) }
 
-    fun clear() {
+    fun clear() = synchronized(STORE_LOCK) {
         check(prefs.edit().clear().commit()) { "データを初期化できませんでした" }
         autoBackup.delete()
         BackupManager(appContext).dataChanged()
     }
 
     fun saveWatchlist(stocks: List<WatchlistStock>) {
-        save("watchlist", JSONArray().apply { stocks.forEach { put(it.toJson()) } }
+        saveWithAutoBackup("watchlist", JSONArray().apply { stocks.forEach { put(it.toJson()) } }
             .toString().toByteArray(Charsets.UTF_8))
-        writeAutoBackupSnapshot(loadHoldings().orEmpty(), stocks)
     }
 
     fun loadWatchlist(): List<WatchlistStock>? = load("watchlist")?.let { bytes ->
@@ -199,6 +210,123 @@ class LocalImportStore(context: Context) {
         (0 until array.length()).map { array.getJSONObject(it).toWatchlistStock() }.also { restored ->
             save("watchlist", JSONArray().apply { restored.forEach { put(it.toJson()) } }.toString().toByteArray(Charsets.UTF_8))
         }
+    }
+
+    /** Marker is written atomically with the primary ciphertext, surviving process/power loss. */
+    fun hasPendingAutoBackup(): Boolean = prefs.getBoolean(AUTO_BACKUP_PENDING, false)
+
+    fun localAutoBackupStatus(): LocalAutoBackupStatus {
+        // Snapshot the metadata keys together. No encrypted records are decrypted.
+        val metadata = prefs.all
+        val pending = metadata[AUTO_BACKUP_PENDING]
+        val recovery = metadata[AUTO_BACKUP_RECOVERY_REQUIRED]
+        val invalidMetadata = (pending != null && pending !is Boolean) ||
+            (recovery != null && recovery !is Boolean)
+        return LocalAutoBackupStatus(
+            pending = pending == true || invalidMetadata,
+            lastVerifiedAtMillis = (metadata[AUTO_BACKUP_LAST_VERIFIED] as? Long)?.takeIf { it > 0L },
+            recoveryRequired = recovery == true || invalidMetadata
+        )
+    }
+
+    /** Preference notifications are process-local; no polling or backup content reads. */
+    fun observeLocalAutoBackupStatus(): Flow<LocalAutoBackupStatus> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key in BACKUP_STATUS_KEYS) trySend(localAutoBackupStatus())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(localAutoBackupStatus())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
+
+    fun retryPendingAutoBackup(): Boolean = retryPendingAutoBackup(allowPrimaryRecovery = true)
+
+    /** Settings retry is not a restore operation and never writes primary records. */
+    fun retryPendingAutoBackupFromSettings(): Boolean = retryPendingAutoBackup(allowPrimaryRecovery = false)
+
+    private fun retryPendingAutoBackup(allowPrimaryRecovery: Boolean): Boolean = synchronized(STORE_LOCK) {
+        if (!hasPendingAutoBackup()) return@synchronized true
+        val previous = localAutoBackupStatus()
+        try {
+            if (allowPrimaryRecovery) {
+                writeAutoBackupSnapshot(loadHoldings().orEmpty(), loadWatchlist().orEmpty())
+            } else {
+                writeBackupWithoutPrimaryRecovery()
+            }
+            if (!prefs.edit().remove(AUTO_BACKUP_PENDING).remove(AUTO_BACKUP_RECOVERY_REQUIRED)
+                    .putLong(AUTO_BACKUP_LAST_VERIFIED, clock()).commit()) {
+                // SharedPreferences can mutate memory even when commit fails.
+                // Restore the old metadata; the durable pending state remains conservative.
+                val marker = prefs.edit().putBoolean(AUTO_BACKUP_PENDING, true)
+                previous.lastVerifiedAtMillis?.let { marker.putLong(AUTO_BACKUP_LAST_VERIFIED, it) }
+                    ?: marker.remove(AUTO_BACKUP_LAST_VERIFIED)
+                if (previous.recoveryRequired) marker.putBoolean(AUTO_BACKUP_RECOVERY_REQUIRED, true)
+                else marker.remove(AUTO_BACKUP_RECOVERY_REQUIRED)
+                marker.apply()
+                error("Automatic backup marker could not be cleared")
+            }
+            true
+        } catch (failure: Exception) {
+            if (failure is BackupRecoveryRequiredException) {
+                prefs.edit().putBoolean(AUTO_BACKUP_RECOVERY_REQUIRED, true).commit()
+            }
+            // Primary data was already saved. Do not turn a backup failure into a
+            // failed edit (which would invite a duplicate retry of an additive edit).
+            android.util.Log.w("LocalImportStore", "Auto backup pending: ${failure.javaClass.simpleName}")
+            runCatching { onBackupStale() }
+            false
+        }
+    }
+
+    private fun <T> readForManualBackup(read: () -> T): T = try {
+        read()
+    } catch (failure: Exception) {
+        throw BackupRecoveryRequiredException(failure)
+    }
+
+    private fun writeBackupWithoutPrimaryRecovery() {
+        // If a nonempty record is only in the old portable snapshot, a backup-only
+        // retry must neither restore it into primary storage nor replace it with defaults.
+        val holdings = readForManualBackup {
+            load("holdings")?.let { bytes ->
+                val rows = JSONArray(bytes.toString(Charsets.UTF_8))
+                JSONArray().apply {
+                    for (i in 0 until rows.length()) put(rows.getJSONObject(i).toHolding().toJson())
+                }
+            } ?: JSONArray().also { check((autoBackup.readHoldings()?.length() ?: 0) == 0) }
+        }
+        val watchlist = readForManualBackup {
+            load("watchlist")?.let { bytes ->
+                val rows = JSONArray(bytes.toString(Charsets.UTF_8))
+                JSONArray().apply {
+                    for (i in 0 until rows.length()) put(rows.getJSONObject(i).toWatchlistStock().toJson())
+                }
+            } ?: JSONArray().also { check((autoBackup.readWatchlist()?.length() ?: 0) == 0) }
+        }
+        val overrides = readForManualBackup {
+            val previous = autoBackup.readOverrides()
+            JSONObject().apply {
+                PORTABLE_OVERRIDE_KEYS.forEach { key ->
+                    val primary = load(key)?.let { JSONObject(it.toString(Charsets.UTF_8)) }
+                    if (primary == null) check((previous?.optJSONObject(key)?.length() ?: 0) == 0)
+                    put(key, primary ?: JSONObject())
+                }
+            }
+        }
+        readForManualBackup {
+            DvmBackupKind.entries.filterNot { prefs.contains("dvm_${it.name}") }.forEach {
+                check(autoBackup.readBackup(it) == null)
+            }
+        }
+        autoBackup.write(holdings, watchlist, overrides) { kind ->
+            readForManualBackup { load("dvm_${kind.name}") }
+        }
+        // This explicit retry is local only. Existing normal-save OS backup scheduling is unchanged.
+    }
+
+    private fun saveWithAutoBackup(key: String, clear: ByteArray) = synchronized(STORE_LOCK) {
+        save(key, clear, backupPending = true)
+        retryPendingAutoBackup()
     }
 
     private fun writeAutoBackupSnapshot(holdings: List<Holding>, watchlist: List<WatchlistStock>) {
@@ -252,16 +380,18 @@ class LocalImportStore(context: Context) {
             it.currentYield.isFinite() && it.targetYield.isFinite() && it.targetYield > 0) { "監視銘柄の保存データが正しくありません" }
     }
 
-    private fun save(key: String, clear: ByteArray) {
+    private fun save(key: String, clear: ByteArray, backupPending: Boolean = false) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey()) }
         val sealed = cipher.iv + cipher.processChunks(clear)
-        check(prefs.edit().putString(key, Base64.encodeToString(sealed, Base64.NO_WRAP)).commit()) { "端末にデータを保存できませんでした" }
+        val edit = prefs.edit().putString(key, Base64.encodeToString(sealed, Base64.NO_WRAP))
+        if (backupPending) edit.putBoolean(AUTO_BACKUP_PENDING, true)
+        check(edit.commit()) { "端末にデータを保存できませんでした" }
     }
     private fun load(key: String): ByteArray? {
         val data = prefs.getString(key, null)?.let { Base64.decode(it, Base64.NO_WRAP) } ?: return null
         require(data.size >= 28) { "保存データが破損しています" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, data, 0, 12))
+        cipher.init(Cipher.DECRYPT_MODE, secretKey(createIfMissing = false), GCMParameterSpec(128, data, 0, 12))
         return cipher.processChunks(data, 12, data.size - 12)
     }
 
@@ -281,12 +411,15 @@ class LocalImportStore(context: Context) {
         return output.toByteArray()
     }
 
-    private fun secretKey(): SecretKey = synchronized(KEY_LOCK) {
+    private fun secretKey(createIfMissing: Boolean = true): SecretKey = synchronized(KEY_LOCK) {
         cachedKey?.let { return it }
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { cachedKey = it; return it }
+        (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { cachedKey = it; return it }
+        check(createIfMissing && prefs.all.values.none { it is String }) {
+            "端末の暗号鍵を読み込めません。保存済みデータを保護するため復元が必要です。"
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        generator.init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        generator.init(KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
         return generator.generateKey().also { cachedKey = it }
     }
@@ -319,5 +452,10 @@ class LocalImportStore(context: Context) {
         val PORTABLE_OVERRIDE_KEYS = listOf("shareholder_benefits", "stock_climate_overrides", "dividend_history_overrides", "yield_excluded_codes")
         const val KEY_ALIAS = "diview.local.import.aes"
         val KEY_LOCK = Any()
+        val STORE_LOCK = Any()
+        const val AUTO_BACKUP_PENDING = "auto_backup_pending"
+        const val AUTO_BACKUP_LAST_VERIFIED = "auto_backup_last_verified_at_ms"
+        const val AUTO_BACKUP_RECOVERY_REQUIRED = "auto_backup_recovery_required"
+        val BACKUP_STATUS_KEYS = setOf(AUTO_BACKUP_PENDING, AUTO_BACKUP_LAST_VERIFIED, AUTO_BACKUP_RECOVERY_REQUIRED)
     }
 }

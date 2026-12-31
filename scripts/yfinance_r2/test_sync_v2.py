@@ -2531,6 +2531,44 @@ class DailySyncRecoveryTests(TestCase):
             self.assertEqual(report["requested_session_date"], self.DAY.isoformat())
             self.assertEqual([row["code"] for row in report["top_level_failures"]], ["1019", self.FAILED_CODE])
 
+    def test_manifest_write_failure_keeps_committed_catalog_readable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, _, previous = self.prepare(Path(temporary), lambda *_: None)
+            write = store.write
+            manifest_key = sync.object_key("manifest.json")
+            def interrupted(client, bucket, key, value):
+                if key == manifest_key:
+                    raise OSError("manifest PUT interrupted")
+                return write(client, bucket, key, value)
+            with patch.object(sync, "put_json_if_changed", side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, "manifest PUT interrupted"):
+                    sync.run(publish=True, max_workers=1, dry_run=False)
+            self.assertEqual(store.documents[manifest_key]["active_generation"], previous["generation"])
+            self.assertEqual(store.documents[sync.object_key("catalog", "generations", previous["generation"] + ".json")], previous)
+            self.assertEqual(len(calls), 20)
+
+    def test_after_manifest_crash_same_session_does_not_refetch_successful_quotes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, _, previous = self.prepare(Path(temporary), lambda *_: None)
+            schedule_key = sync.object_key("schedules", "current.json")
+            manifest_key = sync.object_key("manifest.json")
+            write = store.write
+            def interrupted(client, bucket, key, value):
+                if key == schedule_key:
+                    raise OSError("schedule PUT interrupted")
+                return write(client, bucket, key, value)
+            with patch.object(sync, "put_json_if_changed", side_effect=interrupted):
+                with self.assertRaisesRegex(OSError, "schedule PUT interrupted"):
+                    sync.run(publish=True, max_workers=1, dry_run=False)
+            active = store.documents[manifest_key]["active_generation"]
+            self.assertNotEqual(active, previous["generation"])
+            self.assertEqual(store.documents[sync.object_key("catalog", "generations", active + ".json")]["market_data_date"], self.DAY.isoformat())
+            self.assertNotIn(schedule_key, store.documents)
+            self.assertEqual(len(calls), 20)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            self.assertEqual(len(calls), 20)
+            self.assertFalse(store.documents[schedule_key]["retry_pending"])
+
     def test_daily_income_advice_publication_excludes_etf_without_removing_it_from_market_catalog(self):
         fields = {
             code: {"security_type": kind, "income_advice": {"code": code}}

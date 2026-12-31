@@ -4,6 +4,7 @@ import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.WatchlistStock
 import com.kurogane.dividend.data.CloudflareSecurity
+import com.kurogane.dividend.data.isIdentityQuarantined
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.PortfolioMath
 
@@ -18,6 +19,7 @@ internal class HoldingAllocator(
         holdings: List<Holding>,
         replaceExisting: Boolean
     ): Holding? {
+        if (isIdentityQuarantined(security?.identityStatus)) return null
         val normalized = PortfolioMath.normalizeCode(code)
         if (!PortfolioMath.validCode(normalized) || allocations.isEmpty() || allocations.none { it.shares > 0 } ||
             allocations.any { it.shares < 0 || !PortfolioMath.validMoney(it.acquisitionPrice) || it.accountType.isBlank() }) return null

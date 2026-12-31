@@ -4,13 +4,18 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/** Refreshes the opt-in dividend-change snapshot after the device has restarted. */
+/** Reconciles opt-in work after reboot or replacement, including skipped app releases. */
 class NotificationBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent?.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val settings = NotificationStore(context).settings()
         NotificationScheduler.sync(context, settings)
-        if (settings.dividendChangeEnabled) NotificationScheduler.enqueueDividendChangeRefresh(context)
-        if (settings.dividendEnabled) NotificationScheduler.enqueueDividendRightsRefresh(context)
+        // Package replacement reconciles work names without incurring another
+        // provider request. Boot retains its existing opt-in refresh behavior.
+        if (action == Intent.ACTION_BOOT_COMPLETED) {
+            if (settings.dividendChangeEnabled) NotificationScheduler.enqueueDividendChangeRefresh(context)
+            if (settings.dividendEnabled) NotificationScheduler.enqueueDividendRightsRefresh(context)
+        }
     }
 }

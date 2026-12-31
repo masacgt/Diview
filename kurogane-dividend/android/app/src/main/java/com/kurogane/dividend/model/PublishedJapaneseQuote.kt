@@ -31,8 +31,10 @@ internal data class PublishedJapaneseQuote private constructor(
             val normalized = normalizeJapaneseSecurityCode(code)
             if (!normalized.matches(Regex("[0-9][A-Z0-9]{3,4}"))) return null
             val session = date?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return null
-            val price = close?.takeIf { it.isFinite() && it > 0.0 } ?: return null
-            val previous = previousClose?.takeIf { currency == "JPY" && it.isFinite() && it > 0.0 }
+            val explicitCurrency = currency?.trim()?.uppercase(Locale.ROOT)?.takeIf(String::isNotEmpty)
+            if (explicitCurrency != null && explicitCurrency != "JPY") return null
+            val price = close?.takeIf { PortfolioMath.validMoney(it) && it > 0.0 } ?: return null
+            val previous = previousClose?.takeIf { explicitCurrency == "JPY" && PortfolioMath.validMoney(it) && it > 0.0 }
             return PublishedJapaneseQuote(normalized, session, price, previous)
         }
     }

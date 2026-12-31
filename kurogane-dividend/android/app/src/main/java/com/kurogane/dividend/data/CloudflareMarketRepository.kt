@@ -554,12 +554,12 @@ class CloudflareMarketRepository(
         }
         val listingStatus = root.stringOrNull("listing_status")
         val identityStatus = root.stringOrNull("identity_status")
-        if (listingStatus == "inactive" || identityStatus == "review_required") searchResults.forgetCode(normalized)
+        if (listingStatus == "inactive" || isIdentityQuarantined(identityStatus)) searchResults.forgetCode(normalized)
         // Explicitly unavailable current listings must not be resurrected from an older bulk quote cache.
-        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && identityStatus != "review_required" &&
+        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && !isIdentityQuarantined(identityStatus) &&
             root.stringOrNull("quote_status") != "unavailable") runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
         require(root.optString("code", normalized).equals(normalized, true)) { "Security response code mismatch" }
-        if (identityStatus == "review_required") return@withContext CloudflareSecurity(
+        if (isIdentityQuarantined(identityStatus)) return@withContext CloudflareSecurity(
             code = normalized, name = root.optString("name").ifBlank { normalized },
             annualDividendPerShare = null, marketPrice = null,
             listingStatus = listingStatus, listingCheckedAt = root.stringOrNull("listing_checked_at"),
@@ -567,8 +567,12 @@ class CloudflareMarketRepository(
             isin = root.stringOrNull("isin"), identityStatus = identityStatus
         )
         val marketQuote = root.optJSONObject("market_price")
-        val detailPrice = marketQuote?.numberOrNull("close")
-            ?: root.numberOrNull("market_price")
+        val detailCurrency = marketQuote?.stringOrNull("currency")?.trim()
+            ?.uppercase(java.util.Locale.ROOT)?.takeIf(String::isNotEmpty)
+        val japaneseCode = normalizeJapaneseSecurityCode(normalized).matches(Regex("[0-9][A-Z0-9]{3,4}"))
+        val detailCurrencyValid = !japaneseCode || detailCurrency == null || detailCurrency == "JPY"
+        val detailPrice = (marketQuote?.numberOrNull("close") ?: root.numberOrNull("market_price"))
+            ?.takeIf { detailCurrencyValid && PortfolioMath.validMoney(it) && it > 0.0 }
         val detailQuoteDate = marketQuote?.optString("date")
             ?.takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
             ?: root.optString("quote_date").takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
@@ -592,13 +596,13 @@ class CloudflareMarketRepository(
                 ?.takeIf { PortfolioMath.validMoney(it) && it > 0.0 }
                 ?: catalogQuote?.price,
             marketPreviousClose = marketQuote?.numberOrNull("previous_close")
-                ?.takeIf { !catalogPriceIsNewer && PortfolioMath.validMoney(it) && it > 0.0 },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer && PortfolioMath.validMoney(it) && it > 0.0 },
             marketPriceChange = marketQuote?.numberOrNull("change")
-                ?.takeIf { !catalogPriceIsNewer },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer },
             marketPriceChangePercent = marketQuote?.numberOrNull("change_percent")
-                ?.takeIf { !catalogPriceIsNewer },
-            marketPriceDate = if (catalogPriceIsNewer) catalogQuote?.quoteDate else detailQuoteDate,
-            marketPriceCurrency = marketQuote?.stringOrNull("currency")?.takeUnless { catalogPriceIsNewer },
+                ?.takeIf { detailPrice != null && !catalogPriceIsNewer },
+            marketPriceDate = if (catalogPriceIsNewer) catalogQuote?.quoteDate else detailQuoteDate?.takeIf { detailPrice != null },
+            marketPriceCurrency = detailCurrency?.takeIf { detailPrice != null && !catalogPriceIsNewer },
             marketYieldRate = if (root.hasUnknownDividendStatus()
                 && root.stringOrNull("market_yield_source") != "yfinance_reported_dividendYield") null else
                 root.numberOrNull("market_yield_rate")
@@ -1239,6 +1243,7 @@ object PriceRefreshPolicy {
         val nowInJapan = java.time.Instant.ofEpochMilli(nowEpochMillis).atZone(japanZone)
         val todayInJapan = nowInJapan.toLocalDate().toString()
         if (lastFetchJapanDate == todayInJapan) return false
+        if (isFutureJapanDate(nowEpochMillis, lastFetchJapanDate)) return false
         if (lastFetchEpochMillis > 0L) {
             return nowEpochMillis >= lastFetchEpochMillis &&
                 nowEpochMillis - lastFetchEpochMillis >= MINIMUM_INTERVAL_MILLIS
@@ -1253,4 +1258,8 @@ object PriceRefreshPolicy {
 
     fun japanDate(epochMillis: Long): String =
         java.time.Instant.ofEpochMilli(epochMillis).atZone(japanZone).toLocalDate().toString()
+
+    internal fun isFutureJapanDate(epochMillis: Long, cachedDate: String?): Boolean =
+        runCatching { LocalDate.parse(cachedDate) }.getOrNull()?.isAfter(
+            java.time.Instant.ofEpochMilli(epochMillis).atZone(japanZone).toLocalDate()) == true
 }

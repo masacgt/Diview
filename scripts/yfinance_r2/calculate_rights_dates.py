@@ -17,7 +17,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-import exchange_calendars as xcals
+from exchange_session_calendar import calendar_for_dates
 
 
 UTC = timezone.utc
@@ -25,6 +25,12 @@ PREFIX = os.environ.get("R2_PREFIX", "market/yfinance/v2").strip("/")
 OUTPUT_KEY = f"{PREFIX}/derived/rights_dates/current.json"
 ESTIMATE_LOOKBACK_YEARS = 5
 MIN_RECURRING_YEARS = 2
+
+
+def calendars_for_as_of(as_of: date) -> dict[str, Any]:
+    start = date(as_of.year - ESTIMATE_LOOKBACK_YEARS, 1, 1)
+    end = date(as_of.year + 1, 12, 31)
+    return {name: calendar_for_dates(name, start, end) for name in ("XTKS", "XNYS")}
 
 
 def event_partition_years(as_of_year: int) -> range:
@@ -446,7 +452,6 @@ def main() -> int:
     if args.coverage_only and not args.coverage_report:
         parser.error("--coverage-only requires --coverage-report")
 
-    calendars = {"XTKS": xcals.get_calendar("XTKS"), "XNYS": xcals.get_calendar("XNYS")}
     generated_at = datetime.now(UTC).isoformat()
     client = make_client() if args.upload or not args.input_csv else None
     source_symbols = 0
@@ -459,6 +464,7 @@ def main() -> int:
             client, args.bucket, include_coverage=args.coverage_only
         )
     as_of = datetime.now(UTC).date()
+    calendars = calendars_for_as_of(as_of)
     records, skipped_events = build_records(input_rows, calendars, as_of)
     if not records and not args.coverage_only:
         raise RuntimeError("No valid dividend events were available; refusing to publish an empty result")

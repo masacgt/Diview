@@ -72,13 +72,23 @@ internal object FinancialHistoryParser {
             add("dividend_yield", row, valuation, "dividend_yield_adjusted", ratio(row, "dividend_yield_adjusted"), MetricHistoryPoint.YEAR_END)
             // Never create historical PER/PBR with today's share price and a past EPS/BPS.
         }
-        val shareBasisSafe = root.optJSONObject("issuer_dividends")?.optString("share_basis_status") != "unverified_incomplete_corporate_action_history"
+        val issuerBasisStatus = root.optJSONObject("issuer_dividends")?.optString("share_basis_status")
         for (row in issuer) {
             val year = row.optInt("fiscal_year", -1)
             val uniqueYear = issuer.count { it.optInt("fiscal_year", -2) == year } == 1 &&
                 annual.count { it.optString("period_end", it.optString("fiscal_year")).take(4).toIntOrNull() == year } <= 1
             add("payout_ratio", row, issuer + annual, "payout_ratio", ratio(row, "payout_ratio"),
                 defaultSource = "IRBANK", allowIssuerYear = uniqueYear)
+            val rowBasis = row.optString("share_basis_status")
+            val explicitCurrentAmount = row.number("annual_dps_current_share_basis") != null
+            val amounts = listOf("annual_dps", "annual_dps_adjusted", "annual_dps_current_share_basis").mapNotNull { row.number(it) }
+            val invariantZero = amounts.isNotEmpty() && amounts.all { it == 0.0 }
+            val contradictoryZero = amounts.any { it == 0.0 } && amounts.any { it > 0.0 }
+            val shareBasisSafe = !row.optBoolean("excluded_from_comparison") && !contradictoryZero && (invariantZero ||(rowBasis == "verified_from_issuer_actions" && explicitCurrentAmount) ||
+                (rowBasis.isBlank() && issuerBasisStatus == "verified_from_issuer_actions" && explicitCurrentAmount) ||
+                (rowBasis != "unverified_incomplete_corporate_action_history" &&
+                    issuerBasisStatus !in setOf("unverified_incomplete_corporate_action_history",
+                        "partially_verified_from_issuer_actions", "verified_from_issuer_actions")))
             if (shareBasisSafe) {
                 val field = listOf("annual_dps_current_share_basis", "annual_dps_adjusted", "annual_dps")
                     .firstOrNull { row.number(it) != null } ?: continue
@@ -90,7 +100,9 @@ internal object FinancialHistoryParser {
 
         val dividendPayload = root.optJSONObject("dividends")
         if (dividendPayload?.optString("history_basis") == "calendar_year_observed_distributions" &&
-            dividendPayload.optString("share_basis_status") != "unverified_incomplete_corporate_action_history") {
+            dividendPayload.optString("share_basis_status") != "unverified_incomplete_corporate_action_history" &&
+            (dividendPayload.optString("share_basis_status") != "verified_from_issuer_actions" ||
+                dividendPayload.optString("amount_verification_status") == "verified")) {
             val dividends = rows(dividendPayload.optJSONArray("records")).mapNotNull { row ->
                 val year = row.optInt("calendar_year", -1)
                 if (year !in 1900 until asOf.year ||

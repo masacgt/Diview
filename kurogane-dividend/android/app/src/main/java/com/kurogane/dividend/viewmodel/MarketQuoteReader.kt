@@ -19,7 +19,7 @@ internal class MarketQuoteReader(private val marketPreferences: SharedPreference
             val row = json.optJSONObject(code) ?: return@mapNotNull null
             com.kurogane.dividend.model.PublishedJapaneseQuote.from(
                 code, row.optString("date"), row.optDouble("close"), row.optDouble("previous_close"),
-                row.optString("currency")
+                if (row.isNull("currency")) null else row.optString("currency")
             )?.let { it.code to it }
         }.toMap()
     }.getOrDefault(emptyMap())

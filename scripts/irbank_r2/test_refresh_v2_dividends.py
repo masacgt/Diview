@@ -50,6 +50,61 @@ class FakeR2Client:
         return {"Body": BytesIO(value if isinstance(value, bytes) else json_bytes(value))}
 
 
+class ProviderResilienceTests(unittest.TestCase):
+    def test_only_explicit_empty_records_are_a_successful_empty_observation(self):
+        import refresh_v2_dividends as api
+        security = {"code": "7203", "edinet_code": "E00001"}
+        for payload in ({}, {"records": None}, {"records": {}}, {"records": [None]},
+                        {"records": [{"fiscal_year": True}]}, {"records": [{"fiscal_year": 2025}]}, {"records": [{"fiscal_year": 2025, "annual_dps": "error"}]}, {"error": "unavailable"}):
+            with self.subTest(payload=payload), patch.object(api, "request_json", return_value=payload):
+                with self.assertRaises(ValueError):
+                    api.fetch_dividend_record(security, "test", 2025)
+        with patch.object(api, "request_json", return_value={"records": []}):
+            self.assertEqual(api.fetch_dividend_record(security, "test", 2025)[1]["actual_status"], "empty")
+        with patch.object(api, "request_json", return_value={"records": [{"fiscal_year": 2025, "annual_dps": None}]}):
+            self.assertEqual(api.fetch_dividend_record(security, "test", 2025)[1]["actual_status"], "available")
+
+    def test_systemic_status_stops_shared_budget_and_keeps_retry_after(self):
+        from urllib.error import HTTPError
+        import refresh_v2_dividends as api
+        for status in (401, 403, 429, 503):
+            budget = api.RequestBudget(20)
+            with self.subTest(status=status), patch.object(api, "time") as fake_time, \
+                    patch.object(api, "wait_for_api_slot"), patch.object(api, "urlopen") as fetch:
+                fake_time.time.return_value = 1000.0
+                fetch.side_effect = HTTPError("https://example.test", status, "failure", {"Retry-After": "120"}, None)
+                for _ in range(2):
+                    with self.assertRaises(ApiFailure) as failure:
+                        api.request_json("https://example.test/a", "test", budget=budget)
+                    self.assertEqual(failure.exception.status, status)
+                    self.assertEqual(failure.exception.retry_not_before, 1120)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(budget.used, 1)
+                self.assertEqual(budget.remaining, 0)
+                fake_time.sleep.assert_not_called()
+
+    def test_retry_after_http_date_and_invalid_values(self):
+        import refresh_v2_dividends as api
+        self.assertEqual(api.retry_not_before_from_headers(
+            {"Retry-After": "Thu, 01 Jan 1970 00:02:00 GMT"}, 100), 120)
+        for value in ("-1", "bad", "NaN"):
+            self.assertIsNone(api.retry_not_before_from_headers({"Retry-After": value}, 100))
+
+    def test_inactive_shard_write_failure_preserves_active_manifest_and_shards(self):
+        class BrokenInactiveWrite(FakeR2Client):
+            def put_object(self, *, Bucket, Key, Body, **kwargs):
+                if Key.startswith(DIVIDEND_SHARD_ROOT + "/b/"):
+                    raise RuntimeError("simulated write failure")
+                return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+        old_manifest = {"schema_version": 1, "slot": "a", "prefixes": ["72"]}
+        old_shard_key = f"{DIVIDEND_SHARD_ROOT}/a/72.json"
+        client = BrokenInactiveWrite({DIVIDEND_SHARD_MANIFEST_KEY: old_manifest, old_shard_key: b"old"})
+        with self.assertRaisesRegex(RuntimeError, "simulated write failure"):
+            prepare_dividend_index_shards(client, "test", {"items": {"7203": {"actual_status": "empty"}}})
+        self.assertEqual(client.objects[DIVIDEND_SHARD_MANIFEST_KEY], old_manifest)
+        self.assertEqual(client.objects[old_shard_key], b"old")
+
+
 class IrbankBatchPriorityTests(unittest.TestCase):
     def run_batch(self, items, *, cap, remaining, forecast, actual=None, cursor="1000",
                   forecasts_only=False, usage_attempts=1):
@@ -80,6 +135,60 @@ class IrbankBatchPriorityTests(unittest.TestCase):
             if actual is None:
                 fetch_actual.assert_not_called()
             return status, json.loads(output.read_text(encoding="utf-8"))
+
+    def test_systemic_forecast_failure_stops_rotation_and_keeps_previous_good_data(self):
+        now = datetime.now(timezone.utc)
+        checked = (now - timedelta(days=70)).isoformat()
+        old = {"status": "available", "period_end": "2099-03-31", "annual_dps_current_share_basis": 90}
+        items = {code: {"forecast_status": "available", "forecast": old,
+                        "forecast_checked_at": checked} for code in ("1000", "1001", "1002")}
+        calls = []
+        def forecast(code, actual, token, *, budget, audit, cached_forecast):
+            calls.append(code)
+            budget.consume("https://example.test")
+            raise ApiFailure(429, "https://example.test", retry_not_before=2000000000)
+        status, result = self.run_batch(items, cap=100, remaining=100, forecast=forecast, forecasts_only=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["batch_sync"]["last_run_systemic_provider_failure"], 429)
+        self.assertEqual(result["batch_sync"]["provider_retry_not_before"], 2000000000)
+        self.assertEqual(result["batch_sync"]["next_code"], "1000")
+        for row in result["items"].values():
+            self.assertEqual(row["forecast"], old)
+            self.assertEqual(row["forecast_checked_at"], checked)
+
+    def test_actual_auth_failure_never_overwrites_prior_records_or_scans_more_issuers(self):
+        checked = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+        old = {"fiscal_year": 2025, "annual_dps": 100}
+        items = {code: {"actual_status": "available", "actual": old, "actual_checked_at": checked,
+                        "forecast_status": "empty", "forecast_checked_at": checked} for code in ("1000", "1001")}
+        calls = []
+        def actual(security, token, year, *, budget):
+            calls.append(security["code"])
+            budget.consume("https://example.test/dividends")
+            raise ApiFailure(401, "https://example.test/dividends")
+        def no_forecast(*args, **kwargs):
+            self.fail("Authentication failure must stop the whole batch")
+        status, result = self.run_batch(items, cap=100, remaining=100, forecast=no_forecast, actual=actual)
+        self.assertEqual(status, 1)
+        self.assertEqual(len(calls), 1)
+        for row in result["items"].values():
+            self.assertEqual(row["actual"], old)
+            self.assertEqual(row["actual_checked_at"], checked)
+
+    def test_persisted_retry_after_prevents_batch_usage_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.json"
+            output = Path(directory) / "output.json"
+            source.write_text(json.dumps({"items": {"1000": {}},
+                "batch_sync": {"provider_retry_not_before": int(datetime.now(timezone.utc).timestamp()) + 600}}),
+                encoding="utf-8")
+            with patch.object(sys, "argv", ["batch", "--input", str(source), "--output", str(output)]), \
+                    patch("refresh_v2_dividend_batch.refresh.load_catalog", return_value=[{"code": "1000"}]), \
+                    patch("refresh_v2_dividend_batch.refresh.request_json") as request, redirect_stdout(StringIO()):
+                self.assertEqual(batch_main(), 1)
+                request.assert_not_called()
+            self.assertFalse(output.exists())
 
     def test_partial_priority_scan_keeps_prior_forecast_and_does_not_starve_regular_cursor(self):
         today = datetime.now(timezone.utc)

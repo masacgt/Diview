@@ -12,9 +12,18 @@ data class CalendarYearDividend(val year: Int, val dps: Double)
 
 data class IssuerFiscalYearDividend(
     val fiscalYear: Int, val reportedDps: Double?, val adjustedDps: Double?,
-    val fiscalPeriod: String = fiscalYear.toString(), val currentShareBasisDps: Double? = null
+    val fiscalPeriod: String = fiscalYear.toString(), val currentShareBasisDps: Double? = null,
+    val currentShareBasisVerified: Boolean? = null
 ) {
+    // Preserve issuer-reported values for inspection but do not multiply a known
+    // unverified historical share basis by present-day holdings.
     val displayDps: Double? get() = currentShareBasisDps ?: adjustedDps ?: reportedDps
+    val comparableDps: Double? get() {
+        val amounts = listOfNotNull(reportedDps, adjustedDps, currentShareBasisDps)
+        if (amounts.isNotEmpty() && amounts.all { it == 0.0 }) return 0.0
+        if (amounts.any { it == 0.0 } && amounts.any { it > 0.0 }) return null
+        return displayDps.takeUnless { currentShareBasisVerified == false }
+    }
 }
 
 data class DividendHistoryOverride(
@@ -90,7 +99,11 @@ data class FinancialData(
                 marketSummary?.number("dividendRate")?.takeIf { it >= 0 }
             } else null
             val dividendShareBasisStatus = dividendPayload?.optString("share_basis_status")
-                ?.takeIf { it.isNotBlank() } ?: "unknown"
+                ?.takeIf { it.isNotBlank() }?.let { status ->
+                    if (status == "verified_from_issuer_actions" &&
+                        dividendPayload?.optString("amount_verification_status") != "verified")
+                        "unverified_incomplete_corporate_action_history" else status
+                } ?: "unknown"
             val forecastAnnualDividend = forecastSource
                 ?.numberWithUnit("annual_dps_current_share_basis", "jpy_per_share")
                 ?.takeIf { it >= 0 }
@@ -119,7 +132,8 @@ data class FinancialData(
             val issuerDividends = (0 until (issuerDividendRecords?.length() ?: 0))
                 .mapNotNull { issuerDividendRecords?.optJSONObject(it) }
                 .mapNotNull { row ->
-                    if (row.optBoolean("excluded_from_comparison")) return@mapNotNull null
+                    if (row.optBoolean("excluded_from_comparison") &&
+                        row.optString("share_basis_status") != "unverified_incomplete_corporate_action_history") return@mapNotNull null
                     val fiscalYear = row.optInt("fiscal_year", -1)
                     if (fiscalYear !in 1900..2100) return@mapNotNull null
                     val reportedDps = row.numberWithUnit("annual_dps", "jpy_per_share")?.takeIf { it >= 0 }
@@ -130,25 +144,43 @@ data class FinancialData(
                     val periodKey = listOf("period_end", "fiscal_period", "period", "fiscal_year")
                         .firstNotNullOfOrNull { key -> row.optString(key).takeIf { it.isNotBlank() && it != "null" } }
                         ?.replace('/', '-') ?: fiscalYear.toString()
-                    IssuerFiscalYearDividend(fiscalYear, reportedDps, adjustedDps, periodKey, currentShareBasisDps)
+                    val rowBasisStatus = row.optString("share_basis_status")
+                    val verified = when {
+                        rowBasisStatus == "verified_from_issuer_actions" && currentShareBasisDps != null -> true
+                        rowBasisStatus == "unverified_incomplete_corporate_action_history" -> false
+                        rowBasisStatus.isBlank() && issuerDividendShareBasisStatus == "verified_from_issuer_actions" &&
+                            currentShareBasisDps != null -> true // legacy Worker's explicit per-amount field
+                        issuerDividendShareBasisStatus in setOf("unverified_incomplete_corporate_action_history",
+                            "partially_verified_from_issuer_actions", "verified_from_issuer_actions") -> false
+                        else -> null
+                    }
+                    IssuerFiscalYearDividend(fiscalYear, reportedDps, adjustedDps, periodKey, currentShareBasisDps, verified)
                 }
                 .associateBy { it.fiscalPeriod }.values.sortedBy { it.fiscalPeriod }
             val issuerDividendHistoryStatus = issuerDividendPayload?.optString("status")
                 ?.takeIf { it.isNotBlank() } ?: if (issuerDividends.isNotEmpty()) "available" else "empty"
             val annual = root.optJSONObject("financials")?.optJSONArray("annual")
             val annualRows = (0 until (annual?.length() ?: 0)).mapNotNull { annual?.optJSONObject(it) }
-            // An explicitly empty successful issuer and Yahoo history for a confirmed
-            // no-dividend equity can represent zero only for known completed periods.
-            val noDividendFiscalYears = if (
-                issuerDividendPayload?.optString("edinet_code")?.matches(Regex("E\\d{5}")) == true &&
-                issuerDividendHistoryStatus == "empty" && issuerDividendRecords?.length() == 0 &&
-                dividendPayload?.optJSONObject("current")?.optString("dividend_status") == "no_dividend" &&
-                dividendPayload.optJSONObject("field_status")?.optString("dividend_history") == "empty" && history?.length() == 0
-            ) {
-                val today = LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
-                annualRows.mapNotNull { row -> row.periodEnd() }
-                    .groupBy { it.year }.filterValues { periods -> periods.all { it.isBefore(today) } }.keys
+            // A current no-dividend status or empty global history is not evidence
+            // that an earlier fiscal period had zero DPS. Require exact issuer actuals.
+            val confirmedZeroRows = issuerDividendPayload?.optJSONArray("confirmed_no_dividend_fiscal_years")
+            val confirmedZeroPeriods = if (issuerDividendHistoryStatus in setOf("available", "empty")) {
+                (0 until (confirmedZeroRows?.length() ?: 0)).mapNotNull { index ->
+                    val row = confirmedZeroRows?.optJSONObject(index) ?: return@mapNotNull null
+                    val periodEnd = runCatching { LocalDate.parse(row.optString("period_end")) }.getOrNull()
+                        ?: return@mapNotNull null
+                    periodEnd to (row.optInt("fiscal_year", -1) == periodEnd.year &&
+                        row.optString("unit") == "jpy_per_share" && row.optString("source") == "IRBANK" &&
+                        row.optString("evidence") == "issuer_reported_actual" && row.number("annual_dps") == 0.0)
+                }.groupBy({ it.first }, { it.second }).filterValues { entries -> entries.all { it } }.keys
             } else emptySet()
+            val today = LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
+            val noDividendFiscalYears = annualRows.mapNotNull { it.periodEnd() }
+                .groupBy { it.year }.filter { (year, periods) ->
+                    periods.isNotEmpty() && periods.all { it.isBefore(today) && it in confirmedZeroPeriods } &&
+                    issuerDividends.none { record -> record.fiscalYear == year &&
+                        listOf(record.reportedDps, record.adjustedDps, record.currentShareBasisDps).any { it != null && it > 0.0 } }
+                }.keys
             val financial = annualRows.filter { it.periodOrder() != null }
                 .maxWithOrNull(compareBy<JSONObject> { it.periodOrder()!! }
                     .thenBy { it.periodEnd() != null })

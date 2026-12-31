@@ -7,6 +7,25 @@ import java.time.Instant
 
 class PriceRefreshPolicyTest {
     @Test
+    fun futureLegacyDateWithoutTimestampCannotTriggerFetchAfterClockRollback() {
+        val now = Instant.parse("2028-02-28T15:01:00Z").toEpochMilli() // leap day JST
+        assertFalse(PriceRefreshPolicy.shouldFetch(now, 0L, "2028-03-01"))
+        assertFalse(MarketFetchPolicy.shouldFetch(now, 0L, "2028-03-01", failed = true))
+        val corrected = Instant.parse("2028-03-01T03:00:00Z").toEpochMilli()
+        assertFalse(PriceRefreshPolicy.shouldFetch(corrected, 0L, "2028-03-01"))
+        assertTrue(PriceRefreshPolicy.shouldFetch(Instant.parse("2028-03-02T03:00:00Z").toEpochMilli(), 0L, "2028-03-01"))
+    }
+
+    @Test
+    fun futurePersistedEpochFailsClosedUntilClockCatchesUp() {
+        val attempted = Instant.parse("2029-12-31T15:01:00Z").toEpochMilli()
+        val rolledBack = attempted - 2 * 60 * 60 * 1000L
+        assertFalse(PriceRefreshPolicy.shouldFetch(rolledBack, attempted, "2030-01-01"))
+        assertFalse(MarketFetchPolicy.shouldFetch(rolledBack, attempted, "2030-01-01", failed = true))
+        assertTrue(MarketFetchPolicy.shouldFetch(attempted + 30_000L, attempted, "2030-01-01", failed = true))
+    }
+
+    @Test
     fun firstRunFetches() {
         assertTrue(PriceRefreshPolicy.shouldFetch(Instant.parse("2026-10-04T15:00:00Z").toEpochMilli(), 0L, null))
     }

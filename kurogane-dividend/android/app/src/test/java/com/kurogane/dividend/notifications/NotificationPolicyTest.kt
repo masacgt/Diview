@@ -10,6 +10,32 @@ import java.time.LocalTime
 import java.time.ZonedDateTime
 
 class NotificationPolicyTest {
+    @Test fun delayedPeriodicDividendCheckpointsReanchorAcrossThreeYearsWithoutLateDelivery() {
+        val jst = NotificationPolicy.japanZone
+        val start = LocalDate.of(2026, 12, 31)
+        val end = start.plusYears(3)
+        var day = start
+        var leapDaySeen = false
+        while (!day.isAfter(end)) {
+            if (day.monthValue == 2 && day.dayOfMonth == 29) leapDaySeen = true
+            for (morning in listOf(true, false)) {
+                val checkpoint = if (morning) NotificationPolicy.morning else NotificationPolicy.evening
+                val onTime = day.atTime(checkpoint).atZone(jst)
+                val delayed = onTime.plusHours(2)
+                assertTrue(NotificationPolicy.withinWindow(onTime, morning))
+                assertFalse(NotificationPolicy.withinWindow(delayed, morning))
+                assertEquals(day.plusDays(1).atTime(checkpoint).atZone(jst),
+                    NotificationPolicy.nextCheckpoint(delayed, morning))
+                assertEquals(onTime, NotificationPolicy.nextCheckpoint(onTime.minusMinutes(1), morning))
+                // Device timezone changes do not shift the JST delivery slot.
+                assertEquals(NotificationPolicy.nextCheckpoint(delayed, morning),
+                    NotificationPolicy.nextCheckpoint(delayed.withZoneSameInstant(java.time.ZoneId.of("America/New_York")), morning))
+            }
+            day = day.plusDays(1)
+        }
+        assertTrue(leapDaySeen)
+    }
+
     private val date = LocalDate.of(2026, 10, 5)
     private fun stock() = WatchlistStock("7203", "トヨタ", "東証", "輸送用機器", "jp", 999.0,
         dps = 100.0, currentYield = 99.0, targetYield = 4.0, targetPrice = 2500.0,

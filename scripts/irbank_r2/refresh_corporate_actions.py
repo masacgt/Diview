@@ -169,45 +169,61 @@ def fetch_issuer_actions(code: str, start: str, end: str, token: str,
 
 def normalize_raw_dividends(raw_events: list[dict[str, Any]], actions: list[dict[str, Any]],
                             as_of: date, coverage_start: date) -> list[dict[str, Any]]:
-    """Adjust repair=False Yahoo amounts into the current share basis."""
+    """Convert only events with explicit verified input basis; repair=False is not proof."""
     normalized: dict[str, dict[str, Any]] = {}
-    valid_actions = [
-        row for row in actions
-        if row.get("effective_date") and date.fromisoformat(row["effective_date"]) <= as_of
-        and Decimal(str(row.get("ratio", 0))) > 0
-    ]
+    action_ratios: dict[str, Decimal] = {}
+    for action in actions:
+        day = date.fromisoformat(str(action.get("effective_date") or ""))
+        ratio = _positive_decimal(str(action.get("ratio", "")))
+        if ratio is None:
+            raise ValueError("Invalid issuer share action ratio")
+        if day > as_of:
+            continue
+        key = day.isoformat()
+        if key in action_ratios and action_ratios[key] != ratio:
+            raise ValueError(f"Conflicting issuer share actions on {key}")
+        action_ratios[key] = ratio
+
     for event in raw_events:
         event_date = str(event.get("date") or "")[:10]
         amount = _positive_decimal(str(event.get("amount", "")))
-        if (not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event_date) or amount is None
-                or event_date < coverage_start.isoformat()):
+        if (not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event_date) or amount is None):
             continue
+        day = date.fromisoformat(event_date)
+        if not coverage_start <= day <= as_of:
+            continue
+        candidate_actions = [{"effective_date": action_date, "ratio": float(ratio)}
+                             for action_date, ratio in sorted(action_ratios.items())
+                             if event_date < action_date and ratio != 1]
+        source_basis = event.get("verified_amount_basis")
+        if candidate_actions and source_basis not in ("historical_share_basis", "current_share_basis"):
+            raise ValueError(f"Unverified dividend amount basis on {event_date}; refusing possible double adjustment")
         factor = Decimal(1)
         applied: list[dict[str, Any]] = []
-        for action in valid_actions:
-            if event_date < action["effective_date"]:
-                ratio = Decimal(str(action["ratio"]))
-                factor *= ratio
-                applied.append({"effective_date": action["effective_date"], "ratio": float(ratio)})
-        if factor <= 0:
-            continue
+        if source_basis == "historical_share_basis":
+            for action in candidate_actions:
+                factor *= action_ratios[action["effective_date"]]
+                applied.append(action)
+        elif not candidate_actions:
+            source_basis = "same_basis_no_subsequent_actions"
         with localcontext() as context:
             context.prec = max(60, len(amount.as_tuple().digits) + len(factor.as_tuple().digits) + 24)
             adjusted = amount / factor
             rounded = adjusted.quantize(Decimal("0.00000001"))
+        if rounded <= 0:
+            raise ValueError(f"Dividend normalization would erase a positive amount on {event_date}")
         record = {
             "date": event_date,
             "amount": float(rounded),
             "raw_amount": float(amount),
+            "source_amount_basis": source_basis,
             "share_adjustment_factor": float(factor),
             "applied_actions": applied,
         }
-        # Yahoo should have one cash distribution per ex-date. Conflicting values
-        # remain a data-quality failure instead of being summed or guessed.
         previous = normalized.get(event_date)
         if previous is None:
             normalized[event_date] = record
-        elif previous["amount"] != record["amount"]:
+        elif previous != record:
             raise ValueError(f"Conflicting raw dividends on {event_date}")
     return [normalized[key] for key in sorted(normalized)]
 
@@ -242,7 +258,7 @@ def build_documents(code: str, actions: list[dict[str, Any]], action_errors: lis
     action_document = {
         "schema_version": 1,
         "security_code": code,
-        "status": "review_required" if conflicts else "available" if actions else "empty",
+        "status": "review_required" if conflicts or action_errors else "available" if actions else "empty",
         "coverage": {"disclosures_from": start, "disclosures_to": end,
                      "documents_with_errors": len(action_errors), "conflicting_dates": conflicts},
         "events": actions,
@@ -254,7 +270,10 @@ def build_documents(code: str, actions: list[dict[str, Any]], action_errors: lis
     dividend_document = {
         "schema_version": 1,
         "symbol": f"{code}.T",
-        "status": "review_required" if conflicts else "available" if dividends else "empty",
+        "status": "review_required" if conflicts or action_errors else "available" if dividends else "empty",
+        "amount_verification_status": "verified" if dividends and not conflicts and not action_errors
+            and all(row.get("source_amount_basis") in ("historical_share_basis", "current_share_basis", "same_basis_no_subsequent_actions")
+                    for row in dividends) else "unverified",
         "coverage": {"normalized_events_from": start, "raw_yahoo_from": dividend_coverage_start,
                      "actions_disclosures_from": start,
                      "actions_disclosures_to": end, "documents_with_errors": len(action_errors)},
@@ -303,7 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         dividends = normalize_raw_dividends(raw_dividends, actions, as_of, date.fromisoformat(args.date_from))
         action_doc, dividend_doc = build_documents(code, actions, errors, dividends, args.date_from,
                                                    args.date_to, history_start)
-        if action_doc["status"] != "available" or dividend_doc["status"] != "available":
+        if (action_doc["status"] != "available" or dividend_doc["status"] != "available"
+                or dividend_doc["amount_verification_status"] != "verified"):
             raise RuntimeError(f"{code}: conflicting action dates require review")
         objects = {
             ACTION_OBJECT.format(code=code): action_doc,

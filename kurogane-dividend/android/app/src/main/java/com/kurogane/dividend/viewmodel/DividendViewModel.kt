@@ -18,6 +18,7 @@ import com.kurogane.dividend.model.ShareholderBenefit
 import com.kurogane.dividend.model.StockClimate
 import com.kurogane.dividend.data.CloudflareMarketRepository
 import com.kurogane.dividend.data.normalizeJapaneseSecurityCode
+import com.kurogane.dividend.data.isIdentityQuarantined
 import com.kurogane.dividend.data.updateAnnualDividend
 import com.kurogane.dividend.data.resolveAnnualDividend
 import com.kurogane.dividend.data.CloudflareIncomeAdviceCatalog
@@ -48,6 +49,7 @@ import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.CsvHoldingRow
 import com.kurogane.dividend.data.DvmBackupPreview
 import com.kurogane.dividend.data.LocalImportStore
+import com.kurogane.dividend.data.LocalAutoBackupStatus
 import com.kurogane.dividend.data.PortfolioImporter
 import com.kurogane.dividend.data.runCatchingCancellable
 import com.kurogane.dividend.model.HoldingAllocation
@@ -294,7 +296,9 @@ class DividendViewModel @JvmOverloads constructor(
         }
     }
 
-    private val localImportStore = LocalImportStore(application)
+    private val localImportStore = LocalImportStore(application) {
+        if (_saveError.value == null) _saveError.value = application.getString(R.string.auto_backup_pending_warning)
+    }
     private val _shareholderBenefits = MutableStateFlow<Map<String, List<ShareholderBenefit>>>(emptyMap())
     val shareholderBenefits: StateFlow<Map<String, List<ShareholderBenefit>>> = _shareholderBenefits.asStateFlow()
     private var shareholderBenefitsSaveJob: Job? = null
@@ -317,8 +321,37 @@ class DividendViewModel @JvmOverloads constructor(
     private val restoration = CompletableDeferred<Unit>()
     private val _localDataRestored = MutableStateFlow(false)
     val localDataRestored: StateFlow<Boolean> = _localDataRestored.asStateFlow()
-    private var holdingsLoadFailed = false
-    private var watchlistLoadFailed = false
+    private val holdingsLoadFailure = MutableStateFlow(false)
+    private var holdingsLoadFailed: Boolean
+        get() = holdingsLoadFailure.value
+        set(value) { holdingsLoadFailure.value = value }
+    private val watchlistLoadFailure = MutableStateFlow(false)
+    private var watchlistLoadFailed: Boolean
+        get() = watchlistLoadFailure.value
+        set(value) { watchlistLoadFailure.value = value }
+    val localAutoBackupStatus: StateFlow<LocalAutoBackupStatus> = combine(
+        localImportStore.observeLocalAutoBackupStatus(), _localDataRestored, holdingsLoadFailure, watchlistLoadFailure
+    ) { status, restored, holdingsFailed, watchlistFailed ->
+        if (!restored) LocalAutoBackupStatus()
+        else status.copy(recoveryRequired = status.recoveryRequired || holdingsFailed || watchlistFailed)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LocalAutoBackupStatus())
+    private val _localAutoBackupRetrying = MutableStateFlow(false)
+    val localAutoBackupRetrying: StateFlow<Boolean> = _localAutoBackupRetrying.asStateFlow()
+
+    fun retryLocalAutoBackup() {
+        if (!_localDataRestored.value || holdingsLoadFailed || watchlistLoadFailed) return
+        val status = localImportStore.localAutoBackupStatus()
+        if (!status.pending || status.recoveryRequired || !_localAutoBackupRetrying.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                saveMutex.withLock {
+                    withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackupFromSettings() }
+                }
+            } finally {
+                _localAutoBackupRetrying.value = false
+            }
+        }
+    }
     private val _saveError = MutableStateFlow<String?>(null)
     val saveError: StateFlow<String?> = _saveError.asStateFlow()
 
@@ -1592,7 +1625,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun registerResolvedAllocations(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, replaceExisting: Boolean = false): Boolean {
         restoration.await()
-        if (security != null && (!security.code.equals(code, true) || security.identityStatus == "review_required")) return false
+        if (security != null && (!security.code.equals(code, true) || isIdentityQuarantined(security.identityStatus))) return false
         val registered = saveMutex.withLock {
             // Publish only after a durable save. Once writing starts, finish the transaction even
             // if the sheet closes; otherwise a retry could add the same shares twice.
@@ -1773,7 +1806,7 @@ class DividendViewModel @JvmOverloads constructor(
     private fun cacheSecurityQuoteValues(security: CloudflareSecurity) {
         // Removal from the source universe is not evidence of zero prices or dividends.
         // Preserve the existing local observation; lifecycle metadata is cached separately.
-        if (security.listingStatus == "inactive" || security.identityStatus == "review_required") return
+        if (security.listingStatus == "inactive" || isIdentityQuarantined(security.identityStatus)) return
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
             val cachedPrices = quoteReader.readCachedPrices()
@@ -1882,9 +1915,11 @@ class DividendViewModel @JvmOverloads constructor(
             val mismatch = prior?.identityStatus == "review_required" || fetched.identityStatus == "review_required" ||
                 (prior?.edinetCode != null && fetched.edinetCode != null && prior.edinetCode != fetched.edinetCode) ||
                 (prior?.isin != null && fetched.isin != null && prior.isin != fetched.isin)
-            val enriched = if (mismatch) {
-                // Never relabel or import another issuer into existing local records.
-                (prior ?: fetched).copy(identityStatus = "review_required", quoteStatus = "unavailable",
+            val pending = fetched.identityStatus == "pending"
+            val enriched = if (mismatch || pending) {
+                // Pending identity can later resolve, but may not replace the locally
+                // known issuer or values while its linkage is being checked.
+                (prior ?: fetched).copy(identityStatus = if (mismatch) "review_required" else "pending", quoteStatus = "unavailable",
                     marketPrice = null, marketPriceDate = null, annualDividendPerShare = null,
                     marketYieldRate = null, isNoDividendConfirmed = false, hasDividendStatus = false)
             } else withContext(Dispatchers.IO) {
@@ -1928,7 +1963,7 @@ class DividendViewModel @JvmOverloads constructor(
         } else {
             cached
         } ?: return null
-        if (security.identityStatus == "review_required") return security
+        if (isIdentityQuarantined(security.identityStatus)) return security
         if ((security.annualDividendPerShare ?: 0.0) <= 0.0) {
             runCatchingCancellable { fetchFinancialData(security.code) }
         }
@@ -2735,7 +2770,8 @@ class DividendViewModel @JvmOverloads constructor(
     private val holdingAllocator = HoldingAllocator({ _watchlist.value }, quoteReader::readCachedPrices)
 
     private fun allocatedHolding(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, holdings: List<Holding>, replaceExisting: Boolean = false): Holding? {
-        if (!restoration.isCompleted || holdingsLoadFailed || security?.identityStatus == "review_required") return null
+        if (!restoration.isCompleted || holdingsLoadFailed || isIdentityQuarantined(security?.identityStatus) ||
+            isIdentityQuarantined(cachedCloudflareSecurity(code)?.identityStatus)) return null
         return holdingAllocator.allocate(code, allocations, security, holdings, replaceExisting)
     }
 

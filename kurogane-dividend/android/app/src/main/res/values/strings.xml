@@ -1092,4 +1092,16 @@
     <string name="annual_dividend_quarterly_max_month_share">最大月の構成比: %1$s</string>
     <string name="annual_dividend_quarterly_quarter_label">Q%1$d (%2$d-%3$d月)</string>
     <string name="asset_management_acquisition_yield_detail">取得利回り%1$s</string>
+    <string name="auto_backup_pending_warning">データは端末に保存済みですが、自動バックアップは未更新です。次の保存時に再試行します。</string>
+    <string name="local_backup_title">端末内の自動バックアップ</string>
+    <string name="local_backup_updated">更新済み</string>
+    <string name="local_backup_pending">未更新</string>
+    <string name="local_backup_unknown">日時未確認</string>
+    <string name="local_backup_unknown_date">未確認</string>
+    <string name="local_backup_retrying">更新中</string>
+    <string name="local_backup_retry">再試行</string>
+    <string name="local_backup_last_verified">最終成功日時：%1$s</string>
+    <string name="local_backup_pending_notice">次の保存時に再試行します。</string>
+    <string name="local_backup_recovery_required">復元が必要です</string>
+    <string name="local_backup_recovery_notice">未復元のデータがあります。既存のデータを保護するため、自動では復元しません。</string>
 </resources>

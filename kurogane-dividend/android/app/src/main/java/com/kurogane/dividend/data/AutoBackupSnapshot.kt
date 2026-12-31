@@ -8,6 +8,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 
 /** Version-one JSON stays portable: device-bound Keystore ciphertext is not a transfer format. */
 internal class AutoBackupSnapshot(file: File) {
@@ -77,10 +79,11 @@ internal class AutoBackupSnapshot(file: File) {
 
     fun write(holdings: JSONArray, watchlist: JSONArray, overrides: JSONObject = JSONObject(),
         backup: (DvmBackupKind) -> ByteArray?) = synchronized(LOCK) {
+        val digest = MessageDigest.getInstance("SHA-256")
         val stream = atomicFile.startWrite()
         try {
             // finishWrite/failWrite own the stream, so the buffered writer is flushed before finishing.
-            val writer = stream.bufferedWriter(Charsets.UTF_8)
+            val writer = DigestOutputStream(stream, digest).bufferedWriter(Charsets.UTF_8)
             writer.write("{\"version\":1,\"holdings\":")
             writer.write(holdings.toString())
             writer.write(",\"watchlist\":")
@@ -100,12 +103,25 @@ internal class AutoBackupSnapshot(file: File) {
             writer.write(overrides.toString())
             writer.write("}")
             writer.flush()
+            stream.fd.sync()
             atomicFile.finishWrite(stream)
         } catch (failure: Throwable) {
             atomicFile.failWrite(stream)
             android.util.Log.w("AutoBackupSnapshot", "Write failed: ${failure.javaClass.simpleName}")
             throw failure
         }
+        // AtomicFile logs some rename/sync failures rather than reporting them.
+        // Confirm the complete bytes after finishing before clearing the pending marker.
+        val readback = MessageDigest.getInstance("SHA-256")
+        atomicFile.openRead().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                readback.update(buffer, 0, count)
+            }
+        }
+        check(digest.digest().contentEquals(readback.digest())) { "Automatic backup verification failed" }
     }
 
     private fun JsonReader.readJsonValue(depth: Int = 0): Any {

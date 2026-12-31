@@ -7,6 +7,7 @@ import com.kurogane.dividend.data.DvmBackupExporter
 import com.kurogane.dividend.data.DvmBackupImporter
 import com.kurogane.dividend.data.DvmBackupKind
 import com.kurogane.dividend.data.LocalImportStore
+import com.kurogane.dividend.data.LocalAutoBackupStatus
 import com.kurogane.dividend.data.AutoBackupSnapshot
 import com.kurogane.dividend.data.DividendHistoryOverride
 import com.kurogane.dividend.model.Category
@@ -140,6 +141,244 @@ class BackupCompatibilityRegressionTest {
         }
         assertTrue(original.contentEquals(target.readBytes()))
         assertEquals("original", store.readHoldings()!!.getJSONObject(0).getString("id"))
+    }
+
+    @Test fun committedPrimaryRemainsSuccessfulWhenSnapshotCannotBeUpdatedAndRetryRepairsOnlyBackup() {
+        var warnings = 0
+        val store = LocalImportStore(application) { warnings++ }
+        val before = holding()
+        val watched = watchlist()
+        store.saveHoldings(listOf(before))
+        store.saveWatchlist(listOf(watched))
+        val originalSnapshot = snapshot.readBytes()
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        val watchlistCiphertext = requireNotNull(prefs.getString("watchlist", null))
+
+        // Simulate a failure after the primary commit, during backup preparation.
+        // The previous portable snapshot and the unreadable user record must survive.
+        assertTrue(prefs.edit().putString("watchlist", "unreadable-test-ciphertext").commit())
+        val edited = before.copy(shares = 175)
+        store.saveHoldings(listOf(edited))
+        assertEquals(1, warnings)
+        assertTrue(store.hasPendingAutoBackup())
+        assertTrue(originalSnapshot.contentEquals(snapshot.readBytes()))
+        assertEquals("unreadable-test-ciphertext", prefs.getString("watchlist", null))
+
+        val recreated = LocalImportStore(application)
+        assertEquals(listOf(edited), recreated.loadHoldings())
+        assertTrue(recreated.hasPendingAutoBackup())
+        assertFalse(recreated.retryPendingAutoBackup())
+        assertTrue(originalSnapshot.contentEquals(snapshot.readBytes()))
+        assertEquals(listOf(edited), recreated.loadHoldings())
+
+        // File/keystore recovery happens outside the retry operation. Restore only the
+        // synthetic peer ciphertext and retry the backup, not the additive primary edit.
+        assertTrue(prefs.edit().putString("watchlist", watchlistCiphertext).commit())
+        assertTrue(recreated.retryPendingAutoBackup())
+        assertFalse(recreated.hasPendingAutoBackup())
+        assertEquals(listOf(edited), recreated.loadHoldings())
+        assertEquals(listOf(watched), recreated.loadWatchlist())
+        assertEquals(175, AutoBackupSnapshot(snapshot).readHoldings()!!.getJSONObject(0).getInt("shares"))
+        assertTrue(recreated.retryPendingAutoBackup())
+    }
+
+    @Test fun missingKeystoreAliasReadDoesNotCreateReplacementOrChangeCiphertext() {
+        val alias = "diview.fixture.missing-key.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        try {
+            val store = LocalImportStore(application, alias) {}
+            val fixture = JSONObject().put("message", "synthetic")
+            store.saveFeedbackDraft(fixture)
+            val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+            val original = requireNotNull(prefs.getString("feedback_draft", null))
+            assertTrue(keys.containsAlias(alias))
+            // Only this uniquely named fixture key is removed, never the app's real alias.
+            keys.deleteEntry(alias)
+            assertThrows(IllegalStateException::class.java) {
+                LocalImportStore(application, alias) {}.loadFeedbackDraft()
+            }
+            assertFalse(keys.containsAlias(alias))
+            assertEquals(original, prefs.getString("feedback_draft", null))
+            assertThrows(IllegalStateException::class.java) {
+                LocalImportStore(application, alias) {}.saveDriveImportUris(listOf("content://fixture"))
+            }
+            assertFalse(keys.containsAlias(alias))
+            assertFalse(prefs.contains("drive_import_uris"))
+            assertEquals(original, prefs.getString("feedback_draft", null))
+            // Explicit reset of the test fixture enables a fresh legitimate save.
+            assertTrue(prefs.edit().clear().commit())
+            LocalImportStore(application, alias) {}.saveFeedbackDraft(fixture)
+            assertEquals("synthetic", LocalImportStore(application, alias) {}.loadFeedbackDraft()!!.getString("message"))
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
+    @Test fun missingKeyCannotBeRecreatedByRestoringAbsentPeerFromPortableSnapshot() {
+        val alias = "diview.fixture.transfer-key.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        try {
+            val store = LocalImportStore(application, alias) {}
+            val held = holding()
+            val watched = watchlist()
+            store.saveHoldings(listOf(held))
+            store.saveWatchlist(listOf(watched))
+            val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+            val original = requireNotNull(prefs.getString("holdings", null))
+            val snapshotBytes = snapshot.readBytes()
+            assertTrue(prefs.edit().remove("watchlist").commit())
+            keys.deleteEntry(alias)
+            val damaged = LocalImportStore(application, alias) {}
+            assertThrows(IllegalStateException::class.java) { damaged.loadHoldings() }
+            assertThrows(IllegalStateException::class.java) { damaged.loadWatchlist() }
+            assertFalse(keys.containsAlias(alias))
+            assertFalse(prefs.contains("watchlist"))
+            assertEquals(original, prefs.getString("holdings", null))
+            assertTrue(snapshotBytes.contentEquals(snapshot.readBytes()))
+
+            // Normal Android device transfer excludes the entire encrypted prefs XML.
+            // Simulate that transfer, retaining the portable snapshot and no prior key.
+            assertTrue(prefs.edit().clear().commit())
+            val transferred = LocalImportStore(application, alias) {}
+            assertEquals(listOf(held), transferred.loadHoldings())
+            assertEquals(listOf(watched), transferred.loadWatchlist())
+            assertTrue(keys.containsAlias(alias))
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
+    @Test fun backupStatusTimestampAdvancesOnlyAfterVerifiedSnapshotAndRetryDoesNotEditPrimary() {
+        val alias = "diview.fixture.backup-status.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        var now = 1_700_000_000_000L
+        fun store() = LocalImportStore(application, alias, { now }) {}
+        fun primary() = prefs.all.filterKeys { !it.startsWith("auto_backup_") }
+        try {
+            assertEquals(LocalAutoBackupStatus(), store().localAutoBackupStatus())
+            store().saveHoldings(listOf(holding()))
+            store().saveWatchlist(listOf(watchlist()))
+            saveOverrides(store())
+            DvmBackupKind.entries.forEach { store().saveBackup(it, "fixture-${it.name}".toByteArray()) }
+            val priorOverrides = AutoBackupSnapshot(snapshot).readOverrides()!!.toString()
+            val verified = store().localAutoBackupStatus()
+            assertFalse(verified.pending)
+            assertEquals(now, verified.lastVerifiedAtMillis)
+            val previous = snapshot.readBytes()
+            val originalWatch = requireNotNull(prefs.getString("watchlist", null))
+            assertTrue(prefs.edit().putString("watchlist", "synthetic-corruption").commit())
+            now += 10_000
+            store().saveHoldings(listOf(holding().copy(shares = 175)))
+            assertTrue(store().localAutoBackupStatus().pending)
+            assertEquals(verified.lastVerifiedAtMillis, store().localAutoBackupStatus().lastVerifiedAtMillis)
+            assertTrue(previous.contentEquals(snapshot.readBytes()))
+
+            // Recovery must remain explicit. Failed manual retry changes only status metadata.
+            val damaged = primary()
+            assertFalse(store().retryPendingAutoBackupFromSettings())
+            assertEquals(damaged, primary())
+            assertTrue(store().localAutoBackupStatus().recoveryRequired)
+            assertEquals(verified.lastVerifiedAtMillis, store().localAutoBackupStatus().lastVerifiedAtMillis)
+            assertTrue(previous.contentEquals(snapshot.readBytes()))
+
+            // Repair the synthetic peer explicitly, then retry only the portable backup.
+            assertTrue(prefs.edit().putString("watchlist", originalWatch).commit())
+            val repairedPrimary = primary()
+            now += 10_000
+            assertTrue(store().retryPendingAutoBackupFromSettings())
+            assertEquals(repairedPrimary, primary())
+            assertEquals(LocalAutoBackupStatus(lastVerifiedAtMillis = now), store().localAutoBackupStatus())
+            assertEquals(175, AutoBackupSnapshot(snapshot).readHoldings()!!.getJSONObject(0).getInt("shares"))
+            assertEquals(1, AutoBackupSnapshot(snapshot).readWatchlist()!!.length())
+            assertEquals(priorOverrides, AutoBackupSnapshot(snapshot).readOverrides()!!.toString())
+            DvmBackupKind.entries.forEach {
+                assertArrayEquals("fixture-${it.name}".toByteArray(), AutoBackupSnapshot(snapshot).readBackup(it))
+            }
+            val last = now
+            now += 10_000
+            assertTrue(store().retryPendingAutoBackupFromSettings())
+            assertEquals(last, store().localAutoBackupStatus().lastVerifiedAtMillis)
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
+    @Test fun failedStatusCommitRetainsPreviousTimestampAndPendingMarker() {
+        val alias = "diview.fixture.status-commit.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        var failTimestampCommit = false
+        var now = 1_700_000_000_000L
+        val context = object : android.content.ContextWrapper(application) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val prefs = application.getSharedPreferences(name, mode)
+                if (name != "local_import_store") return prefs
+                return object : android.content.SharedPreferences by prefs {
+                    override fun edit(): android.content.SharedPreferences.Editor {
+                        val editor = prefs.edit()
+                        var timestampEdited = false
+                        return object : android.content.SharedPreferences.Editor by editor {
+                            override fun remove(key: String?): android.content.SharedPreferences.Editor {
+                                editor.remove(key)
+                                return this
+                            }
+                            override fun putLong(key: String?, value: Long): android.content.SharedPreferences.Editor {
+                                if (key == "auto_backup_last_verified_at_ms") timestampEdited = true
+                                editor.putLong(key, value)
+                                return this
+                            }
+                            override fun commit(): Boolean {
+                                val result = editor.commit()
+                                // Android may update in-memory preferences even when persistence fails.
+                                return result && !(timestampEdited && failTimestampCommit)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            val store = LocalImportStore(context, alias, { now }) {}
+            store.saveHoldings(listOf(holding()))
+            val previous = now
+            now += 10_000
+            failTimestampCommit = true
+            store.saveHoldings(listOf(holding().copy(shares = 123)))
+            assertEquals(LocalAutoBackupStatus(pending = true, lastVerifiedAtMillis = previous), store.localAutoBackupStatus())
+            assertEquals(123, store.loadHoldings()!!.single().shares)
+            failTimestampCommit = false
+            assertTrue(store.retryPendingAutoBackupFromSettings())
+            assertEquals(LocalAutoBackupStatus(lastVerifiedAtMillis = now), store.localAutoBackupStatus())
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
+    @Test fun manualBackupRetryRefusesSnapshotOnlyDataAndLegacyTimestampRemainsUnknown() {
+        val store = LocalImportStore(application)
+        store.saveHoldings(listOf(holding()))
+        store.saveWatchlist(listOf(watchlist()))
+        store.saveBackup(DvmBackupKind.STOCKS, "synthetic".toByteArray())
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        val first = snapshot.readBytes()
+        // Simulate migration from a version that did not store verified timestamps.
+        assertTrue(prefs.edit().remove("auto_backup_last_verified_at_ms").commit())
+        assertNull(LocalImportStore(application).localAutoBackupStatus().lastVerifiedAtMillis)
+        assertTrue(first.contentEquals(snapshot.readBytes()))
+
+        // An absent peer may still exist in the previous portable file. A backup-only
+        // retry cannot restore it, nor overwrite the old file with an empty substitute.
+        assertTrue(prefs.edit().remove("watchlist").putBoolean("auto_backup_pending", true).commit())
+        val primary = prefs.all.filterKeys { !it.startsWith("auto_backup_") }
+        val recreated = LocalImportStore(application)
+        assertFalse(recreated.retryPendingAutoBackupFromSettings())
+        assertEquals(primary, prefs.all.filterKeys { !it.startsWith("auto_backup_") })
+        assertFalse(prefs.contains("watchlist"))
+        assertTrue(recreated.localAutoBackupStatus().recoveryRequired)
+        assertTrue(recreated.localAutoBackupStatus().pending)
+        assertNull(recreated.localAutoBackupStatus().lastVerifiedAtMillis)
+        assertTrue(first.contentEquals(snapshot.readBytes()))
     }
 
     @Test fun savingImmediatelyAfterTransferRetainsAllFourLegacyPayloads() {

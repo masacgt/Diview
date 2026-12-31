@@ -10,22 +10,16 @@ from zoneinfo import ZoneInfo
 
 import boto3
 from botocore.exceptions import ClientError
-import exchange_calendars as xcals
 import pandas as pd
+
+from exchange_session_calendar import calendar_for_dates, latest_completed_xtks_session
 
 
 JST = ZoneInfo("Asia/Tokyo")
 
 
 def latest_completed_session(now: datetime) -> date:
-    current = now.replace(tzinfo=JST) if now.tzinfo is None else now.astimezone(JST)
-    calendar = xcals.get_calendar("XTKS")
-    session = calendar.date_to_session(pd.Timestamp(current.date()), direction="previous")
-    if session.date() == current.date():
-        close = calendar.session_close(session).to_pydatetime().astimezone(JST)
-        if current < close:
-            session = calendar.previous_session(session)
-    return session.date()
+    return latest_completed_xtks_session(now)
 
 
 def publication_state() -> tuple[str | None, bool]:
@@ -65,7 +59,7 @@ def publication_state() -> tuple[str | None, bool]:
 def main() -> int:
     now = datetime.now(JST)
     today_jst = now.date()
-    calendar = xcals.get_calendar("XTKS")
+    calendar = calendar_for_dates("XTKS", today_jst)
     is_session = bool(calendar.is_session(pd.Timestamp(today_jst)))
     manual_override = os.environ.get("ALLOW_CLOSED_MARKET", "false").lower() in {"1", "true", "yes"}
     session_date = latest_completed_session(now)
@@ -84,18 +78,18 @@ def main() -> int:
         # A scheduled run can start after midnight. Use the latest close available
         # when the collector starts, and pass that exact date into the sync job.
         is_open = True
-        print(f"Tokyo Stock Exchange session for {today_jst}: OPEN; selected completed session {session_date}.")
+        print(f"Modeled XTKS session for {today_jst}: scheduled OPEN; selected completed-session candidate {session_date}.")
     else:
         active_date, _ = publication_state()
         is_open = active_date != session_date.isoformat()
         if is_open:
             print(
-                f"Tokyo Stock Exchange is closed on {today_jst}; recovering unpublished session "
+                f"Modeled XTKS calendar is closed on {today_jst}; recovering unpublished session candidate "
                 f"{session_date} (active generation: {active_date or 'none'})."
             )
         else:
             print(
-                f"Tokyo Stock Exchange is closed on {today_jst}; latest completed session "
+                f"Modeled XTKS calendar is closed on {today_jst}; latest completed-session candidate "
                 f"{session_date} is already published. Skipping collection."
             )
 

@@ -24,16 +24,38 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
             ?: return Result.failure()
         val morning = inputData.getBoolean("morning", true)
         if (kind == NotificationKind.PRICE) return runPriceCheckpoint(morning)
-        if (!NotificationPolicy.withinWindow(ZonedDateTime.now(), morning)) return Result.success()
-        return try {
-            NotificationDeliveryEngine(applicationContext, canPost = { selectedKind ->
-                NotificationPolicy.withinWindow(ZonedDateTime.now(), morning) && DiviewNotifications(applicationContext).run {
-                    createChannels(); canPost(DiviewNotifications.channel(selectedKind))
-                }
-            }).run(kind)
-            Result.success()
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
+        return runDividendCheckpoint(kind, morning)
+    }
+
+    private suspend fun runDividendCheckpoint(kind: NotificationKind, morning: Boolean): Result = withContext(Dispatchers.IO) {
+        val store = NotificationStore(applicationContext)
+        val start = ZonedDateTime.now(NotificationPolicy.japanZone)
+        val notifications = DiviewNotifications(applicationContext)
+        var retry = false
+        try {
+            if (store.settings().enabled(kind) && NotificationPolicy.withinWindow(start, morning)) {
+                NotificationDeliveryEngine(applicationContext, canPost = { selectedKind ->
+                    NotificationPolicy.withinWindow(ZonedDateTime.now(NotificationPolicy.japanZone), morning) &&
+                        notifications.run { createChannels(); canPost(DiviewNotifications.channel(selectedKind)) }
+                }).run(kind)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            retry = true
+        }
+
+        val now = ZonedDateTime.now(NotificationPolicy.japanZone)
+        if (retry && store.settings().enabled(kind) && runAttemptCount < 3 &&
+            NotificationPolicy.withinWindow(now, morning) && notifications.canPost(DiviewNotifications.channel(kind))) {
+            return@withContext Result.retry()
+        }
+        // Even if Doze or a reboot delayed the job beyond its allowed delivery
+        // window, schedule the next checkpoint rather than carrying the delay forward.
+        if (inputData.getBoolean(NotificationScheduler.ANCHORED_DELIVERY_WORK, false) && store.settings().enabled(kind)) {
+            NotificationScheduler.anchorNextDeliveryRun(applicationContext, id, kind, morning, now)
+        }
+        Result.success()
     }
 
     private suspend fun runPriceCheckpoint(morning: Boolean): Result = withContext(Dispatchers.IO) {

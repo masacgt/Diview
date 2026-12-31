@@ -219,6 +219,26 @@ class AnnualDividendResolverTest {
         assertNull(AnnualDividendResolver.eventForecast(emptyList(), upcoming, today))
     }
 
+    @Test fun contradictoryFiscalYearAndPeriodCannotBecomeAnnualForecast() {
+        val contradictory = financial(dps = 80.0).copy(
+            forecastFiscalYear = 2027, forecastPeriodEnd = LocalDate.of(2026, 12, 31))
+        assertNull(AnnualDividendResolver.issuerForecast(contradictory, today))
+        assertEquals(80.0, AnnualDividendResolver.issuerForecast(
+            contradictory.copy(forecastPeriodEnd = LocalDate.of(2027, 3, 31)), today)!!, 0.0)
+    }
+
+    @Test fun irregularOrCorrectedCashEventsDoNotBecomeRecurrentForecastAmounts() {
+        val irregular = events + CloudflareDividendEvent(LocalDate.of(2026, 9, 1), 120.0)
+        assertNull(AnnualDividendResolver.eventForecast(irregular, upcoming, today))
+        val changed = events + CloudflareDividendEvent(LocalDate.of(2025, 3, 1), 10.0)
+        assertNull(AnnualDividendResolver.eventForecast(changed, upcoming, today))
+        val conflicting = events + CloudflareDividendEvent(events.single().date, 60.0)
+        assertNull(AnnualDividendResolver.eventForecast(conflicting, upcoming, today))
+        assertEquals(60.0, AnnualDividendResolver.eventForecast(events + events, upcoming, today)!!, 0.0)
+        assertNull(AnnualDividendResolver.eventForecast(listOf(CloudflareDividendEvent(LocalDate.of(2025, 12, 1), 30.0)),
+            upcoming, today))
+    }
+
     @Test fun fundKeepsItsDistributionAndTenThousandUnitBasis() {
         val fund = holding().copy(category = Category.FUND)
         assertNull(AnnualDividendResolver.forecast(Category.FUND, financial(), events, upcoming, today))

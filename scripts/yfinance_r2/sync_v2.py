@@ -31,6 +31,7 @@ yf.config.debug.hide_exceptions = False
 
 import fetch_and_upload as collector
 from financial_revision import bump_financial_revision
+from exchange_session_calendar import calendar_for_dates, latest_completed_xtks_session as select_latest_completed_xtks_session
 from irbank_universe import IRBANK_UNIVERSE_R2_KEY, validate_snapshot
 from monthly_price_calendar import last_xtks_session_in_december, last_xtks_session_of_month, normalize_december_price_point as normalize_monthly_price_point
 
@@ -473,10 +474,9 @@ def should_refresh_company_info(code: str, active_bucket: int, has_previous_succ
 
 
 def is_last_market_session(day: date) -> bool:
-    import exchange_calendars as xcals
     import pandas as pd
 
-    calendar = xcals.get_calendar("XTKS")
+    calendar = calendar_for_dates("XTKS", day)
     session = pd.Timestamp(day)
     if not calendar.is_session(session):
         return False
@@ -486,19 +486,7 @@ def is_last_market_session(day: date) -> bool:
 
 def latest_completed_xtks_session(now: datetime | None = None) -> date:
     """Return today's XTKS session only after its close; otherwise use the last closed session."""
-    import exchange_calendars as xcals
-    import pandas as pd
-
-    current = now or datetime.now(JST)
-    current = current.replace(tzinfo=JST) if current.tzinfo is None else current.astimezone(JST)
-    calendar = xcals.get_calendar("XTKS")
-    today = pd.Timestamp(current.date())
-    session = calendar.date_to_session(today, direction="previous")
-    if session.date() == current.date():
-        market_close = calendar.session_close(session).to_pydatetime().astimezone(JST)
-        if current < market_close:
-            session = calendar.previous_session(session)
-    return session.date()
+    return select_latest_completed_xtks_session(now or datetime.now(JST))
 
 
 def year_end_price_years(as_of: date) -> tuple[int, int]:
@@ -514,10 +502,9 @@ def recent_year_end_target(as_of: date) -> date | None:
     target = last_xtks_session_in_december(as_of.year if as_of.month == 12 else as_of.year - 1)
     if as_of < target or (as_of - target).days > 21:
         return None
-    import exchange_calendars as xcals
     import pandas as pd
 
-    sessions = xcals.get_calendar("XTKS").sessions_in_range(pd.Timestamp(target), pd.Timestamp(as_of))
+    sessions = calendar_for_dates("XTKS", target, as_of).sessions_in_range(pd.Timestamp(target), pd.Timestamp(as_of))
     return target if 1 <= len(sessions) <= 8 and sessions[-1].date() == as_of else None
 
 
@@ -4342,10 +4329,9 @@ def run(
     latest_session = latest_completed_xtks_session()
     session_date = target_session or latest_session
     if target_session is not None:
-        import exchange_calendars as xcals
         import pandas as pd
 
-        if not xcals.get_calendar("XTKS").is_session(pd.Timestamp(target_session)):
+        if not calendar_for_dates("XTKS", target_session).is_session(pd.Timestamp(target_session)):
             raise RuntimeError(f"Requested sync date is not an XTKS session: {target_session}")
         if target_session > latest_session:
             raise RuntimeError(

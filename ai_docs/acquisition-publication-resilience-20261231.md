@@ -1,0 +1,22 @@
+# Acquisition and publication resilience: stage 4 offline audit
+
+Baseline: stage 3 commit 22e60b4fc. This note documents the remaining constraints; it does **not** authorize a production migration, API probe, or Worker deployment.
+
+## IRBANK upstream responses
+
+- Only an explicitly present valid records[] array may represent a successful actual-dividend response. Malformed records or transport and HTTP failures do not replace a previous good observation or refresh its successful-check timestamp. An HTTP 404 on the actual-dividend endpoint is not proof of zero or absence.
+- Authentication failures (401/403), throttling (429), and Retry-After on transient HTTP failures stop the current account-budgeted batch. Both Retry-After delay-seconds and HTTP-date are parsed without sleeping through long cooldowns. Any requests already in flight cannot be recalled. A successfully persisted dividend batch records the provider cooldown and refuses its next batch usage request before that timestamp. The 200-request cap and existing round-robin ordering are unchanged.
+- Remaining scope: if /usage itself fails before publication, no new durable cooldown can be committed by that batch. Other processes or the earlier universe step are not covered by batch-local cooldown; a cross-process account-wide gate would require explicit coordination. Yahoo's global request-spacing limiter records throttling and coverage protects publication, but a separate global circuit breaker has not been introduced.
+
+## Delayed jobs and crash reconciliation
+
+The current schedule marker is stored after the authoritative generation manifest. After crash between those writes, same-session execution can reuse successfully collected symbols via the committed catalog and existing symbol sync state. Offline injection verifies no new provider collection for successful symbols in that fixture. Do not blindly repair the marker from the active generation date alone: a manifest lacks complete schedule rotation/retry state. Reconstructing it from date alone could suppress required retry or skip a rotation. A future version should include schedule state and pending retry information in an immutable candidate committed with the manifest, then make compatibility mirrors repairable/idempotent. Delayed older-session jobs are already rejected; skipped intermediate sessions are not backfilled by the latest-close scheduler.
+
+## Atomic publication and readers
+
+- Preserve the current 95% existing-catalog threshold, 90% universe threshold and same-session quote-loss rejection. An interrupted manifest write before mutation must leave the previous committed catalog readable (offline fixture). An ambiguous write timeout may have applied the mutation; always read back before deciding.
+- The existing pre-write comparison of the active manifest is not an atomic compare-and-set. Workflow concurrency reduces conflicting writers within a workflow, but cannot protect independent publishers. R2 conditional-write support and SDK semantics must be validated separately in a dedicated test bucket with approval; no live check is performed here.
+- IRBANK uses alternating mutable shard slots and a separately mutable full index. A preparation failure must not activate the inactive slot or mutate its active counterpart (offline fixture). A crash after the full index changes but before shard activation can leave different authorities; a slow reader that retains an old pointer across two releases can observe overwritten slot data. The current revision-marker behavior on ambiguous writes is retained.
+- Future safe approach: immutable generation-scoped shard/full-index objects and a single conditional manifest carrying explicit object keys, checksums, references, retry/rotation state, and previous readable generation. Verify all objects before committing; use a read-back and defined winner on conditional failure. Update Worker readers compatibly before changing publishers, preserve old-path readers until migration verified, and retain generations for at least maximum reader/cache lifetime. Run offline injection for before/after each PUT, failed readback, timeout after write, writer interleaving, slow reader, previous-generation recovery, stale schedule marker and quota exhaustion. Measure R2 operation counts and storage overhead before rollout; don't make more upstream requests just to repair metadata.
+
+No R2 keys/publish layout, Worker, D1, schedule configuration, or data ownership were changed during this stage.

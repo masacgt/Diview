@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 import calendar
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from email.utils import parsedate_to_datetime
+import math
 import hashlib
 import json
 import os
@@ -47,10 +49,37 @@ _api_rate_lock = threading.Lock()
 _api_next_request_at = 0.0
 
 
+SYSTEMIC_HTTP_STATUSES = {401, 403, 429}
+
+
 class ApiFailure(RuntimeError):
-    def __init__(self, status: int, url: str):
+    def __init__(self, status: int, url: str, *, retry_not_before: int | None = None):
         super().__init__(f"IRBANK API returned HTTP {status}: {url.split('?')[0]}")
         self.status = status
+        self.retry_not_before = retry_not_before
+
+    @property
+    def systemic(self) -> bool:
+        return self.status in SYSTEMIC_HTTP_STATUSES or (
+            self.status in {408, 425, 500, 502, 503, 504} and self.retry_not_before is not None)
+
+
+def retry_not_before_from_headers(headers: Any, now: float | None = None) -> int | None:
+    """Parse both RFC Retry-After forms. Never sleep through a provider cooldown."""
+    value = headers.get("Retry-After") if headers is not None else None
+    if not value:
+        return None
+    now = time.time() if now is None else now
+    try:
+        text = str(value).strip()
+        if text.isascii() and text.isdecimal() and len(text) <= 12:
+            return math.ceil(now) + int(text)
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            return None
+        return max(math.ceil(now), math.ceil(dt.timestamp()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -62,13 +91,23 @@ class RequestBudget:
         self.limit = max(0, limit)
         self.used = max(0, used)
         self.provider_limit: int | None = None
+        self.systemic_failure: ApiFailure | None = None
         self._lock = threading.Lock()
 
     @property
     def remaining(self) -> int:
         with self._lock:
             limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
-            return max(0, limit - self.used)
+            return 0 if self.systemic_failure else max(0, limit - self.used)
+
+    def stop_for_systemic_failure(self, error: ApiFailure) -> None:
+        with self._lock:
+            self.systemic_failure = error
+
+    def ensure_not_stopped(self) -> None:
+        with self._lock:
+            if self.systemic_failure:
+                raise self.systemic_failure
 
     def observe_daily_headers(self, headers: Any) -> None:
         """IRBANK API+MCP shared daily quota; never interpret minute-limit headers."""
@@ -90,6 +129,8 @@ class RequestBudget:
 
     def consume(self, url: str) -> None:
         with self._lock:
+            if self.systemic_failure:
+                raise self.systemic_failure
             limit = min(self.limit, self.provider_limit) if self.provider_limit is not None else self.limit
             if self.used >= limit:
                 raise RequestBudgetExceeded(
@@ -124,6 +165,8 @@ def request_json(url: str, token: str | None = None, *, attempts: int = 5,
             budget.consume(url)
         if not url.endswith("/usage"):
             wait_for_api_slot(token)
+        if token and budget and hasattr(budget, "ensure_not_stopped"):
+            budget.ensure_not_stopped()
         request = Request(url, headers=headers)
         try:
             with urlopen(request, timeout=30) as response:
@@ -136,9 +179,12 @@ def request_json(url: str, token: str | None = None, *, attempts: int = 5,
         except HTTPError as error:
             if token and budget and hasattr(budget, "observe_daily_headers"):
                 budget.observe_daily_headers(getattr(error, "headers", None))
-            if error.code == 404:
-                raise ApiFailure(404, url) from error
-            if error.code not in {408, 425, 429, 500, 502, 503, 504} or attempt + 1 >= attempts:
+            failure = ApiFailure(error.code, url, retry_not_before=retry_not_before_from_headers(error.headers))
+            if failure.systemic:
+                if token and budget and hasattr(budget, "stop_for_systemic_failure"):
+                    budget.stop_for_systemic_failure(failure)
+                raise failure from error
+            if error.code not in {408, 425, 500, 502, 503, 504} or attempt + 1 >= attempts:
                 raise ApiFailure(error.code, url) from error
         except (TimeoutError, URLError, OSError) as error:
             if attempt + 1 >= attempts:
@@ -462,8 +508,8 @@ def fetch_latest_forecast(code: str, actual: dict[str, Any] | None, token: str,
         pages_read += 1
         check_explicit_issuer(listing)
         disclosures = listing.get("disclosures")
-        if not isinstance(disclosures, list):
-            raise ValueError("IRBANK disclosure list does not contain disclosures[]")
+        if not isinstance(disclosures, list) or any(not isinstance(row, dict) for row in disclosures):
+            raise ValueError("IRBANK disclosure list does not contain valid disclosures[]")
         listing_attribution = listing.get("attribution") or listing_attribution
         candidates = [row for row in disclosures if isinstance(row, dict)
                       and FORECAST_TITLE_RE.search(str(row.get("title") or ""))]
@@ -588,7 +634,20 @@ def fetch_dividend_record(security: dict[str, Any], token: str, from_fiscal_year
     returned_issuer = document.get("edinet_code")
     if returned_issuer is not None and returned_issuer != security["edinet_code"]:
         raise ValueError("IRBANK dividend response issuer mismatch")
-    actual = latest_actual(document.get("records"))
+    records = document.get("records")
+    if not isinstance(records, list) or any(
+        not isinstance(row, dict)
+        or isinstance(row.get("fiscal_year"), bool)
+        or not re.fullmatch(r"[0-9]{4}", str(row.get("fiscal_year", "")))
+        or int(row["fiscal_year"]) < 1900
+        or not any(key in row for key in ("annual_dps", "annual_dps_adjusted"))
+        or any(row.get(key) is not None and (
+            decimal_value(row[key]) is None or decimal_value(row[key]) < 0
+        ) for key in ("annual_dps", "annual_dps_adjusted"))
+        for row in records
+    ):
+        raise ValueError("IRBANK dividend response does not contain valid records[]")
+    actual = latest_actual(records)
     result = {
         "code": code,
         "name": str(security.get("name") or code),
@@ -747,11 +806,12 @@ def main() -> int:
     if remaining < estimated_calls:
         raise RuntimeError(f"IRBANK quota preflight: need about {estimated_calls} requests, {remaining} remain")
 
+    budget = RequestBudget(remaining)
     items: dict[str, dict[str, Any]] = {}
     failures: list[dict[str, Any]] = []
     attribution: dict[str, Any] | None = None
     with ThreadPoolExecutor(max_workers=max(1, min(args.workers, 12))) as executor:
-        futures = {executor.submit(fetch_dividend_record, row, token, args.from_fiscal_year): row for row in securities}
+        futures = {executor.submit(fetch_dividend_record, row, token, args.from_fiscal_year, budget=budget): row for row in securities}
         for completed, future in enumerate(as_completed(futures), start=1):
             row = futures[future]
             code = str(row.get("code") or "")
@@ -760,14 +820,7 @@ def main() -> int:
                 items[result_code] = result
                 attribution = attribution or result.get("attribution")
             except ApiFailure as error:
-                if error.status == 404:
-                    items[code] = {
-                        "code": code, "name": row.get("name"), "edinet_code": row.get("edinet_code"),
-                        "actual_status": "empty", "actual": None, "forecast_status": "not_requested",
-                        "forecast": None,
-                    }
-                else:
-                    failures.append({"code": code, "status": error.status})
+                failures.append({"code": code, "status": error.status})
             except Exception as error:
                 failures.append({"code": code, "error": type(error).__name__})
             if completed % 100 == 0 or completed == len(securities):
@@ -780,7 +833,7 @@ def main() -> int:
         security = next(row for row in securities if str(row["code"]).upper() == code)
         latest = items[code].get("actual")
         try:
-            forecast, forecast_attribution = fetch_latest_forecast(code, latest, token)
+            forecast, forecast_attribution = fetch_latest_forecast(code, latest, token, budget=budget)
         except ApiFailure as error:
             if error.status == 404:
                 forecast, forecast_attribution = None, None
