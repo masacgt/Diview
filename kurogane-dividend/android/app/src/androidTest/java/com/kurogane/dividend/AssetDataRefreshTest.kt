@@ -48,6 +48,11 @@ class AssetDataRefreshTest {
     @Volatile private var carriedQuoteFixture = false
     @Volatile private var omit7203FromMultiCodeSnapshot = false
     @Volatile private var failSecondNotificationPriceBatch = false
+    @Volatile private var failFinancialCode: String? = null
+
+    // Version 9 is the current-share-basis payload introduced with the dividend-history fix.
+    // Review both migration cases intentionally when the persisted contract changes.
+    private val currentFinancialPayloadVersion = 9
     private val prefs get() = app.getSharedPreferences("cloudflare_market_cache", Context.MODE_PRIVATE)
 
     private fun model(
@@ -66,6 +71,9 @@ class AssetDataRefreshTest {
                     requests.add(url.path)
                     requestUrls.add(url.toString())
                     if (offline) throw IOException("test offline")
+                    if (failFinancialCode?.let { url.path == "/api/v1/financial-data/$it" } == true) {
+                        throw IOException("test financial response unavailable")
+                    }
                     if (url.path == "/api/v1/notification-prices" && failSecondNotificationPriceBatch
                         && requests.count { it == url.path } == 2) {
                         retryAfterHeader = "120"
@@ -272,16 +280,88 @@ class AssetDataRefreshTest {
         assertEquals(count, requests.size)
     }
 
+    private fun seedStartupRefreshFixture(
+        attemptedAt: Long,
+        attemptedDate: String,
+        toyotaFinancialVersion: Int = currentFinancialPayloadVersion
+    ) {
+        liveQuoteFixture = true
+        prefs.edit()
+            .putLong("startup_fetch_attempt_at", attemptedAt)
+            .putString("startup_fetch_attempt_jst", attemptedDate)
+            .putString("applied_price_run_id", notificationQuoteDate)
+            .putInt("financial_contract_version_7203", toyotaFinancialVersion)
+            .putInt("financial_contract_version_2914", currentFinancialPayloadVersion)
+            .commit()
+    }
+
     @Test fun startupSkipsTheSameDayEvenAfterTwelveHours() {
         val now = System.currentTimeMillis()
-        prefs.edit().putLong("startup_fetch_attempt_at", now - 13 * 3_600_000L)
-            .putString("startup_fetch_attempt_jst", PriceRefreshPolicy.japanDate(now)).commit()
-        liveQuoteFixture = true
-        prefs.edit().putString("applied_price_run_id", notificationQuoteDate).commit()
+        seedStartupRefreshFixture(now - 13 * 3_600_000L, PriceRefreshPolicy.japanDate(now))
         model(refreshOnStart = true)
         compose.waitUntil(10_000) { requests.isNotEmpty() }
         compose.waitForIdle()
         assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
+    }
+
+    @Test fun sameDayStartupMigratesStaleFinancialPayloadOnlyOncePerSecurity() {
+        val now = System.currentTimeMillis()
+        val today = PriceRefreshPolicy.japanDate(now)
+        val oldVersion = currentFinancialPayloadVersion - 1
+        seedStartupRefreshFixture(now, today, oldVersion)
+        // A same-day successful request for the old contract must not suppress this upgrade.
+        prefs.edit()
+            .putString("financial_date_7203", today)
+            .putLong("financial_fetch_attempt_at_7203", now)
+            .putString("financial_fetch_attempt_jst_7203", today)
+            .putInt("financial_contract_attempt_version_7203", oldVersion)
+            .commit()
+
+        model(refreshOnStart = true)
+        compose.waitUntil(10_000) {
+            prefs.getInt("financial_contract_version_7203", 0) == currentFinancialPayloadVersion &&
+                requests.contains("/api/v1/notification-prices")
+        }
+        compose.waitForIdle()
+        assertEquals(now, prefs.getLong("startup_fetch_attempt_at", 0L))
+        // 7203 is present in both the fixture's holdings and watchlist; 2914 is already current.
+        assertEquals(
+            listOf("/api/v1/financial-data/7203", "/api/v1/financial-data/revision", "/api/v1/notification-prices"),
+            requests.sorted()
+        )
+
+        compose.runOnIdle { models.clear() }
+        requests.clear()
+        model(refreshOnStart = true)
+        compose.waitUntil(10_000) { requests.isNotEmpty() }
+        compose.waitForIdle()
+        assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
+    }
+
+    @Test fun failedSameDayFinancialMigrationKeepsOldVersionAndHonorsRetryCooldown() {
+        val now = System.currentTimeMillis()
+        val oldVersion = currentFinancialPayloadVersion - 1
+        seedStartupRefreshFixture(now, PriceRefreshPolicy.japanDate(now), oldVersion)
+        failFinancialCode = "7203"
+        val vm = model(refreshOnStart = true)
+        val attemptKey = "financial_fetch_attempt_at_7203"
+        val requestPath = "/api/v1/financial-data/7203"
+        compose.waitUntil(10_000) { prefs.contains("financial_fetch_failure_7203") }
+        assertEquals(oldVersion, prefs.getInt("financial_contract_version_7203", 0))
+        assertEquals(1, requests.count { it == requestPath })
+
+        // No real sleep or wall-clock changes: move the stored attempt across the retry boundary.
+        prefs.edit().putLong(attemptKey, System.currentTimeMillis()).commit()
+        runBlocking { runCatching { vm.fetchFinancialData("7203") } }
+        assertEquals(1, requests.count { it == requestPath })
+
+        failFinancialCode = null
+        prefs.edit().putLong(attemptKey, System.currentTimeMillis() - MarketFetchPolicy.FAILURE_RETRY_MILLIS - 1).commit()
+        assertNotNull(runBlocking { vm.fetchFinancialData("7203") })
+        assertEquals(2, requests.count { it == requestPath })
+        assertEquals(currentFinancialPayloadVersion, prefs.getInt("financial_contract_version_7203", 0))
+        assertFalse(prefs.contains("financial_fetch_failure_7203"))
+        assertFalse(requests.contains("/api/v1/financial-data/2914"))
     }
 
     @Test fun failedPriceRefreshRetriesAfterCooldownWhenStartupRefreshIsSuppressed() {
@@ -508,10 +588,7 @@ class AssetDataRefreshTest {
 
     @Test fun startupSkipsRecentFetchEvenAcrossDateBoundary() {
         val now = System.currentTimeMillis()
-        prefs.edit().putLong("startup_fetch_attempt_at", now - 3_600_000L)
-            .putString("startup_fetch_attempt_jst", PriceRefreshPolicy.japanDate(now - 86_400_000L)).commit()
-        liveQuoteFixture = true
-        prefs.edit().putString("applied_price_run_id", notificationQuoteDate).commit()
+        seedStartupRefreshFixture(now - 3_600_000L, PriceRefreshPolicy.japanDate(now - 86_400_000L))
         model(refreshOnStart = true)
         compose.waitUntil(10_000) { requests.isNotEmpty() }
         compose.waitForIdle()
