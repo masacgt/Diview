@@ -1973,7 +1973,7 @@ test('dividend event verification distinguishes partitions, omitted years and co
       action_history: { status: 'success', coverage_start: `${year}-01-01`, coverage_end: today },
     }],
     [`${base}/dividends/${older}.json`, { records: [{ date: `${older}-09-30`, amount: 25 }] }],
-    [`${base}/dividends/${prior}.json`, { records: [{ date: 'invalid', amount: 20 }] }],
+    [`${base}/dividends/${prior}.json`, { records: [{ date: `${prior}-02-31`, amount: 20 }] }],
   ]));
   const response = await worker.fetch(new Request(
     `https://example.com/api/v1/dividend-months?symbols=${symbol}&event_years=${older},${prior},${year}`

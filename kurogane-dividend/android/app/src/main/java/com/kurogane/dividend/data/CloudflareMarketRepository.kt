@@ -1007,6 +1007,11 @@ class CloudflareMarketRepository(
                 val symbol = row.optString("symbol").trim().uppercase(java.util.Locale.ROOT)
                 if (symbol !in requested) continue
                 val years = row.optJSONArray("verified_event_years") ?: continue
+                // Missing or malformed event rows cannot establish authoritative emptiness.
+                val rawEvents = row.optJSONArray("events") ?: continue
+                val parsedEvents = eventsBySymbol[symbol] ?: continue
+                if (rawEvents.length() != parsedEvents.size ||
+                    parsedEvents.groupBy { it.date }.any { (_, records) -> records.size > 1 }) continue
                 put(symbol, (0 until years.length()).mapNotNull { years.optInt(it, -1).takeIf { year -> year >= 1900 } }.toSet())
             }
         }

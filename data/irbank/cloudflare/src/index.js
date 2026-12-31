@@ -1631,6 +1631,13 @@ async function readV2FinancialRevision(env) {
   };
 }
 
+function isValidDividendEventDate(value) {
+  const date = String(value || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const timestamp = Date.parse(date + 'T00:00:00.000Z');
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === date;
+}
+
 async function readV2DividendEvents(env, code, years) {
   const symbol = yfinanceV2Symbol(code);
   if (!symbol || !env.MARKET_DATA) return null;
@@ -1642,7 +1649,7 @@ async function readV2DividendEvents(env, code, years) {
   const validDocuments = documents.map((document, index) => ({
     year: years[index], document,
   })).filter(({ year, document }) => Array.isArray(document?.records)
-    && document.records.every(event => /^\d{4}-\d{2}-\d{2}$/.test(String(event?.date || ''))
+    && document.records.every(event => isValidDividendEventDate(event?.date)
       && Number(String(event.date).slice(0, 4)) === year && finiteNumber(event.amount) > 0));
   return {
     records: documents.flatMap(document => Array.isArray(document?.records) ? document.records : []),
@@ -3013,13 +3020,13 @@ export default {
             && ['available', 'empty'].includes(historyStatus)
             ? years.filter(year => !(v2Events?.invalidYears || []).includes(year)
               && (!basisFresh || (sourceEvents.filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
-                .every(event => /^\d{4}-\d{2}-\d{2}$/.test(String(event?.date || '')) && finiteNumber(event.amount) > 0)
+                .every(event => isValidDividendEventDate(event?.date) && finiteNumber(event.amount) > 0)
                 && (v2Events?.records || []).filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
                 .every(raw => sourceEvents.some(event => event.date === raw.date))))
               && ((v2Events?.verifiedYears || []).includes(year)
               || (actionHistory?.status === 'success'
-                && /^\d{4}-\d{2}-\d{2}$/.test(coverageStart)
-                && /^\d{4}-\d{2}-\d{2}$/.test(coverageEnd)
+                && isValidDividendEventDate(coverageStart)
+                && isValidDividendEventDate(coverageEnd)
                 && coverageStart <= (requestedYears == null ? [cutoff, `${year}-01-01`].sort().at(-1) : `${year}-01-01`)
                 && coverageEnd >= [asOf, `${year}-12-31`].sort()[0]
                 && !v2Events?.records.some(event => Number(String(event?.date || '').slice(0, 4)) === year))))
@@ -3066,7 +3073,7 @@ export default {
             for (const event of sourceEvents) {
               const eventDate = String(event?.date || '');
               const amount = finiteNumber(event?.amount);
-              if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || amount === null || amount <= 0) continue;
+              if (!isValidDividendEventDate(eventDate) || amount === null || amount <= 0) continue;
               const previous = selectedByDate.get(eventDate);
               if (previous && previous.amount !== amount) conflictingDates = true;
               else selectedByDate.set(eventDate, event);
@@ -3074,7 +3081,7 @@ export default {
             const events = [...selectedByDate.values()].filter(event => {
               const date = String(event?.date || '');
               const amount = finiteNumber(event?.amount);
-              return /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+              return isValidDividendEventDate(date) &&
                 (requestedYears != null
                   ? requestedYears.includes(Number(date.slice(0, 4))) && date <= asOf
                   : date >= cutoff && date <= asOf) && amount > 0;
