@@ -73,7 +73,7 @@ class Stage3ListStateTest {
         compose.waitUntil(10_000) {
             compose.onAllNodesWithText("検索結果を確認できません").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("検索結果を確認できません").assertIsDisplayed()
+        compose.onNodeWithText("検索結果を確認できません").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(app.getString(R.string.search_empty)).assertDoesNotExist()
         assertEquals(1, attempts.get())
     }
