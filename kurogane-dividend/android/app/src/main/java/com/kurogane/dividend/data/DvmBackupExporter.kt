@@ -39,6 +39,7 @@ object DvmBackupExporter {
                     put("yieldRimawari", holding.yieldRate.toString())
                     put("monthOfHaitou", holding.dividendMonths.joinToString(","))
                     put("portfolioId", "default")
+                    holding.acquisitionJpyBasis?.let { put(AcquisitionJpyBasisCodec.KEY, AcquisitionJpyBasisCodec.encode(it)) }
                     if (fund) put("fund", true)
                 })
             }

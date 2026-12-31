@@ -4,7 +4,12 @@ import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.PortfolioMath
+import com.kurogane.dividend.model.reconcileAcquisitionJpyBasis
 import com.kurogane.dividend.model.PortfolioMath.refreshPayout
+
+internal class AcquisitionJpyBasisConflictException : IllegalArgumentException(
+    "既存の登録取得円額とバックアップが異なります。資産管理で現在の登録額を確認・解除してから、再度復元してください。"
+)
 
 object PortfolioImporter {
     fun importRows(current: List<Holding>, rows: List<CsvHoldingRow>, fields: Set<String>,
@@ -48,19 +53,39 @@ object PortfolioImporter {
                 if (category == Category.US) "米国株" else if (category == Category.FUND) "投資信託" else "東証",
                 category, price, currency, shares, cost, 0.0, 0.0, 0.0, "未登録", "¥0", emptyList(), "", account, "—", true)
             val imported = template.copy(name = first.name, shares = shares, acqPrice = cost, price = price,
-                accountType = account, taxFreeShares = taxFree).refreshPayout()
+                accountType = account, taxFreeShares = taxFree)
+                .reconcileAcquisitionJpyBasis(forceReview = fields.any { it in setOf("shares", "averageCost", "account") })
+                .refreshPayout()
             if (index >= 0) next[index] = imported else next += imported
         }
         return next
     }
 
-    fun importStocks(current: List<Holding>, stocks: List<DvmStock>): List<Holding> =
-        importRows(current, stocks.flatMap { stock ->
+    fun importStocks(current: List<Holding>, stocks: List<DvmStock>): List<Holding> {
+        val byCode = stocks.groupBy { PortfolioMath.normalizeCode(it.code) }
+        val previousByCode = current.associateBy { PortfolioMath.normalizeCode(it.code) }
+        return importRows(current, stocks.flatMap { stock ->
             val free = stock.taxFreeShares ?: if (PortfolioMath.isTaxFree(stock.account)) stock.shares else 0.0
             require(PortfolioMath.wholeShares(free) != null && free <= stock.shares) { "非課税数量が正しくありません" }
             listOf(CsvHoldingRow(stock.code, stock.name, free, stock.averageCost, stock.currentPrice,
-                "NISA", stock.code.startsWith("FUND:")),
+                "NISA", stock.code.startsWith("FUND:"), currency = stock.currency),
                 CsvHoldingRow(stock.code, stock.name, stock.shares - free, stock.averageCost, stock.currentPrice,
-                    if (PortfolioMath.isTaxFree(stock.account)) "特定口座" else stock.account, stock.code.startsWith("FUND:")))
-        }, setOf("shares", "averageCost", "currentPrice", "account"))
+                    if (PortfolioMath.isTaxFree(stock.account)) "特定口座" else stock.account,
+                    stock.code.startsWith("FUND:"), currency = stock.currency))
+        }, setOf("shares", "averageCost", "currentPrice", "account")).map { imported ->
+            val code = PortfolioMath.normalizeCode(imported.code)
+            val records = byCode[code].orEmpty()
+            val bases = records.mapNotNull { it.acquisitionJpyBasis }
+            if (bases.isEmpty()) imported else {
+                if (bases.map { it.copy(requiresReview = false) }.distinct().size != 1)
+                    throw AcquisitionJpyBasisConflictException()
+                val restored = bases.first().copy(requiresReview = bases.any { it.requiresReview })
+                val previous = previousByCode[code]?.acquisitionJpyBasis
+                if (previous != null && previous.copy(requiresReview = false) != restored.copy(requiresReview = false))
+                    throw AcquisitionJpyBasisConflictException()
+                imported.copy(acquisitionJpyBasis = restored)
+                    .reconcileAcquisitionJpyBasis(forceReview = records.size != 1)
+            }
+        }
+    }
 }

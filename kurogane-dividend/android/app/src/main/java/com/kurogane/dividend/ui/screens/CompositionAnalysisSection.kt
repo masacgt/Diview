@@ -599,7 +599,7 @@ internal fun CompositionAnalysisSection(holdings: List<com.kurogane.dividend.mod
                     }
 
                     if (chartMode == "yield" && yieldBasis == "cost" && holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
-                        Text("取得利回りの米国株分は現在の為替で取得額を換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                        Text("取得利回りの取得円額未登録の米国株分は現在の為替換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                     }
                     Spacer(modifier = Modifier.height(16.dp))
 

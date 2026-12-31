@@ -7,6 +7,7 @@ import com.kurogane.dividend.data.CloudflareSecurity
 import com.kurogane.dividend.data.isIdentityQuarantined
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.PortfolioMath
+import com.kurogane.dividend.model.reconcileAcquisitionJpyBasis
 
 internal class HoldingAllocator(
     private val watchlist: () -> List<WatchlistStock>,
@@ -52,7 +53,7 @@ internal class HoldingAllocator(
             dividendType = "", accountType = "", dailyChange = "—", isPositive = true
         )
         val mergeBase = if (replaceExisting && old != null) {
-            template.copy(shares = 0, acqPrice = 0.0, taxFreeShares = 0, accountType = "")
+            template.copy(shares = 0, acqPrice = 0.0, taxFreeShares = 0, accountType = "").reconcileAcquisitionJpyBasis(forceReview = true)
         } else template
         val merged = runCatching {
             PortfolioMath.mergeAllocations(mergeBase.copy(
@@ -60,6 +61,15 @@ internal class HoldingAllocator(
                 isNoDividendConfirmed = noDividendConfirmed
             ), allocations)
         }.getOrNull() ?: return null
+        // A no-change edit of an aggregate position is not a new purchase.
+        // If replacement mixes different account costs we cannot prove that
+        // its existing historical yen total still applies, even when averages match.
+        if (replaceExisting && old != null &&
+            old.acquisitionJpyBasis?.validFor(merged) == true &&
+            old.accountType == merged.accountType &&
+            allocations.all { it.acquisitionPrice == old.acqPrice }) {
+            return merged.copy(acquisitionJpyBasis = old.acquisitionJpyBasis)
+        }
         return merged
     }
 }

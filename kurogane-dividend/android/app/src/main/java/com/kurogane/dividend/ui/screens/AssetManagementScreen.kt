@@ -88,6 +88,13 @@ fun AssetManagementScreen(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
+    var editingAcquisitionJpy by remember { mutableStateOf<Holding?>(null) }
+    editingAcquisitionJpy?.let { expected ->
+        com.kurogane.dividend.ui.components.AcquisitionJpyBasisDialog(
+            expected, onSave = { viewModel.updateAcquisitionJpyBasis(expected, it) },
+            onDismiss = { editingAcquisitionJpy = null }
+        )
+    }
     val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
     val freshnessQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
     val freshnessFinancials by viewModel.financialData.collectAsStateWithLifecycle()
@@ -405,7 +412,9 @@ fun AssetManagementScreen(
                                     Spacer(modifier = Modifier.width(3.dp))
                                     val gainText = if (isPrivacyActive) "+¥••••••" else if (summary.hasMissingValuation) "損益未取得" else {
                                         val sign = if (totalGainVal >= 0) "+" else ""
-                                        "$sign¥${javaCurrencyFormat.format(totalGainVal.toLong())} ($sign${String.format(java.util.Locale.JAPAN, "%.1f", gainPctVal)}%)"
+                                        val amount = "$sign¥${javaCurrencyFormat.format(totalGainVal.toLong())}"
+                                        if (totalCostVal <= 0.0 && holdingsSnapshot.any { it.recordedAcquisitionJpy != null }) "$amount（率未取得）"
+                                        else "$amount ($sign${String.format(java.util.Locale.JAPAN, "%.1f", gainPctVal)}%)"
                                     }
                                     Text(gainText, fontSize = AppTextSize.dense, fontWeight = FontWeight.ExtraBold, color = if (totalGainVal >= 0) StatusSuccess else ErrorRed)
                                 }
@@ -440,6 +449,8 @@ fun AssetManagementScreen(
                         )
                         if (holdingsSnapshot.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
                             Text(com.kurogane.dividend.model.HoldingFxGain.PORTFOLIO_REFERENCE_NOTE, fontSize = AppTextSize.dense, color = OnSurfaceVariant)
+                        } else if (holdingsSnapshot.any { it.recordedAcquisitionJpy != null }) {
+                            Text("米国株は登録された取得円額を使用（為替差込み）", fontSize = AppTextSize.dense, color = OnSurfaceVariant)
                         }
                         if (summary.hasMissingValuation) {
                             Text("価格または為替が未取得の銘柄があります", fontSize = AppTextSize.dense, color = OnSurfaceVariant)
@@ -1004,14 +1015,33 @@ fun AssetManagementScreen(
                                     )
                                     val sign = if (diff >= 0) "+" else ""
                                     Text(
-                                        if (holding.valuationJpy == null && holding.shares > 0) "損益未取得" else stringResource(R.string.asset_management_1_s_2_s_3_s_4_s , sign, javaCurrencyFormat.format(diff.toLong()), sign, String.format(java.util.Locale.JAPAN, "%.1f", diffPct)),
+                                        if (holding.valuationJpy == null && holding.shares > 0) "損益未取得"
+                                        else if (holding.recordedAcquisitionJpy == 0.0) "$sign¥${javaCurrencyFormat.format(diff.toLong())}（率未取得）"
+                                        else stringResource(R.string.asset_management_1_s_2_s_3_s_4_s , sign, javaCurrencyFormat.format(diff.toLong()), sign, String.format(java.util.Locale.JAPAN, "%.1f", diffPct)),
                                         fontWeight = FontWeight.Bold,
                                         color = if (diff >= 0) StatusSuccess else ErrorRed,
                                         fontSize = AppTextSize.dense,
                                         fontFamily = AppNumericFontFamily
                                     )
-                                    if (com.kurogane.dividend.model.HoldingFxGain.needsAcquisitionFx(holding)) {
-                                        Text(com.kurogane.dividend.model.HoldingFxGain.HOLDING_REFERENCE_NOTE, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                    if (holding.category == Category.US && holding.currency == "$" && holding.shares > 0) {
+                                        Text(when {
+                                            holding.recordedAcquisitionJpy != null -> "為替差込み（登録取得円額）"
+                                            holding.acquisitionJpyBasis != null -> "取得円額要再確認・参考損益"
+                                            else -> com.kurogane.dividend.model.HoldingFxGain.HOLDING_REFERENCE_NOTE
+                                        }, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                        if (!isPrivacyActive) {
+                                            TextButton(onClick = { editingAcquisitionJpy = holding },
+                                                modifier = Modifier.testTag("edit_acquisition_jpy_" + holding.id)) {
+                                                Text(if (holding.acquisitionJpyBasis == null) "取得円額を登録" else "取得円額を確認・編集",
+                                                    fontSize = AppTextSize.caption)
+                                            }
+                                            val fxGain = com.kurogane.dividend.model.HoldingFxGain.summarize(holding)?.fxComponentJpy
+                                            if (holding.recordedAcquisitionJpy != null && fxGain != null) {
+                                                Text("為替差 " + (if (fxGain >= 0) "+" else "-") + "¥" +
+                                                    javaCurrencyFormat.format(kotlin.math.abs(fxGain).toLong()),
+                                                    color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1026,13 +1056,13 @@ fun AssetManagementScreen(
                                 latestDividendChange >= 0.0 -> NeonGreenLight
                                 else -> ErrorRed
                             }
-                            val yieldValue = if (!holding.hasKnownAnnualDividend || (calculationBasis == "cost" && holding.acqPrice <= 0.0) || (calculationBasis != "cost" && holding.price <= 0.0)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
+                            val yieldValue = if (!holding.hasKnownAnnualDividend || (calculationBasis == "cost" && !holding.hasUsableYieldOnCost) || (calculationBasis != "cost" && holding.price <= 0.0)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
                                 if (calculationBasis == "cost") holding.liveYoc else holding.liveYield,
                                 holding.isNoDividendConfirmed
                             )
                             val yieldDetail = resources.getString(
                                 R.string.asset_management_acquisition_yield_detail,
-                                if (!holding.hasKnownAnnualDividend || holding.acqPrice <= 0.0) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
+                                if (!holding.hasKnownAnnualDividend || !holding.hasUsableYieldOnCost) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
                                     holding.liveYoc,
                                     holding.isNoDividendConfirmed
                                 ).replace('%', '％')

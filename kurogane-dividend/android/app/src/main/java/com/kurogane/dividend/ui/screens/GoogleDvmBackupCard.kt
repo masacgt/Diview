@@ -151,7 +151,8 @@ fun GoogleDvmBackupCard(
                     persistentUris.forEach { uri ->
                         runCatching { context.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                     }
-                    error = resources.getString(R.string.dvm_drive_import_failed)
+                    error = if (failure is com.kurogane.dividend.data.AcquisitionJpyBasisConflictException)
+                        failure.message else resources.getString(R.string.dvm_drive_import_failed)
                 } finally {
                     isWorking = false
                 }
@@ -261,7 +262,8 @@ fun GoogleDvmBackupCard(
                                 }
                                 openDvmPicker()
                             } else {
-                                error = resources.getString(R.string.dvm_drive_import_failed)
+                                error = if (failure is com.kurogane.dividend.data.AcquisitionJpyBasisConflictException)
+                        failure.message else resources.getString(R.string.dvm_drive_import_failed)
                             }
                         } finally {
                             isWorking = false

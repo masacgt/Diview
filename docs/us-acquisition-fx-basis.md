@@ -2,7 +2,7 @@
 
 ## Current reference display (stage 1a)
 
-The historical acquisition FX rate or yen amount is not part of the stored
+Before stage 1b, the historical acquisition FX rate or yen amount was not part of the stored
 holding. The existing conversion multiplies USD quote and USD acquisition
 price by the same **current** exchange rate. This is quote-price movement
 expressed in JPY, not the gain including historical exchange-rate movement.
@@ -12,7 +12,7 @@ backups are unchanged. Neither a missing historical rate nor a missing
 current quote/rate is an observed zero.
 
 `HoldingFxGain.summarize` implements the distinct calculation for an explicitly
-supplied acquisition JPY total (not yet persisted/exposed by stage 1a):
+supplied acquisition JPY total (persisted and editable in stage 1b):
 
 - Current valuation = current USD quote x shares x current JPY/USD rate.
 - Reference acquisition = stored USD unit acquisition x shares x current rate.
@@ -71,3 +71,35 @@ positions, same-price FX-only movement, USD price plus FX movement, missing
 and invalid FX/cost, quote refresh preservation, old/new backup round-trip,
 and an import/edit that changes position basis. No historical FX service,
 Worker/R2 schema change or live network call is needed.
+
+## Stage 1b candidate
+
+The asset-management US holding card now opens an optional yen-acquisition
+total dialog. The user's saved value is associated with the code, current
+shares, aggregate USD acquisition unit price and effective tax-free share
+count. This is a manually entered whole-position total, not per-lot history.
+The UI identifies recorded-basis gain and separately displays the FX
+component. Aggregate cost and gain use stored original yen cost when valid;
+missing records use current-rate reference values and are identified as such.
+
+If position identity, quantity or acquisition costs change, the old explicit
+amount is retained with a review-required flag; it is excluded from exact
+gain. The dialog permits deliberate reconfirmation/new entry or removal.
+Additions, uncertain allocation replacement, acquisition CSV imports and
+legacy DVM imports require review; current-price-only imports and ordinary
+quote refresh preserve a matching record. A same-basis non-mutating manual
+edit does not clear the record. A changed position cannot resurrect the old
+amount by editing back to the same numbers.
+
+Local encrypted holdings and their automatic snapshot carry one optional
+object. DVM stock exports carry an additive object with the amount and
+position fingerprint; a legacy backup missing that field reads without
+inventing any basis. New DVM restores compare against the imported position;
+ambiguous duplicate records are not combined into an exact cost. CSV broker
+export/import retains its existing contract and does not carry this
+Diview-specific yen basis; use DVM or the device snapshot for portability.
+No original transaction ledger exists and none is reconstructed. The
+remaining monetary totals are USD acquisition cost and explicitly entered
+yen amount, not an automatic historical exchange-rate source.
+
+A DVM whose explicit yen value disagrees with an existing entry is refused before changing the portfolio. The user can review/remove the existing entry and intentionally retry. A legacy file still preserves the historical amount for review, never treats missing fields as zero.

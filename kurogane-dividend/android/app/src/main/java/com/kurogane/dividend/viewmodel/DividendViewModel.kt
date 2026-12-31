@@ -55,6 +55,8 @@ import com.kurogane.dividend.data.PortfolioImporter
 import com.kurogane.dividend.data.runCatchingCancellable
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.PortfolioMath
+import com.kurogane.dividend.model.AcquisitionJpyBasis
+import com.kurogane.dividend.model.reconcileAcquisitionJpyBasis
 import com.kurogane.dividend.model.PortfolioMath.refreshPayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -2598,9 +2600,23 @@ class DividendViewModel @JvmOverloads constructor(
             if (holding.id != existing.id) holding else {
                 holding.copy(shares = shares, acqPrice = acqPrice, price = currentPrice ?: holding.price,
                     taxFreeShares = free
-                ).refreshPayout()
+                ).reconcileAcquisitionJpyBasis().refreshPayout()
             }
         })
+        return true
+    }
+
+    /** Local-only edit: compare acquisition identity and prior record, not transient quotes. */
+    fun updateAcquisitionJpyBasis(expected: Holding, totalJpy: Double?): Boolean {
+        if (!restoration.isCompleted || holdingsLoadFailed) return false
+        val current = _holdings.value.singleOrNull { it.id == expected.id } ?: return false
+        if (current.code != expected.code || current.category != expected.category ||
+            current.currency != expected.currency || current.shares != expected.shares ||
+            current.acqPrice != expected.acqPrice || current.effectiveTaxFreeShares != expected.effectiveTaxFreeShares ||
+            current.acquisitionJpyBasis != expected.acquisitionJpyBasis) return false
+        if (current.category != Category.US || current.currency != "$" || current.shares <= 0) return false
+        val basis = if (totalJpy == null) null else AcquisitionJpyBasis.record(current, totalJpy) ?: return false
+        updatePortfolio(_holdings.value.map { if (it.id == current.id) it.copy(acquisitionJpyBasis = basis) else it })
         return true
     }
 

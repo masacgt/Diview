@@ -74,6 +74,30 @@ class PendingDeviceOperationsTest {
         return model
     }
 
+    @Test fun usHoldingAcquisitionYenEntryPersistsAndQuantityEditRequiresReview() {
+        val store = LocalImportStore(app)
+        val template = requireNotNull(store.loadHoldings()).first()
+        val us = template.copy(id = "synthetic-us", code = "TESTUS", name = "FX Fixture",
+            category = com.kurogane.dividend.model.Category.US, currency = "$",
+            shares = 10, acqPrice = 100.0, price = 100.0, taxFreeShares = 0)
+        store.saveHoldings(listOf(us))
+        val vm = model()
+        compose.setContent { KuroganeDividendTheme { AssetManagementScreen(vm) } }
+        val edit = hasTestTag("edit_acquisition_jpy_synthetic-us")
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(edit)
+        compose.onNode(edit).performClick()
+        compose.onNodeWithTag("acquisition_jpy_total").performTextReplacement("100000")
+        compose.onNodeWithTag("acquisition_jpy_save").performClick()
+        compose.waitUntil(10_000) { store.loadHoldings()?.singleOrNull()?.recordedAcquisitionJpy == 100_000.0 }
+        assertEquals(100_000.0, requireNotNull(vm.holdings.value.single().recordedAcquisitionJpy), 0.0)
+        compose.runOnIdle { assertTrue(vm.updateHolding("TESTUS", 8, 100.0, taxFreeShares = 0)) }
+        compose.waitUntil(10_000) {
+            store.loadHoldings()?.singleOrNull()?.acquisitionJpyBasis?.requiresReview == true
+        }
+        assertNull(vm.holdings.value.single().recordedAcquisitionJpy)
+        assertEquals(100_000.0, vm.holdings.value.single().acquisitionJpyBasis!!.totalJpy, 0.0)
+    }
+
     @Test fun manualDividendHistoryEditPersistsAndCancelDoesNotOverwriteIt() {
         val vm = model()
         val year = LocalDate.now(ZoneId.of("Asia/Tokyo")).year - 5

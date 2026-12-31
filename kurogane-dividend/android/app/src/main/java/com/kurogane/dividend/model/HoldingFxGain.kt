@@ -17,19 +17,20 @@ internal object HoldingFxGain {
         val fxComponentJpy: Double?
     )
 
-    const val PORTFOLIO_REFERENCE_NOTE = "米国株の取得額・損益は現在の為替で換算した参考値です（取得時の為替差を含みません）。"
+    const val PORTFOLIO_REFERENCE_NOTE = "取得円額未登録の米国株を含むため合計は参考値です。未登録分は現在の為替換算（為替差を除く）。"
     const val HOLDING_REFERENCE_NOTE = "参考損益（為替差を除く）"
-    const val COST_REFERENCE_NOTE = "米国株の取得額は現在の為替で換算した参考値です。"
+    const val COST_REFERENCE_NOTE = "取得円額未登録の米国株分は現在の為替換算（参考）です。"
 
     fun needsAcquisitionFx(holding: Holding): Boolean =
-        holding.category == Category.US && holding.currency == "$" && holding.shares > 0
+        holding.category == Category.US && holding.currency == "$" && holding.shares > 0 &&
+            holding.recordedAcquisitionJpy == null
 
-    fun summarize(holding: Holding, acquisitionJpyCost: Double? = null): Result? {
+    fun summarize(holding: Holding, acquisitionJpyCost: Double? = holding.recordedAcquisitionJpy): Result? {
         if (!PortfolioMath.hasValidMoneyBasis(holding.category, holding.currency) ||
             !PortfolioMath.validMoney(holding.acqPrice) || holding.shares < 0) return null
         val valuation = holding.valuationJpy?.value ?: return null
-        val referenceCost = holding.costJpy?.value ?: return null
-        val isUs = needsAcquisitionFx(holding)
+        val referenceCost = holding.referenceCostJpy?.value ?: return null
+        val isUs = holding.category == Category.US && holding.currency == "$" && holding.shares > 0
         if (acquisitionJpyCost != null &&
             (!isUs || !acquisitionJpyCost.isFinite() || acquisitionJpyCost < 0.0)) return null
         val basis = when {

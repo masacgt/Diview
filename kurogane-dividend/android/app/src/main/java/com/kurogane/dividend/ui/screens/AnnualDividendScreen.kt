@@ -341,7 +341,7 @@ fun AnnualDividendScreen(
                                 Spacer(modifier = Modifier.height(1.dp))
                                 Row(verticalAlignment = Alignment.Bottom) {
                                     Text(
-                                        text = if (isPrivacyActive) "•••" else if (hasMissingDividend) "未取得" else String.format(Locale.JAPAN, "%.2f", yieldOnCost),
+                                        text = if (isPrivacyActive) "•••" else if (hasMissingDividend || (totalCost <= 0.0 && holdings.any { it.recordedAcquisitionJpy != null })) "未取得" else String.format(Locale.JAPAN, "%.2f", yieldOnCost),
                                         fontSize = AppTextSize.metric,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = PrimaryEmerald,
@@ -361,7 +361,7 @@ fun AnnualDividendScreen(
                                     softWrap = false
                                 )
                                 if (holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
-                                    Text("米国株分は現在の為替で取得額を換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                    Text("取得円額未登録の米国株分は現在の為替換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                                 }
                             }
 

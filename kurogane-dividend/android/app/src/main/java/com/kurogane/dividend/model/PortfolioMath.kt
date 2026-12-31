@@ -122,7 +122,7 @@ object PortfolioMath {
             shares = total.toInt(), acqPrice = average, taxFreeShares = free.toInt(),
             accountType = accounts.singleOrNull() ?: "複数口座",
             yoc = yieldPercent(holding.dps, average)
-        ).refreshPayout()
+        ).reconcileAcquisitionJpyBasis(forceReview = allocations.any { it.shares > 0 }).refreshPayout()
     }
 
     fun Holding.refreshPayout(): Holding {

@@ -13,6 +13,7 @@ import android.util.Base64
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.PortfolioMath
+import com.kurogane.dividend.model.reconcileAcquisitionJpyBasis
 import com.kurogane.dividend.model.ShareholderBenefit
 import com.kurogane.dividend.model.StockClimate
 import com.kurogane.dividend.model.WatchlistStock
@@ -432,6 +433,7 @@ class LocalImportStore internal constructor(
         put("dailyChange", dailyChange); put("isPositive", isPositive)
         put("isNoDividendConfirmed", isNoDividendConfirmed)
         taxFreeShares?.let { put("taxFreeShares", it) }
+        acquisitionJpyBasis?.let { put(AcquisitionJpyBasisCodec.KEY, AcquisitionJpyBasisCodec.encode(it)) }
     }
     private fun JSONObject.toHolding() = Holding(
         id = optString("id"), code = optString("code"), name = optString("name"), sector = optString("sector"), market = optString("market"),
@@ -441,8 +443,9 @@ class LocalImportStore internal constructor(
         dividendMonths = optJSONArray("dividendMonths")?.let { a -> (0 until a.length()).map { a.optInt(it) } } ?: emptyList(),
         dividendType = optString("dividendType"), accountType = optString("accountType"), dailyChange = optString("dailyChange"), isPositive = optBoolean("isPositive"),
         taxFreeShares = if (has("taxFreeShares")) getInt("taxFreeShares") else null,
-        isNoDividendConfirmed = optBoolean("isNoDividendConfirmed", false)
-    ).also {
+        isNoDividendConfirmed = optBoolean("isNoDividendConfirmed", false),
+        acquisitionJpyBasis = AcquisitionJpyBasisCodec.decode(this)
+    ).reconcileAcquisitionJpyBasis().also {
         require(PortfolioMath.validCode(it.code) && it.name.isNotBlank() && it.shares >= 0 &&
             listOf(it.price, it.acqPrice, it.dps).all(PortfolioMath::validMoney) &&
             PortfolioMath.hasValidMoneyBasis(it.category, it.currency) &&
