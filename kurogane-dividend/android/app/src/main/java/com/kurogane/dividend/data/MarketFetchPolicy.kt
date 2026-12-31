@@ -26,7 +26,8 @@ internal object MarketFetchPolicy {
         failed: Boolean,
         retryAfterAtMillis: Long = 0L
     ): Boolean =
-        if (failed) now >= attemptedAt && now - attemptedAt >= maxOf(
+        if (PriceRefreshPolicy.isFutureJapanDate(now, attemptedDate)) false
+        else if (failed) now >= attemptedAt && now - attemptedAt >= maxOf(
             FAILURE_RETRY_MILLIS,
             (retryAfterAtMillis - attemptedAt).coerceAtLeast(0L)
         )

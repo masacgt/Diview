@@ -1239,6 +1239,7 @@ object PriceRefreshPolicy {
         val nowInJapan = java.time.Instant.ofEpochMilli(nowEpochMillis).atZone(japanZone)
         val todayInJapan = nowInJapan.toLocalDate().toString()
         if (lastFetchJapanDate == todayInJapan) return false
+        if (isFutureJapanDate(nowEpochMillis, lastFetchJapanDate)) return false
         if (lastFetchEpochMillis > 0L) {
             return nowEpochMillis >= lastFetchEpochMillis &&
                 nowEpochMillis - lastFetchEpochMillis >= MINIMUM_INTERVAL_MILLIS
@@ -1253,4 +1254,8 @@ object PriceRefreshPolicy {
 
     fun japanDate(epochMillis: Long): String =
         java.time.Instant.ofEpochMilli(epochMillis).atZone(japanZone).toLocalDate().toString()
+
+    internal fun isFutureJapanDate(epochMillis: Long, cachedDate: String?): Boolean =
+        runCatching { LocalDate.parse(cachedDate) }.getOrNull()?.isAfter(
+            java.time.Instant.ofEpochMilli(epochMillis).atZone(japanZone).toLocalDate()) == true
 }

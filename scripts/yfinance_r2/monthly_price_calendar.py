@@ -8,20 +8,16 @@ from datetime import date
 from functools import lru_cache
 from typing import Any
 
+from exchange_session_calendar import calendar_for_dates
+
 
 @lru_cache(maxsize=128)
 def last_xtks_session_of_month(year: int, month: int) -> date:
-    import exchange_calendars as xcals
     import pandas as pd
 
     start = pd.Timestamp(date(year, month, 1))
     end = pd.Timestamp(date(year, month, monthrange(year, month)[1]))
-    calendar = xcals.get_calendar("XTKS")
-    if start < calendar.first_session or end > calendar.last_session:
-        # The library's default range rolls with the host clock. Explicit bounds
-        # permit deterministic future-year tests without changing that clock.
-        calendar = xcals.get_calendar("XTKS", start=date(year - 1, 12, 1).isoformat(),
-                                      end=date(year + 1, 1, 31).isoformat())
+    calendar = calendar_for_dates("XTKS", start.date(), end.date())
     sessions = calendar.sessions_in_range(start, end)
     if len(sessions) == 0:
         raise RuntimeError(f"XTKS calendar has no sessions for {year}-{month:02d}")
