@@ -1,10 +1,10 @@
 package com.kurogane.dividend.notifications
 
+import com.kurogane.dividend.time.JapanMarketDate
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.Month
 import java.time.LocalTime
-import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.TemporalAdjusters
 import kotlin.math.floor
@@ -12,7 +12,7 @@ import kotlin.math.floor
 /** Offline approximation of TSE cash-market sessions from Japanese public holidays. */
 object TseTradingCalendar {
     const val MAX_QUOTE_AGE_SESSIONS = 3
-    private val japanZone = ZoneId.of("Asia/Tokyo")
+    private val japanZone = JapanMarketDate.zone
     private val dailyCloseAvailableAfter = LocalTime.of(16, 0)
 
     /** Selects the most recent completed TSE cash-market session for a daily quote request. */

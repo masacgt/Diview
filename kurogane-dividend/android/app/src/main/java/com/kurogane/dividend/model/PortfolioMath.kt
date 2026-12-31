@@ -1,5 +1,6 @@
 package com.kurogane.dividend.model
 
+import com.kurogane.dividend.time.JapanMarketDate
 import java.util.Locale
 import kotlin.math.round
 
@@ -127,7 +128,7 @@ object PortfolioMath {
     fun Holding.refreshPayout(): Holding {
         val months = dividendMonths.filter { it in 1..12 }.distinct()
         val payout = shares * dps / priceUnit / months.size.coerceAtLeast(1)
-        val currentMonth = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).monthValue
+        val currentMonth = JapanMarketDate.today().monthValue
         val nextMonth = months.firstOrNull { it >= currentMonth } ?: months.firstOrNull()
         val amount = "$currency${java.text.NumberFormat.getNumberInstance(Locale.JAPAN).format(payout)}"
         return copy(

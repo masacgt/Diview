@@ -1,5 +1,6 @@
 package com.kurogane.dividend.data
 
+import com.kurogane.dividend.time.JapanMarketDate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -47,7 +48,7 @@ data class ExchangeRate(val usdJpy: Double, val date: String) {
             val rate = json.getDouble("rate")
             require(rate.isFinite() && rate in 1.0..1000.0)
             val date = java.time.LocalDate.parse(json.getString("date"))
-            require(!date.isAfter(java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))))
+            require(!date.isAfter(JapanMarketDate.today()))
             return ExchangeRate(rate, date.toString())
         }
     }

@@ -1,8 +1,7 @@
 package com.kurogane.dividend.data
 
-import java.time.Instant
+import com.kurogane.dividend.time.JapanMarketDate
 import java.time.LocalTime
-import java.time.ZoneId
 
 /** Foreground checks are event-driven; do not turn the failure cooldown into a polling timer. */
 internal class ForegroundPriceRefreshPolicy {
@@ -35,11 +34,11 @@ internal class ForegroundPriceRefreshPolicy {
     companion object {
         const val PROBE_INTERVAL_MILLIS = 15 * 60 * 1000L
         private const val DAILY_INTERVAL_MILLIS = 12 * 60 * 60 * 1000L
-        private val JST = ZoneId.of("Asia/Tokyo")
+        private val JST = JapanMarketDate.zone
 
         /** Midnight, or one additional wake once yesterday's successful cache ages to 12h. */
         fun nextCheckAt(now: Long, attemptedAt: Long, attemptedDate: String?, status: String?): Long {
-            val today = Instant.ofEpochMilli(now).atZone(JST).toLocalDate()
+            val today = JapanMarketDate.fromEpochMillis(now)
             val midnight = today.plusDays(1).atStartOfDay(JST).toInstant().toEpochMilli()
             if (MarketFetchPolicy.isUnsuccessfulStatus(status)) return midnight
             if (attemptedDate == today.toString()) return midnight

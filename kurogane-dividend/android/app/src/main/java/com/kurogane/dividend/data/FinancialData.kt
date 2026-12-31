@@ -1,5 +1,6 @@
 package com.kurogane.dividend.data
 
+import com.kurogane.dividend.time.JapanMarketDate
 import com.kurogane.dividend.model.StockFinancialProfile
 import com.kurogane.dividend.model.StockAnalysisContext
 import org.json.JSONObject
@@ -174,7 +175,7 @@ data class FinancialData(
                         row.optString("evidence") == "issuer_reported_actual" && row.number("annual_dps") == 0.0)
                 }.groupBy({ it.first }, { it.second }).filterValues { entries -> entries.all { it } }.keys
             } else emptySet()
-            val today = LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
+            val today = JapanMarketDate.today()
             val noDividendFiscalYears = annualRows.mapNotNull { it.periodEnd() }
                 .groupBy { it.year }.filter { (year, periods) ->
                     periods.isNotEmpty() && periods.all { it.isBefore(today) && it in confirmedZeroPeriods } &&

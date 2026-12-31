@@ -1,5 +1,6 @@
 package com.kurogane.dividend.model
 
+import com.kurogane.dividend.time.JapanMarketDate
 import com.kurogane.dividend.data.JPXTickSizeMaster
 import java.math.RoundingMode
 import java.text.NumberFormat
@@ -27,7 +28,7 @@ fun formatStockPriceDisplay(
     value: Double,
     code: String,
     locale: Locale = Locale.JAPAN,
-    date: LocalDate = LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
+    date: LocalDate = JapanMarketDate.today()
 ): String = formatFinancialAmountDisplay(
     value = value,
     locale = locale,
@@ -38,7 +39,7 @@ fun formatStockPriceDisplay(
     value: Long,
     code: String,
     locale: Locale = Locale.JAPAN,
-    date: LocalDate = LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
+    date: LocalDate = JapanMarketDate.today()
 ): String = formatStockPriceDisplay(value.toDouble(), code, locale, date)
 
 fun formatFinancialAmountDisplay(
