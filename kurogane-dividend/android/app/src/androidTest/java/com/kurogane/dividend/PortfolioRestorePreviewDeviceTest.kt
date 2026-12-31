@@ -66,6 +66,13 @@ class PortfolioRestorePreviewDeviceTest {
         assertTrue(recovery.isFile)
         assertFalse(recovery.readText().contains("トヨタ"))
         assertFalse(recovery.readText().contains("holdings"))
+        // VM restoration deliberately saves holdings/watchlist again with fresh AES-GCM nonces.
+        val reopened = model()
+        assertTrue(reopened.hasPreRestoreRecovery())
+        assertTrue(reopened.recoverPreviousDvmRestore())
+        assertEquals(100, store.loadHoldings()!!.single { it.code == code }.shares)
+        assertEquals(initial.getValue(code).id, store.loadHoldings()!!.single { it.code == code }.id)
+        assertEquals(listOf(manual), store.loadDividendHistoryOverrides().getValue(code))
     }
 
     @Test fun stalePreviewDoesNotOverwriteAnInterveningEdit() = runBlocking {
@@ -88,7 +95,11 @@ class PortfolioRestorePreviewDeviceTest {
         assertTrue(store.retryPendingAutoBackup())
         assertEquals(137, store.loadHoldings()!!.single { it.code == code }.shares)
         assertNotNull(store.readBackup(DvmBackupKind.STOCKS))
-        assertTrue(store.recoverPreRestorePortfolio())
+        // Recreate the encrypted store and simulate an unchanged startup save with fresh nonce and derived metrics.
+        val reopened = LocalImportStore(app)
+        reopened.saveHoldings(reopened.loadHoldings()!!.map { it.copy(nextPayoutTiming = "derived", yieldRate = 0.0) })
+        reopened.saveWatchlist(reopened.loadWatchlist()!!.map { it.copy(payoutTiming = "derived") })
+        assertTrue(reopened.recoverPreRestorePortfolio())
         assertTrue(store.retryPendingAutoBackup())
         assertEquals(before.holdings, store.loadHoldings())
         assertEquals(before.watchlist, store.loadWatchlist())

@@ -28,16 +28,29 @@ class PortfolioRestorePreview internal constructor(
     internal val before: RestorePortfolioState, internal val next: RestorePortfolioState,
     internal val backups: List<DvmBackupPreview>, internal val token: Map<String, String?>,
     val fxReviewRequired: Int = 0
-)
+) {
+    @Volatile private var discarded = false
+    @Synchronized fun discardSensitivePayloads() {
+        discarded = true
+        backups.forEach { it.payload.fill(0) }
+    }
+    internal fun isActive(): Boolean = !discarded
+    @Synchronized internal fun copyPayloadsForApply(): List<DvmBackupPreview> {
+        if (discarded) throw StaleRestorePreviewException()
+        return backups.map { it.copy(payload = it.payload.copyOf()) }
+    }
+}
 
 internal class PortfolioImportCoordinator(private val localImportStore: LocalImportStore) {
     fun preview(backups: List<DvmBackupPreview>, source: RestoreSource, state: RestorePortfolioState,
                 token: Map<String, String?>): PortfolioRestorePreview =
         planRestore(backups, source, state, token)
 
-    fun prepare(preview: PortfolioRestorePreview) = localImportStore.preparePortfolioRestore(
-        preview.token, preview.before, preview.next, preview.backups
-    )
+    fun prepare(preview: PortfolioRestorePreview, persistedNext: RestorePortfolioState): com.kurogane.dividend.data.PreparedPortfolioRestore {
+        val backups = preview.copyPayloadsForApply()
+        return try { localImportStore.preparePortfolioRestore(preview.token, preview.before, persistedNext, backups) }
+        finally { backups.forEach { it.payload.fill(0) } }
+    }
 }
 
 /** Pure matching/merge, no persistence. Conflicting FX basis blocks the entire application. */
@@ -75,19 +88,29 @@ internal fun planRestore(backups: List<DvmBackupPreview>, source: RestoreSource,
     val incomingHistory = linkedMapOf<Pair<String, Int>, DividendHistoryOverride>().apply {
         extras.forEach { extra -> extra.dividendHistoryOverrides.forEach { (code, rows) -> rows.forEach { put(code to it.year, it) } } }
     }
+    val priorHistory = state.history.flatMap { (code, rows) -> rows.map { (code to it.year) to it } }.toMap()
+    // Only fields explicitly present in the backup overwrite. The ordinary manual editor's reset semantics remain unchanged.
+    val mergedIncomingHistory = incomingHistory.mapValues { (key, incoming) ->
+        val old = priorHistory[key]
+        if (old == null) incoming else incoming.copy(
+            stockPrice = if (incoming.hasStockPriceOverride) incoming.stockPrice else old.stockPrice,
+            annualDividend = if (incoming.hasAnnualDividendOverride) incoming.annualDividend else old.annualDividend,
+            hasStockPriceOverride = incoming.hasStockPriceOverride || old.hasStockPriceOverride,
+            hasAnnualDividendOverride = incoming.hasAnnualDividendOverride || old.hasAnnualDividendOverride
+        )
+    }
     val nextHistory = state.history.toMutableMap().apply {
-        incomingHistory.entries.groupBy { it.key.first }.forEach { (code, rows) ->
+        mergedIncomingHistory.entries.groupBy { it.key.first }.forEach { (code, rows) ->
             val incoming = rows.map { it.value }
             put(code, mergeDividendHistoryOverrides(get(code).orEmpty(), incoming.map { it.year }.toSet(), incoming))
         }
     }
-    val priorHistory = state.history.flatMap { (code, rows) -> rows.map { (code to it.year) to it } }.toMap()
     val incomingExcluded = extras.flatMap { it.yieldExcludedCodes }.toSet()
     val next = RestorePortfolioState(nextHoldings, nextWatchlist, state.benefits + incomingBenefits,
         state.excludedCodes + incomingExcluded, state.climates + incomingClimates, nextHistory)
     return PortfolioRestorePreview(source, countRestore(priorByCode, replacement), countRestore(priorWatchlist, incomingWatchlist),
         countRestore(state.benefits, incomingBenefits), countRestore(state.climates, incomingClimates),
-        countRestore(priorHistory, incomingHistory), countRestore(state.excludedCodes.associateWith { true }, incomingExcluded.associateWith { true }),
+        countRestore(priorHistory, mergedIncomingHistory), countRestore(state.excludedCodes.associateWith { true }, incomingExcluded.associateWith { true }),
         fxConflicts, copiedBackups.size, state, next, copiedBackups, token,
         replacement.values.count { it.acquisitionJpyBasis?.requiresReview == true })
 }

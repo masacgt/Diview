@@ -1487,15 +1487,27 @@ class DividendViewModel @JvmOverloads constructor(
         yieldExcludedSaveJob?.join()
         val newlyHeld = saveMutex.withLock {
             dividendHistoryOverrideSaveMutex.withLock {
-                if (holdingsLoadFailed || watchlistLoadFailed || restoreState() != preview.before) throw StaleRestorePreviewException()
-                val prepared = try { withContext(Dispatchers.IO) { portfolioImport.prepare(preview) } }
+                if (!preview.isActive() || holdingsLoadFailed || watchlistLoadFailed || restoreState() != preview.before) throw StaleRestorePreviewException()
+                // The old import path persisted runtime-normalized holdings. Preserve those identity/price semantics
+                // so the recovery fingerprint survives an unchanged ViewModel restart.
+                val prices = marketQuoteCache.readCachedPrices()
+                val dividends = marketQuoteCache.readCachedDividendsPerShare()
+                val noDividend = marketQuoteCache.readCachedNoDividendCodes()
+                val dividendStatus = marketQuoteCache.readCachedDividendStatusCodes()
+                val yields = marketQuoteCache.readCachedYieldRates()
+                val yahooYields = marketQuoteCache.readCachedYfinanceYieldRates()
+                val persistedNext = preview.next.copy(
+                    holdings = preview.next.holdings.map { runtimeHolding(it, prices, dividends, noDividend, dividendStatus, yields, yahooYields) },
+                    watchlist = preview.next.watchlist.map { it.copy(name = japaneseDisplayName(it.code, it.name), price = prices[it.code.uppercase(java.util.Locale.ROOT)] ?: it.price) }
+                )
+                val prepared = try { withContext(Dispatchers.IO) { portfolioImport.prepare(preview, persistedNext) } }
                     catch (_: RestoreStorageChangedException) { throw StaleRestorePreviewException() }
                 // The final check and primary commit/publish run without a suspension on Main. Encryption
                 // and merge preparation are off Main; the single small-in-normal-use atomic write is explicit.
-                if (restoreState() != preview.before || !localImportStore.commitPortfolioRestore(prepared)) throw StaleRestorePreviewException()
+                if (!preview.isActive() || restoreState() != preview.before || !localImportStore.commitPortfolioRestore(prepared)) throw StaleRestorePreviewException()
                 val previousCodes = preview.before.holdings.filter { it.shares > 0 }.map { normalizedSecurityCode(it.code) }.toSet()
-                publishRestoredState(preview.next)
-                preview.next.holdings.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previousCodes }
+                publishRestoredState(persistedNext)
+                persistedNext.holdings.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previousCodes }
             }
         }
         // Derived portable backup failures stay pending; the confirmed primary transaction remains committed.
@@ -1551,8 +1563,8 @@ class DividendViewModel @JvmOverloads constructor(
     )
 
     private fun RestorePortfolioState.sameEditableFields(other: RestorePortfolioState): Boolean {
-        fun holdingFields(h: Holding) = listOf(h.id, h.code, h.shares, h.acqPrice, h.accountType, h.taxFreeShares, h.acquisitionJpyBasis)
-        fun watchFields(w: WatchlistStock) = listOf(w.code, w.targetYield, w.alertEnabled, w.defaultShares)
+        fun holdingFields(h: Holding) = listOf(h.id, h.code, h.name, h.market, h.category, h.currency, h.price, h.shares, h.acqPrice, h.dividendType, h.accountType, h.taxFreeShares, h.acquisitionJpyBasis)
+        fun watchFields(w: WatchlistStock) = listOf(w.code, w.name, w.market, w.category, w.currency, w.price, w.targetYield, w.alertEnabled, w.defaultShares, w.desc, w.badge)
         return holdings.map(::holdingFields) == other.holdings.map(::holdingFields) &&
             watchlist.map(::watchFields) == other.watchlist.map(::watchFields) && benefits == other.benefits &&
             excludedCodes == other.excludedCodes && climates == other.climates && history == other.history

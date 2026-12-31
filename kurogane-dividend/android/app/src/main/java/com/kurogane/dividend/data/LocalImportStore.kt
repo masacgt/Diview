@@ -380,14 +380,33 @@ class LocalImportStore internal constructor(
         require(prior.values.sumOf { it?.length?.toLong() ?: 0L } <= 64L * 1024 * 1024) { "復元前のデータが大きすぎるため安全に保存できません" }
         val checkpoint = JSONObject().put("version", 1)
             .put("prior", JSONObject().apply { prior.forEach { (k,v) -> put(k, v ?: JSONObject.NULL) } })
-            .put("before", JSONObject().apply { expected.forEach { (k,v) -> put(k, v?.let(::restoreDigest) ?: JSONObject.NULL) } })
-            .put("after", JSONObject().apply { replacement.forEach { (k,v) -> put(k, restoreDigest(v)) } })
+            .put("before", JSONObject().apply { expected.forEach { (k,v) -> put(k, v?.let { restoreDigest(k, it) } ?: JSONObject.NULL) } })
+            .put("after", JSONObject().apply { replacement.forEach { (k,v) -> put(k, restoreDigest(k, v)) } })
         PreparedPortfolioRestore(expected, replacement, seal(checkpoint.toString().toByteArray(Charsets.UTF_8)))
     }
 
-    private fun restoreDigest(value: String): String = Base64.encodeToString(
-        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP
-    )
+    /** Recovery compares durable editable fields, not randomly re-encrypted ciphertext or market-derived payout metrics.
+     * Prices/names are retained in the fingerprint conservatively, because legacy imports also allow supplying them.
+     * Ordinary preview/apply still use exact ciphertext CAS. */
+    private fun restoreDigest(key: String, value: String): String {
+        val clear = unseal(value)
+        val fields = when (key) {
+            "holdings" -> listOf("id", "code", "name", "market", "category", "currency", "price", "shares", "acqPrice", "dividendType", "accountType", "taxFreeShares", AcquisitionJpyBasisCodec.KEY)
+            "watchlist" -> listOf("code", "name", "market", "category", "currency", "price", "targetYield", "alertEnabled", "defaultShares", "desc", "badge")
+            else -> emptyList()
+        }
+        val normalized = if (fields.isEmpty()) clear else try {
+            val rows = JSONArray(clear.toString(Charsets.UTF_8))
+            JSONArray().apply {
+                for (i in 0 until rows.length()) {
+                    val row = rows.getJSONObject(i)
+                    put(JSONObject().apply { fields.forEach { field -> put(field, row.opt(field) ?: JSONObject.NULL) } })
+                }
+            }.toString().toByteArray(Charsets.UTF_8)
+        } finally { clear.fill(0) }
+        return try { Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(normalized), Base64.NO_WRAP) }
+            finally { normalized.fill(0) }
+    }
 
     /** Save an independent authenticated recovery checkpoint before one primary prefs commit. */
     internal fun commitPortfolioRestore(prepared: PreparedPortfolioRestore): Boolean = synchronized(STORE_LOCK) {
@@ -433,8 +452,8 @@ class LocalImportStore internal constructor(
         val current = portfolioRestoreToken()
         require(prior.keys().asSequence().all { it in current })
         if (current.filterKeys(prior::has).any { (key,value) ->
-                val digest = value?.let(::restoreDigest)
-                digest != before.raw(key) && digest != after.raw(key) && value != prior.raw(key)
+                val digest = value?.let { restoreDigest(key, it) }
+                digest != before.raw(key) && digest != after.raw(key) && digest != prior.raw(key)?.let { restoreDigest(key, it) }
             }) return@synchronized false
         // Authenticate all prior values before writing. Never delete unlisted keys.
         prior.keys().asSequence().forEach { key -> prior.raw(key)?.let { unseal(it).fill(0) } }

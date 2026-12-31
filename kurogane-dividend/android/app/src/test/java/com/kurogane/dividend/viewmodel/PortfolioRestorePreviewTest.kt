@@ -50,6 +50,37 @@ class PortfolioRestorePreviewTest {
         assertEquals(setOf("1306", "9432"), result.next.excludedCodes)
     }
 
+    @Test fun sameYearMissingManualFieldsAreKeptAndExplicitFieldsReplace() {
+        val old = DividendHistoryOverride(2025, 1000.0, 50.0, true, true)
+        val before = state(history = mapOf("7203" to listOf(old)))
+        for (incoming in listOf(
+            DividendHistoryOverride(2025, null, 60.0, false, true),
+            DividendHistoryOverride(2025, 1100.0, null, true, false),
+            DividendHistoryOverride(2025, 1200.0, 70.0, true, true)
+        )) {
+            val extras = DvmPortableExtras(dividendHistoryOverrides = mapOf("7203" to listOf(incoming)))
+            val result = planRestore(listOf(DvmBackupPreview(DvmBackupKind.DIVIEW_EXTRAS, 1, emptyList(), byteArrayOf(1), extras)), source, before)
+            val row = result.next.history.getValue("7203").single()
+            assertEquals(if (incoming.hasStockPriceOverride) incoming.stockPrice else old.stockPrice, row.stockPrice)
+            assertEquals(if (incoming.hasAnnualDividendOverride) incoming.annualDividend else old.annualDividend, row.annualDividend)
+            assertTrue(row.hasStockPriceOverride && row.hasAnnualDividendOverride)
+            assertEquals(RestoreCounts(replaced = 1), result.history)
+        }
+    }
+
+    @Test fun discardedPreviewWipesOnlyItsOwnCopyAndCannotSupplyDataToApply() {
+        val original = preview(listOf(stock("7203", 100.0)))
+        val result = planRestore(listOf(original), source, state())
+        val applyCopy = result.copyPayloadsForApply()
+        result.discardSensitivePayloads()
+        assertFalse(result.isActive())
+        assertEquals(0, result.backups.single().payload[0].toInt())
+        assertEquals(1, original.payload[0].toInt())
+        assertEquals(1, applyCopy.single().payload[0].toInt())
+        applyCopy.forEach { it.payload.fill(0) }
+        assertThrows(StaleRestorePreviewException::class.java) { result.copyPayloadsForApply() }
+    }
+
     @Test fun fxConflictIsReportedAndPriorBasisIsNotOverwritten() {
         val initial = holding().copy(code = "TEST", name = "test-TEST", category = Category.US, currency = "$", shares = 10, acqPrice = 1000.0, taxFreeShares = 0)
         val old = initial.copy(acquisitionJpyBasis = AcquisitionJpyBasis.record(initial, 100_000.0))
