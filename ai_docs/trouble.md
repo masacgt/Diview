@@ -238,3 +238,7 @@ Daily `d1AnalyticsAdaptiveGroups` may omit reads that are already visible in min
 ## 2026-12-31 配当履歴の単位と株数基準
 本番27b5b540は暦年配当の単位と発行体識別子が欠落。bc99dacfはcalendar_year_distribution_per_shareにjpy_per_share、issuer_dividendsにedinet_codeを追加。Androidは起動時の株価更新済み判定と独立に契約8へ更新する。決算日当日の会社予想を有効とし、国内株の公表年額を参考値で置換しない。8095の権利日計はグラフのみに使用。
 8303は未調整の暦年値×現在株数で過去240億円になった。FinancialDataはunverified_incomplete_corporate_action_historyの暦年値を集計に渡さず、詳細には発行体の公表値を残す。分割前の開示は https://corp.sbishinseibank.co.jp/ja/news/news/auto_20260513528625/pdfFile.pdf を参照。
+
+## 2027-01-01 Yahoo same-session recovery repeated unchanged generation
+
+Natural runs #500 and #507 both reported 4,430 successes, 157 confirmed unavailable, 29 completed-security missing-current errors and zero Yahoo calls, then published the 2026-12-30 generation and exited unsuccessfully. Local source review showed that a completed/exhausted checkpoint with no publishable profile/current price escaped into the generic operational exception handler and reopened the retry flag. The candidate distinguishes this typed missing-record case from transport failures, requires proven remaining attempts, and can retain a verified unchanged generation rather than bump the financial revision and publish again. The per-code cause (missing profile/current vs invalid close) was not verified from live storage. The offline recovery fixture asserts one schedule-only PUT, holiday skip, no writes on an identical explicit repeat, and recovery on the next trading session. This is a local candidate, not confirmation of a production fix.
