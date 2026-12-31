@@ -182,10 +182,10 @@ fun AddHoldingSheet(
     LaunchedEffect(prefilledCode, existingHolding?.id) {
         val holding = existingHolding ?: return@LaunchedEffect
         val quantities = holding.accountQuantityPrefill()
-        nisaShares = quantities.growth.toString()
-        tsumitateShares = quantities.accumulation.toString()
-        tokuteiShares = quantities.designated.toString()
-        generalShares = quantities.general.toString()
+        nisaShares = if (quantities.requiresExplicitQuantity) "" else quantities.growth.toString()
+        tsumitateShares = if (quantities.requiresExplicitQuantity) "0" else quantities.accumulation.toString()
+        tokuteiShares = if (quantities.requiresExplicitQuantity) "" else quantities.designated.toString()
+        generalShares = if (quantities.requiresExplicitQuantity) "0" else quantities.general.toString()
         confirmedAccountQuantities = null
         val acquisitionPrice = formatAcquisitionPriceInput(holding.acqPrice)
         nisaPrice = acquisitionPrice
@@ -597,7 +597,9 @@ fun AddHoldingSheet(
                     )
                     if (quantityPrefill?.requiresConfirmation == true) {
                         Text(
-                            stringResource(R.string.add_holding_text_26),
+                            if (quantityPrefill?.requiresExplicitQuantity == true)
+                                "保存済みの非課税・課税の内訳が不明です。両方の保有数量を入力してください。"
+                            else stringResource(R.string.add_holding_text_26),
                             color = OnSurfaceVariant,
                             fontSize = AppTextSize.dense
                         )

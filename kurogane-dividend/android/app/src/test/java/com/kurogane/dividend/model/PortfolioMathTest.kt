@@ -79,6 +79,18 @@ class PortfolioMathTest {
         assertNull(mixed.copy(accountType = "NISA", taxFreeShares = 0).taxFreeSharesAfterQuantityEdit(250, null))
     }
 
+    @Test fun unknownLegacySplitCannotBeInferredFromAnAccountLabelOrClampedCount() {
+        val missing = holding().copy(accountType = "複数口座", shares = 200, taxFreeShares = null)
+        val invalid = missing.copy(taxFreeShares = 201)
+        for (legacy in listOf(missing, invalid)) {
+            assertTrue(legacy.accountQuantityPrefill().requiresExplicitQuantity)
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(200, null))
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(100, null))
+            assertEquals(100, legacy.taxFreeSharesAfterQuantityEdit(100, 100))
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(100, 101))
+        }
+    }
+
     @Test fun singleAccountQuantityEditPreservesTaxClassAndLegacyDefaults() {
         val taxable = holding().copy(accountType = "特定口座", taxFreeShares = null)
         val free = taxable.copy(accountType = "NISA")

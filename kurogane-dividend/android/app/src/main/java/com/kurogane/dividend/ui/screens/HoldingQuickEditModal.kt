@@ -46,9 +46,10 @@ fun HoldingQuickEditModal(
     onDismiss: () -> Unit
 ) {
     var quickEditShares by remember(holding.id) { mutableStateOf(holding.shares.toString()) }
-    val needsAccountQuantities = holding.accountQuantityPrefill().requiresConfirmation
-    var taxFreeInput by remember(holding.id) { mutableStateOf(holding.effectiveTaxFreeShares.toString()) }
-    var taxableInput by remember(holding.id) { mutableStateOf((holding.shares - holding.effectiveTaxFreeShares).toString()) }
+    val accountPrefill = holding.accountQuantityPrefill()
+    val needsAccountQuantities = accountPrefill.requiresConfirmation
+    var taxFreeInput by remember(holding.id) { mutableStateOf(if (accountPrefill.requiresExplicitQuantity) "" else holding.effectiveTaxFreeShares.toString()) }
+    var taxableInput by remember(holding.id) { mutableStateOf(if (accountPrefill.requiresExplicitQuantity) "" else (holding.shares - holding.effectiveTaxFreeShares).toString()) }
     var saveFailed by remember(holding.id) { mutableStateOf(false) }
     var quickEditAcqPrice by remember(holding.id) { mutableStateOf(holding.acqPrice.toString().removeSuffix(".0")) }
     var quickEditMarketPrice by remember(holding.id) { mutableDoubleStateOf(holding.price) }
