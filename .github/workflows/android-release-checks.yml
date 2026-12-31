@@ -35,6 +35,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          # The build job populates the dependency cache before either emulator job.
+          # Use the same project-only key in all three jobs; do not cache/upload APKs.
+          cache: gradle
+          cache-dependency-path: |
+            kurogane-dividend/android/build.gradle.kts
+            kurogane-dividend/android/settings.gradle.kts
+            kurogane-dividend/android/gradle.properties
+            kurogane-dividend/android/app/build.gradle.kts
+            kurogane-dividend/android/gradle/libs.versions.toml
+            kurogane-dividend/android/gradle/wrapper/gradle-wrapper.properties
       - name: Set up Android command line tools under JDK 17
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
@@ -79,6 +89,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          # The build job populates the dependency cache before either emulator job.
+          # Use the same project-only key in all three jobs; do not cache/upload APKs.
+          cache: gradle
+          cache-dependency-path: |
+            kurogane-dividend/android/build.gradle.kts
+            kurogane-dividend/android/settings.gradle.kts
+            kurogane-dividend/android/gradle.properties
+            kurogane-dividend/android/app/build.gradle.kts
+            kurogane-dividend/android/gradle/libs.versions.toml
+            kurogane-dividend/android/gradle/wrapper/gradle-wrapper.properties
       - name: Set up Android command line tools under JDK 17
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
