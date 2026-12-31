@@ -11,9 +11,11 @@ object DividendHistory {
             var covered = 0
             var amount = 0.0
             domestic.forEach { holding ->
-                val dividend = data[holding.code]?.dividends?.firstOrNull { it.year == year } ?: return@forEach
+                val financial = data[holding.code] ?: return@forEach
+                val dps = financial.dividends.firstOrNull { it.year == year }?.dps
+                    ?: financial.fiscalHistoryReferences[year] ?: return@forEach
                 covered++
-                amount += holding.copy(dps = dividend.dps).getEffectiveAnnualDividend(taxMode)
+                amount += holding.copy(dps = dps).getEffectiveAnnualDividend(taxMode)
             }
             PortfolioDividendYear(year, amount.takeIf { covered > 0 }, covered, domestic.size)
         }

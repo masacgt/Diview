@@ -1,3 +1,4 @@
+import { annualOnly, applyDividendPolicy } from './dividend-policy.mjs';
 import { readFeedback, saveFeedback } from './feedback.mjs';
 import { safelyDeliverFeedbackEmail, retryFeedbackEmails } from './feedback-email.mjs';
 import financialUnitContract from './financial_unit_contract.json' with { type: 'json' };
@@ -449,13 +450,13 @@ function selectedIrbankDividend(item) {
     : null;
   const yieldSource = yieldRate !== null ? String(item?.yield?.source || 'IRBANK screening dividendYield') : null;
   const yieldAttribution = item?.yield?.attribution || null;
-  const forecast = item?.forecast;
+  const forecast = annualOnly(item?.forecast);
   const forecastDps = finiteNumber(forecast?.annual_dps_current_share_basis);
   const forecastPeriodEnd = String(forecast?.period_end || '');
   const firstPeriodEnd = String(forecast?.first_period_end || '');
   const reitTwoPeriodForecast = forecast?.amount_basis === 'reit_two_period_forecast_including_excess_distributions';
   if (forecast?.status === 'available' && forecastDps !== null && forecastDps >= 0
-    && /^\d{4}-\d{2}-\d{2}$/.test(forecastPeriodEnd) && forecastPeriodEnd > tokyoDate(Date.now() / 1000)
+    && /^\d{4}-\d{2}-\d{2}$/.test(forecastPeriodEnd) && forecastPeriodEnd >= tokyoDate(Date.now() / 1000)
     && (!reitTwoPeriodForecast || (/^\d{4}-\d{2}-\d{2}$/.test(firstPeriodEnd)
       && firstPeriodEnd > tokyoDate(Date.now() / 1000) && firstPeriodEnd < forecastPeriodEnd))) {
     return {
@@ -1554,7 +1555,7 @@ async function readV2FinancialPayload(env, code) {
   const rawPayoutRatio = finiteNumber(current?.statistics?.payoutRatio);
   const rawPayoutUnit = yfinanceStatisticsFieldUnit(current, 'payoutRatio');
   const payoutRatio = ratioAsPercent(rawPayoutRatio, rawPayoutUnit);
-  return {
+  const payload = {
     financial_contract_version: 7,
     security: {
       code: yfinanceV2Code(code),
@@ -1608,6 +1609,12 @@ async function readV2FinancialPayload(env, code) {
     } : null,
     sources: { market: 'Yahoo Finance via yfinance' },
   };
+  const asOf = tokyoDate(Date.now() / 1000);
+  const actionDoc = shareActions;
+  const splits = await listV2Documents(env, base + "/splits/");
+  const rawBasis = actionDoc?.events?.length ? await readV2Json(env, base + "/dividend_basis/current.json") : null;
+  return applyDividendPolicy(payload, actionDoc, splits.flatMap(d => d.records || []), rawBasis, asOf);
+
 }
 
 async function readV2FinancialRevision(env) {

@@ -19,9 +19,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,38 +29,29 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.layout.onGloballyPositioned
 import com.kurogane.dividend.R
 import com.kurogane.dividend.ui.components.StatusMessage
-import com.kurogane.dividend.ui.components.DiviewSnackbarHost
 import com.kurogane.dividend.ui.components.DiviewSnackbarTone
 import com.kurogane.dividend.ui.components.showDiviewSnackbar
 import com.kurogane.dividend.ui.networkErrorMessage
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kurogane.dividend.ui.theme.*
 import com.kurogane.dividend.model.Holding
-import com.kurogane.dividend.model.StockAnalysisNarrative
 import com.kurogane.dividend.model.StockAnalysisNarrativeGenerator
 import com.kurogane.dividend.model.JreitDetailAnalysis
 import com.kurogane.dividend.model.isJreitProduct
@@ -151,20 +139,6 @@ private fun DividendChartSkeletonFooter() {
     }
 }
 
-private data class DividendHistoryEditValue(
-    val year: Int,
-    val stockPrice: Double?,
-    val annualDividend: Double?
-)
-
-private data class DividendHistoryEditDraft(
-    val year: Int,
-    val stockPriceInput: String,
-    val annualDividendInput: String,
-    val defaultStockPrice: Double?,
-    val defaultAnnualDividend: Double?
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StockDetailScreen(
@@ -246,8 +220,10 @@ fun StockDetailScreen(
             resolvedSecurity?.hasDividendStatus == true -> resolvedSecurity?.isNoDividendConfirmed == true
             else -> holding.isNoDividendConfirmed
         }
-        val currentDps = resolvedSecurity?.annualDividendPerShare
+        val currentDps = com.kurogane.dividend.model.AnnualDividendResolver.publishedAnnual(financialData[holding.code])
+            ?: resolvedSecurity?.annualDividendPerShare
         val dps = when {
+            currentDps != null && currentDps > 0 -> currentDps
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
@@ -276,10 +252,11 @@ fun StockDetailScreen(
         val holdingProduct = normalizeJapaneseSecurityCode(holding.code)
         val holdingIsJreit = isJreitProduct(holding.category, securityCategories[holdingProduct],
             JpxFundMarketMaster.market(context, holdingProduct))
-        val forecast = remember(holding.code, holdingIsJreit, noDividendConfirmed, dividendEventRevision, financialData[holding.code]) {
+        val forecast = remember(holding.code, holdingIsJreit, noDividendConfirmed, currentDps, dividendEventRevision, financialData[holding.code]) {
             com.kurogane.dividend.model.AnnualDividendResolver.forecast(
                 holding.category, financialData[holding.code], viewModel.dividendEventsFor(holding.code),
-                viewModel.upcomingDividendEventFor(holding.code), isJreit = holdingIsJreit && !noDividendConfirmed
+                viewModel.upcomingDividendEventFor(holding.code), isJreit = holdingIsJreit && !noDividendConfirmed,
+                hasPublishedDividend = noDividendConfirmed || dps > 0.0
             )
         }
         com.kurogane.dividend.model.AnnualDividendResolver.applyForecast(resolved, forecast)
@@ -312,13 +289,6 @@ fun StockDetailScreen(
         !isJreit && fundMarket != "infrastructure" &&
         ((Tse33IndustryMaster.defaultClimate(currentHolding.sector) == null && productCategory == null) ||
             (productCategory == "013" && fundMarket == null))
-    val uriHandler = LocalUriHandler.current
-    val researchSecurityCode = currentHolding.code.trim().uppercase(Locale.ROOT).removeSuffix(".T")
-    val yahooFinanceCode = if (currentHolding.code.trim().endsWith(".T", ignoreCase = true)) {
-        currentHolding.code.trim()
-    } else {
-        "$researchSecurityCode.T"
-    }
 
     var showDeleteHoldingConfirmation by remember(currentHolding.id) { mutableStateOf(false) }
     val isOwnedHolding = holdings.any { it.id == currentHolding.id }
@@ -341,14 +311,12 @@ fun StockDetailScreen(
     var selectedStatusTab by rememberSaveable(stockCode) { mutableStateOf("health") }
     var simAddedSharesInput by rememberSaveable(stockCode) { mutableStateOf("100") }
     var showBuyUpSimulator by rememberSaveable(stockCode) { mutableStateOf(false) }
-    val simAddedShares = simAddedSharesInput.toIntOrNull() ?: 0
     val notificationSettings by viewModel.notificationSettings.collectAsStateWithLifecycle()
     val notificationAccess = com.kurogane.dividend.ui.components.rememberNotificationAccess {
         viewModel.setNotificationEnabled(com.kurogane.dividend.notifications.NotificationKind.DIVIDEND, true)
     }
     val isAlertOn = notificationSettings.dividendEnabled
 
-    val baseShares = currentHolding.shares
     val currentPrice = currentHolding.price
     val dps = currentHolding.dps
     val financial = financialData[currentHolding.code]
@@ -401,7 +369,9 @@ fun StockDetailScreen(
     val futureEventYear = com.kurogane.dividend.model.AnnualDividendResolver.futureEventChartYear(
         chartUpcomingDividend, currentCalendarDate, fiscalMonth, useFiscalChart
     )
-    val chartForecastYear = futureEventYear ?: currentCalendarYear
+    val chartForecastYear = financial?.forecastFiscalYear?.takeIf {
+        useFiscalChart && !isJreit && financial.forecastAnnualDividend != null && it >= currentCalendarYear
+    } ?: futureEventYear ?: currentCalendarYear
     val dividendHistoryYears = (chartForecastYear - 7..chartForecastYear).toList()
     val currentYearForecastDps = com.kurogane.dividend.model.AnnualDividendResolver.eventForecast(
         chartDividendEvents, chartUpcomingDividend, currentCalendarDate
@@ -422,8 +392,15 @@ fun StockDetailScreen(
             }
         }.getOrDefault(emptyMap())
     }
+    // Keep observed amounts separate from issuer results and from editable values.
+    val observedFiscalTotals = dividendHistoryYears.mapNotNull { year ->
+        if (!useFiscalChart || isJreit || sourceDividendsByYear.containsKey(year)) return@mapNotNull null
+        com.kurogane.dividend.model.AnnualDividendResolver.completedFiscalEventReference(
+            financial, year, chartDividendEvents, currentCalendarDate
+        )?.let { year to it }
+    }.toMap()
     val defaultDividendPeriods = dividendHistoryYears.map { year ->
-        val forecast = if (year == futureEventYear && !sourceDividendsByYear.containsKey(year)) {
+        val forecast = if (year == chartForecastYear && !sourceDividendsByYear.containsKey(year)) {
             val sameCalendarYear = financial?.issuerIsInvestmentFund != true ||
                 financial?.forecastFirstPeriodEnd?.year == financial?.forecastPeriodEnd?.year
             val issuerForecast = if (sameCalendarYear && !useJreitCalendarHistory)
@@ -432,7 +409,7 @@ fun StockDetailScreen(
             issuerForecast ?: (if (isJreit && !currentHolding.isNoDividendConfirmed)
                 com.kurogane.dividend.model.AnnualDividendResolver.jreitAnnualChartReference(financial, currentCalendarDate)
                 else null) ?: (if (useFiscalChart && !isJreit && !currentHolding.isNoDividendConfirmed)
-                com.kurogane.dividend.model.AnnualDividendResolver.equityAnnualChartReference(financial, year, chartUpcomingDividend, currentCalendarDate)
+                financial?.annualReference?.takeIf { year > (financial.referenceFiscalYear ?: 0) }
                 else null) ?: currentYearForecastDps.takeIf {
                     !useFiscalChart &&
                     (currentHolding.category == com.kurogane.dividend.model.Category.US || financial?.issuerIsKnownEquity == true) && year == currentCalendarYear
@@ -440,9 +417,8 @@ fun StockDetailScreen(
         } else null
         val isForecast = forecast != null
         val confirmedNoDividend = 0.0.takeIf {
-            year == chartForecastYear && useFiscalChart && financial?.issuerIsKnownEquity == true &&
-                financial.yahooDividendCurrentStatus == "no_dividend" && currentHolding.isNoDividendConfirmed &&
-                financial.forecastFiscalYear == year && financial.forecastAnnualDividend == null
+            year == currentCalendarYear && useFiscalChart && !isJreit &&
+                currentHolding.isNoDividendConfirmed && financial?.forecastAnnualDividend?.let { it > 0.0 } != true
         }
         val completedJreitEvents = if (useJreitCalendarHistory)
             com.kurogane.dividend.model.AnnualDividendResolver.jreitCompletedCalendarEvents(year, chartDividendEvents, chartUpcomingDividend, currentCalendarDate)
@@ -616,7 +592,8 @@ fun StockDetailScreen(
     val liveYoc = if (currentHolding.acqPrice > 0) (dps / currentHolding.acqPrice) * 100.0 else liveYield
     val topCardForecastDps = com.kurogane.dividend.model.AnnualDividendResolver.forecast(
         currentHolding.category, financial, chartDividendEvents, chartUpcomingDividend, currentCalendarDate,
-        isJreit = isJreit && !currentHolding.isNoDividendConfirmed
+        isJreit = isJreit && !currentHolding.isNoDividendConfirmed,
+        hasPublishedDividend = !currentDpsUnavailable
     )
     val topCardDps = topCardForecastDps ?: dps
     val topCardDpsUnavailable = currentDpsUnavailable && topCardForecastDps == null
@@ -768,13 +745,6 @@ fun StockDetailScreen(
             )
         }
     }
-    val totalSimShares = baseShares.toLong() + simAddedShares
-    val simPurchaseAmount = simAddedShares * currentHolding.price / currentHolding.priceUnit
-    val newTotalAnnualDiv = currentHolding.getEffectiveDividendForShares(totalSimShares, taxRateMode).toLong()
-    val displayNewTotalAnnualDiv = currentHolding.getEffectiveDividendForShares(totalSimShares, taxRateMode)
-    val newMonthlyDiv = newTotalAnnualDiv / 12
-    val displayNewMonthlyDiv = displayNewTotalAnnualDiv / 12.0
-    val multiplier = if (baseShares > 0) String.format(java.util.Locale.JAPAN, "%.1f", totalSimShares.toFloat() / baseShares) else "1.0"
 
     val cutImpact = (currentHolding.getEffectiveAnnualDividend(taxRateMode) / 2).toLong()
     val displayCutImpact = currentHolding.getEffectiveAnnualDividend(taxRateMode) / 2.0
@@ -804,7 +774,6 @@ fun StockDetailScreen(
         else -> "適正範囲"
     }
     val cutImpactRatio = if (totalPortfolioDiv > 0) currentStockAnnualDiv / 2.0 / totalPortfolioDiv * 100.0 else 0.0
-    val currencyFormat = NumberFormat.getNumberInstance(Locale.JAPAN)
     val detailListState = rememberLazyListState()
     val riskPositionItems = buildList {
         if (!portfolioDividendUnavailable && totalPortfolioDiv > 0) {
@@ -934,303 +903,26 @@ fun StockDetailScreen(
             }
             // 1. Hero Stock Header Card
             item {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = SurfaceContainerLow),
-                    border = BorderStroke(1.dp, BorderColor)
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        currentHolding.name,
-                                        style = MaterialTheme.typography.titleLarge.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            color = OnSurface
-                                        )
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(4.dp),
-                                        color = SurfaceContainerHigh
-                                    ) {
-                                        Text(
-                                            currentHolding.code,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            color = OnSurfaceVariant,
-                                            fontSize = AppTextSize.dense,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Surface(
-                                        shape = RoundedCornerShape(4.dp),
-                                        color = BackgroundDark,
-                                        border = BorderStroke(1.dp, BorderColor)
-                                    ) {
-                                        Text(
-                                            currentHolding.market,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            color = OnSurfaceVariant,
-                                            fontSize = AppTextSize.dense
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (isOwnedHolding) {
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = PrimaryEmerald.copy(alpha = 0.15f),
-                                                border = BorderStroke(0.5.dp, PrimaryEmerald.copy(alpha = 0.3f))
-                                            ) {
-                                                Text(
-                                                    currentHolding.accountType,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                    color = PrimaryEmerald,
-                                                    fontSize = AppTextSize.dense,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        } else {
-                                            Surface(
-                                                modifier = Modifier.clip(CircleShape).clickable {
-                                                    onOpenAddHolding(currentHolding.code)
-                                                },
-                                                shape = CircleShape,
-                                                color = PrimaryEmerald.copy(alpha = 0.15f),
-                                                border = BorderStroke(0.5.dp, PrimaryEmerald.copy(alpha = 0.3f))
-                                            ) {
-                                                Text(
-                                                    stringResource(R.string.stock_detail_add_holding_badge),
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                                    color = PrimaryEmerald,
-                                                    fontSize = AppTextSize.dense,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                    fiscalMonth?.let { month ->
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Surface(shape = RoundedCornerShape(4.dp), color = BackgroundDark, border = BorderStroke(1.dp, BorderColor)) {
-                                            Text("${month}月決算", modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                        }
-                                    }
-                                }
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    if (isBookmarked) viewModel.removeWatchlistStock(currentHolding.code)
-                                    else viewModel.addHoldingToWatchlist(currentHolding)
-                                    showWatchlistSnackbar(if (isBookmarked) "Watchlistから解除しました" else "Watchlistに登録しました")
-                                },
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isBookmarked) PrimaryEmerald.copy(alpha = 0.2f) else SurfaceContainer)
-                                    .border(
-                                        1.dp,
-                                        if (isBookmarked) PrimaryEmerald else BorderColor,
-                                        RoundedCornerShape(12.dp)
-                                    )
-                            ) {
-                                Icon(
-                                    if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                                    contentDescription = if (isBookmarked) "ウォッチリスト登録済み" else "ウォッチリストに登録",
-                                    tint = if (isBookmarked) PrimaryEmerald else OnSurfaceVariant
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Price & Daily Change
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Bottom
-                        ) {
-                            Column {
-                                Text(
-                                    stringResource(R.string.stock_detail_text_3),
-                                    color = OnSurfaceVariant,
-                                    fontSize = AppTextSize.dense,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    if (currentHolding.price <= 0.0) "未取得" else stringResource(R.string.add_holding_1_s_2_s_2 , currentHolding.currency, com.kurogane.dividend.model.formatStockPriceDisplay(currentHolding.price, currentHolding.code)),
-                                    fontSize = AppTextSize.largeMetric,
-                                    fontWeight = FontWeight.Black,
-                                    color = OnSurface,
-                                    fontFamily = AppNumericFontFamily
-                                )
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (currentHolding.isPositive) StatusSuccess.copy(alpha = 0.14f) else ErrorRed.copy(alpha = 0.14f),
-                                border = BorderStroke(0.5.dp, if (currentHolding.isPositive) StatusSuccess.copy(alpha = 0.45f) else ErrorRed.copy(alpha = 0.45f))
-                            ) {
-                                Text(
-                                    currentHolding.dailyChange,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    color = if (currentHolding.isPositive) StatusSuccess else ErrorRed,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = AppTextSize.dense
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Sub KPI Grid (3 columns)
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = SurfaceContainer,
-                                border = BorderStroke(0.5.dp, BorderBlue),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    Text(
-                                        when {
-                                            currentHolding.category == com.kurogane.dividend.model.Category.FUND -> stringResource(R.string.stock_detail_label)
-                                            topCardForecastDps != null -> stringResource(R.string.stock_detail_label_forecast_dps)
-                                            else -> stringResource(R.string.stock_detail_label_2)
-                                        },
-                                        color = OnSurfaceVariant,
-                                        fontSize = AppTextSize.dense
-                                    )
-                                    Text(
-                                        if (topCardDpsUnavailable) "未取得" else stringResource(
-                                            R.string.add_holding_1_s_2_s_2,
-                                            currentHolding.currency,
-                                            com.kurogane.dividend.model.formatFinancialAmountDisplay(topCardDps)
-                                        ),
-                                        fontWeight = FontWeight.Bold,
-                                        color = OnSurface,
-                                        fontSize = AppTextSize.caption,
-                                        fontFamily = AppNumericFontFamily
-                                    )
-                                    Text(stringResource(R.string.annual_dividend_text_44), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = SurfaceContainer,
-                                border = BorderStroke(0.5.dp, BorderBlue),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    Text(
-                                        if (topCardForecastDps != null) stringResource(R.string.stock_detail_label_forecast_yield)
-                                        else stringResource(R.string.stock_detail_text_4),
-                                        color = OnSurfaceVariant,
-                                        fontSize = AppTextSize.dense
-                                    )
-                                    Text(
-                                        if (topCardYieldUnavailable) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(topCardYield, topCardNoDividendConfirmed),
-                                        fontWeight = FontWeight.Bold,
-                                        color = PrimaryEmerald,
-                                        fontSize = AppTextSize.caption,
-                                        fontFamily = AppNumericFontFamily
-                                    )
-                                    Text(stringResource(R.string.stock_detail_text_5), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = SurfaceContainer,
-                                border = BorderStroke(0.5.dp, BorderBlue),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    Text(
-                                        if (topCardForecastDps != null) stringResource(R.string.stock_detail_label_forecast_yoc)
-                                        else stringResource(R.string.stock_detail_text_6),
-                                        color = OnSurfaceVariant,
-                                        fontSize = AppTextSize.dense
-                                    )
-                                    Text(
-                                        if (currentHolding.acqPrice <= 0.0) "保有情報なし" else if (topCardDpsUnavailable) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(topCardYoc, topCardNoDividendConfirmed),
-                                        fontWeight = FontWeight.Bold,
-                                        color = PrimaryEmerald,
-                                        fontSize = AppTextSize.caption,
-                                        fontFamily = AppNumericFontFamily
-                                    )
-                                    Text(stringResource(R.string.stock_detail_text_7, currentHolding.currency, com.kurogane.dividend.model.formatStockPriceDisplay(currentHolding.acqPrice, currentHolding.code)), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                }
-                            }
-                        }
-
-                        if (currentHolding.category == com.kurogane.dividend.model.Category.JAPAN) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(1.dp)
-                                    .background(BorderColor)
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    modifier = Modifier.weight(1.5f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        Icons.Default.Search,
-                                        contentDescription = null,
-                                        tint = PrimaryEmerald,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        "外部リサーチ:",
-                                        modifier = Modifier.weight(1f),
-                                        color = OnSurfaceVariant,
-                                        fontSize = AppTextSize.dense * 0.8f,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                                    )
-                                }
-                                ExternalResearchLink(
-                                    label = "Y! ファイナンス",
-                                    indicatorColor = ErrorRed,
-                                    modifier = Modifier.weight(2f)
-                                ) {
-                                    uriHandler.openUri("https://finance.yahoo.co.jp/quote/$yahooFinanceCode")
-                                }
-                                ExternalResearchLink(
-                                    label = "IR BANK",
-                                    indicatorColor = PrimaryEmerald,
-                                    modifier = Modifier.weight(1.3f)
-                                ) {
-                                    uriHandler.openUri("https://irbank.net/$researchSecurityCode")
-                                }
-                            }
-                        }
+                StockDetailHeader(
+                    currentHolding = currentHolding,
+                    isOwnedHolding = isOwnedHolding,
+                    isBookmarked = isBookmarked,
+                    fiscalMonth = fiscalMonth,
+                    hasAnnualReference = financial?.annualReference != null,
+                    topCardForecastDps = topCardForecastDps,
+                    topCardDps = topCardDps,
+                    topCardDpsUnavailable = topCardDpsUnavailable,
+                    topCardNoDividendConfirmed = topCardNoDividendConfirmed,
+                    topCardYield = topCardYield,
+                    topCardYieldUnavailable = topCardYieldUnavailable,
+                    topCardYoc = topCardYoc,
+                    onOpenAddHolding = onOpenAddHolding,
+                    onToggleBookmark = {
+                        if (isBookmarked) viewModel.removeWatchlistStock(currentHolding.code)
+                        else viewModel.addHoldingToWatchlist(currentHolding)
+                        showWatchlistSnackbar(if (isBookmarked) "Watchlistから解除しました" else "Watchlistに登録しました")
                     }
-                }
+                )
             }
 
             // 2. 1株配当金の推移 (最大8期) Bar Chart Card
@@ -1284,6 +976,16 @@ fun StockDetailScreen(
                             }
                         }
 
+                        if (financial?.annualReference != null && !isJreit) {
+                            val target = financial.annualTargetMinimum?.let {
+                                "　年間目標 " + com.kurogane.dividend.model.formatFinancialAmountDisplay(it) + "円以上"
+                            }.orEmpty()
+                            Text("年間予想未確認　${financial.referenceFiscalYear}期実績を参考表示$target",
+                                color = OnSurfaceVariant, fontSize = AppTextSize.dense)
+                        }
+                        if (financial?.adjustedYears?.isNotEmpty() == true) {
+                            Text("分割・併合を反映した現在の1株あたりの金額です。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
+                        }
                         if (dividendShareBasisUnverified) {
                             Text(
                                 "株式分割・併合履歴が不完全なため、過去の1株配当額の基準は未確認です。",
@@ -1311,15 +1013,23 @@ fun StockDetailScreen(
                                 verticalAlignment = Alignment.Bottom
                             ) {
                                 val history = dividendPeriods
-                                val maxDps = history.maxOfOrNull { it.annualDividend ?: 0.0 }?.takeIf { it > 0 } ?: 1.0
+                                val maxDps = history.maxOfOrNull { it.annualDividend ?: observedFiscalTotals[it.year] ?: 0.0 }?.takeIf { it > 0 } ?: 1.0
                                 val prefix = currentHolding.currency
                                 val bars = history.map { point ->
-                                    val dps = point.annualDividend
-                                    val dpsText = dps?.let { com.kurogane.dividend.model.formatFinancialAmountDisplay(it) } ?: "未取得"
+                                    val dps = point.annualDividend ?: observedFiscalTotals[point.year]
+                                    val dpsText = dps?.let {
+                                        if (point.year in financial?.adjustedYears.orEmpty())
+                                            java.text.DecimalFormat("#,##0.##", java.text.DecimalFormatSymbols.getInstance(Locale.JAPAN)).format(it)
+                                        else com.kurogane.dividend.model.formatFinancialAmountDisplay(it)
+                                    } ?: "未取得"
                                     val fiscalPeriodLabel = if (isJreit || useFiscalChart || financial?.issuerDividends.orEmpty().isNotEmpty()) "${point.year}期" else "${point.year}年"
                                     Triple(
                                         fiscalPeriodLabel,
-                                        stringResource(R.string.add_holding_1_s_2_s_2, prefix, dpsText),
+                                        when {
+                                            dps == null -> "未取得"
+                                            dps == 0.0 && !isJreit -> "無配"
+                                            else -> stringResource(R.string.add_holding_1_s_2_s_2, prefix, dpsText)
+                                        },
                                         ((dps ?: 0.0) / maxDps * 0.95).toFloat()
                                     )
                                 }
@@ -1332,6 +1042,7 @@ fun StockDetailScreen(
                                         label = "Dividend bar height"
                                     )
                                     val isProjected = history[index].isForecast
+                                    val isReference = isProjected && !isJreit && useFiscalChart && financial?.forecastAnnualDividend == null
                                     val isSelected = selectedDividendYear == history[index].year
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1347,9 +1058,9 @@ fun StockDetailScreen(
                                             contentAlignment = Alignment.BottomCenter
                                         ) {
                                             val barHeight = maxHeight * animatedRatio.coerceIn(0f, 0.95f) * 0.52f
-                                            if (history[index].isForecast) {
+                                            if (isProjected || (history[index].annualDividend == null && history[index].year in observedFiscalTotals)) {
                                                 Text(
-                                                    "予想",
+                                                    if (isReference) "参考" else if (isProjected) "予想" else "権利日計",
                                                     modifier = Modifier
                                                         .align(Alignment.BottomCenter)
                                                         .offset(y = -(barHeight + 30.dp))
@@ -1406,19 +1117,30 @@ fun StockDetailScreen(
                                 ?.annualDividend
                             val monthlyAmounts = selectedYearMonthlyDividends.orEmpty()
                                 .joinToString("　") { (month, amount) ->
-                                    "${month}月${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(amount)}/株"
+                                    val kind = when {
+                                        !useFiscalChart || isJreit || fiscalMonth == null -> ""
+                                        month == fiscalMonth -> "期末"
+                                        (month + 5) % 12 + 1 == fiscalMonth -> "中間"
+                                        else -> ""
+                                    }
+                                    "${month}月$kind${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(amount)}/株"
                                 }
-                            val interimAndYearEnd = if (useFiscalChart && !isJreit)
+                            val interimAndYearEnd = if (useFiscalChart && !isJreit && financial?.annualReference == null)
                                 com.kurogane.dividend.model.AnnualDividendResolver.equityInterimAndYearEndReference(
                                     financial, year, selectedForecastDps, chartDividendEvents, chartUpcomingDividend, currentCalendarDate
                                 ) else null
                             val knownDividendMonths = viewModel.cachedDividendMonthsFor(currentHolding.category, currentHolding.code)
                                 ?: currentHolding.dividendMonths
                             val selectedYearAmount = when {
+                                selectedForecastDps != null && financial?.annualReference != null ->
+                                    "年間予想未確認・直近実績 " + currentHolding.currency +
+                                        com.kurogane.dividend.model.formatFinancialAmountDisplay(selectedForecastDps) + "/株（参考）"
+                                !isJreit && monthlyAmounts.isBlank() && dividendPeriods.any { it.year == year && it.annualDividend == 0.0 } -> "無配"
                                 interimAndYearEnd != null -> "中間配当 ${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(interimAndYearEnd.first)}　期末配当予想 ${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(interimAndYearEnd.second)}"
                                 useJreitCalendarHistory && monthlyAmounts.isNotBlank() -> monthlyAmounts
                                 selectedForecastDps != null ->
-                                    "予想${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(selectedForecastDps)}/株"
+                                    (if (!isJreit && useFiscalChart && financial?.forecastAnnualDividend == null) "参考" else "予想") +
+                                        "${currentHolding.currency}${com.kurogane.dividend.model.formatFinancialAmountDisplay(selectedForecastDps)}/株"
                                 monthlyAmounts.isNotBlank() -> monthlyAmounts
                                 dividendEventsLoading -> "配当イベント取得中"
                                 chartDividendEvents.isEmpty() && knownDividendMonths.isNotEmpty() ->
@@ -1446,8 +1168,8 @@ fun StockDetailScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1.35f),
                                     textAlign = TextAlign.End,
-                                    maxLines = if (interimAndYearEnd != null) 2 else 1,
-                                    softWrap = interimAndYearEnd != null,
+                                    maxLines = 3,
+                                    softWrap = true,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
@@ -3375,266 +3097,15 @@ fun StockDetailScreen(
     }
 
     if (showBuyUpSimulator) {
-        ModalBottomSheet(
-            onDismissRequest = { showBuyUpSimulator = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = SurfaceContainerLow,
-            contentColor = OnSurface
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-            ) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = SurfaceContainerLow),
-                    border = BorderStroke(1.5.dp, PrimaryEmerald.copy(alpha = 0.35f))
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Calculate, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(20.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.stock_detail_text_12), fontWeight = FontWeight.Bold, color = OnSurface, fontSize = AppTextSize.body)
-                            }
-                            Surface(
-                                shape = CircleShape,
-                                color = PrimaryEmerald.copy(alpha = 0.15f),
-                                border = BorderStroke(0.5.dp, PrimaryEmerald.copy(alpha = 0.3f))
-                            ) {
-                                Text(
-                                    stringResource(R.string.stock_detail_text_13 , simAddedShares, totalSimShares),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    color = PrimaryEmerald,
-                                    fontSize = AppTextSize.dense,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        // Comparison Impact Card
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = SurfaceContainer,
-                            border = BorderStroke(1.dp, PrimaryEmerald.copy(alpha = 0.3f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                AdaptiveRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(stringResource(R.string.stock_detail_text_14), color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                                    Surface(shape = CircleShape, color = if (currentDpsUnavailable) SurfaceContainerHigh else PrimaryEmerald) {
-                                        Text(
-                                            if (currentDpsUnavailable) "配当 未取得" else stringResource(R.string.stock_detail_text_15, multiplier),
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            color = if (currentDpsUnavailable) OnSurfaceVariant else OnPrimary,
-                                            fontSize = AppTextSize.dense,
-                                            fontWeight = FontWeight.Black
-                                        )
-                                    }
-                                }
-                                Text(stringResource(R.string.add_holding_1_s_2_s_2 , if (taxRateMode == "net") resources.getString(R.string.stock_detail_label_15) else resources.getString(R.string.stock_detail_label_16), if (currentHolding.currency == "$") if (exchangeRate == null) resources.getString(R.string.stock_detail_label_17) else resources.getString(R.string.stock_detail_label_18, (exchangeRate!!.date).toString()) else ""), color = OnSurfaceVariant, fontSize = AppTextSize.caption)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                AdaptiveRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(shape = RoundedCornerShape(10.dp), color = BackgroundDark, modifier = Modifier.weight(1f)) {
-                                        Column(modifier = Modifier.padding(8.dp)) {
-                                            Text(stringResource(R.string.stock_detail_text_16 , baseShares), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                            Text(
-                                                if (currentDpsUnavailable) "未取得" else stringResource(
-                                                    R.string.add_holding_text_11,
-                                                    com.kurogane.dividend.model.formatFinancialAmountDisplay(currentHolding.getEffectiveAnnualDividend(taxRateMode))
-                                                ),
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (currentDpsUnavailable) OnSurfaceVariant else OnSurface,
-                                                fontSize = AppTextSize.body,
-                                                fontFamily = AppNumericFontFamily
-                                            )
-                                            Text(
-                                                if (currentDpsUnavailable) "配当情報未取得" else stringResource(
-                                                    R.string.stock_detail_text_17,
-                                                    com.kurogane.dividend.model.formatFinancialAmountDisplay(currentHolding.getEffectiveAnnualDividend(taxRateMode) / 12.0)
-                                                ),
-                                                color = OnSurfaceVariant,
-                                                fontSize = AppTextSize.dense
-                                            )
-                                        }
-                                    }
-                                    Surface(shape = RoundedCornerShape(10.dp), color = PrimaryEmerald.copy(alpha = 0.1f), border = BorderStroke(1.dp, PrimaryEmerald.copy(alpha = 0.4f)), modifier = Modifier.weight(1f)) {
-                                        Column(modifier = Modifier.padding(8.dp)) {
-                                            Text(stringResource(R.string.stock_detail_text_18 , totalSimShares), color = PrimaryEmerald, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                                            Text(
-                                                if (currentDpsUnavailable) "未取得" else stringResource(
-                                                    R.string.add_holding_text_11,
-                                                    com.kurogane.dividend.model.formatFinancialAmountDisplay(displayNewTotalAnnualDiv)
-                                                ),
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (currentDpsUnavailable) OnSurfaceVariant else PrimaryEmerald,
-                                                fontSize = AppTextSize.body,
-                                                fontFamily = AppNumericFontFamily
-                                            )
-                                            Text(
-                                                if (currentDpsUnavailable) "配当情報未取得" else stringResource(
-                                                    R.string.stock_detail_text_19,
-                                                    com.kurogane.dividend.model.formatFinancialAmountDisplay(displayNewMonthlyDiv)
-                                                ),
-                                                color = if (currentDpsUnavailable) OnSurfaceVariant else PrimaryEmerald,
-                                                fontSize = AppTextSize.dense,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = BackgroundDark,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            AdaptiveRow(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(stringResource(R.string.stock_detail_text_20), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                Column(horizontalAlignment = Alignment.End) {
-                                    val nativeAmount = if (currentHolding.currency == "$") {
-                                        String.format(Locale.US, "$%,.2f", simPurchaseAmount)
-                                    } else {
-                                        "¥${currencyFormat.format(simPurchaseAmount.toLong())}"
-                                    }
-                                    Text(nativeAmount, color = PrimaryEmerald, fontSize = AppTextSize.body, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily)
-                                    if (currentHolding.currency == "$") {
-                                        val yenAmount = exchangeRate?.usdJpy?.takeIf { it.isFinite() && it > 0.0 }
-                                            ?.let { "約¥${currencyFormat.format((simPurchaseAmount * it).toLong())}" }
-                                        Text(yenAmount ?: resources.getString(R.string.stock_detail_label_19), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        // Stepper row
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = BackgroundDark,
-                                border = BorderStroke(1.dp, BorderColor),
-                                modifier = Modifier.weight(1.5f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    BasicTextField(
-                                        value = simAddedSharesInput,
-                                        onValueChange = { input ->
-                                            simAddedSharesInput = input.filter(Char::isDigit).take(9)
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true,
-                                        textStyle = TextStyle(
-                                            color = OnSurface,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = AppTextSize.body,
-                                            fontFamily = AppNumericFontFamily,
-                                            fontFeatureSettings = LocalTextStyle.current.fontFeatureSettings
-                                        ),
-                                        cursorBrush = SolidColor(PrimaryEmerald),
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                                    )
-                                    Text(stringResource(R.string.asset_management_text_29), color = OnSurfaceVariant, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                            Button(
-                                onClick = { simAddedSharesInput = (simAddedShares - 100).coerceAtLeast(0).toString() },
-                                colors = ButtonDefaults.buttonColors(containerColor = SurfaceContainer),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("-100", color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                            }
-                            Button(
-                                onClick = { simAddedSharesInput = com.kurogane.dividend.model.PortfolioMath.addShares(simAddedShares, 100).toString() },
-                                colors = ButtonDefaults.buttonColors(containerColor = SurfaceContainer),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.weight(1.2f)
-                            ) {
-                                Text("+100", color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                            }
-                            IconButton(
-                                onClick = { simAddedSharesInput = "100" },
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(SurfaceContainer)
-                            ) {
-                                Icon(Icons.Default.Autorenew, contentDescription = stringResource(R.string.stock_detail_a11y), tint = OnSurfaceVariant)
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        // Quick Presets
-                        AdaptiveRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                0 to stringResource(R.string.stock_detail_label_6),
-                                100 to stringResource(R.string.stock_detail_label_7),
-                                500 to stringResource(R.string.stock_detail_label_8),
-                                1000 to stringResource(R.string.stock_detail_label_9)
-                            ).forEach { (count, label) ->
-                                val isSelected = simAddedShares == count
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (isSelected) PrimaryEmerald else SurfaceContainer,
-                                    border = BorderStroke(0.5.dp, if (isSelected) PrimaryEmerald else BorderColor),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { simAddedSharesInput = count.toString() }
-                                ) {
-                                    Text(
-                                        label,
-                                        modifier = Modifier.padding(vertical = 6.dp),
-                                        color = if (isSelected) OnPrimary else OnSurface,
-                                        fontSize = AppTextSize.dense,
-                                        fontWeight = if (isSelected) FontWeight.Black else FontWeight.Medium,
-                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        BuyUpSimulatorSheet(
+            currentHolding = currentHolding,
+            currentDpsUnavailable = currentDpsUnavailable,
+            taxRateMode = taxRateMode,
+            exchangeRate = exchangeRate,
+            simAddedSharesInput = simAddedSharesInput,
+            onSharesChange = { simAddedSharesInput = it },
+            onDismiss = { showBuyUpSimulator = false }
+        )
     }
 
     if (showDividendHistoryEditor) {
@@ -3708,633 +3179,5 @@ fun StockDetailScreen(
             titleContentColor = OnSurface,
             textContentColor = OnSurfaceVariant
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DividendHistoryEditorSheet(
-    currency: String,
-    draftRows: List<DividendHistoryEditDraft>,
-    onDraftRowsChange: (List<DividendHistoryEditDraft>) -> Unit,
-    onReset: () -> Unit,
-    splitHistory: com.kurogane.dividend.data.CloudflareShareSplitHistory?,
-    splitHistoryLoading: Boolean,
-    splitHistoryError: String?,
-    onRetrySplitHistory: () -> Unit,
-    onDismiss: () -> Unit,
-    onSave: (List<DividendHistoryEditValue>) -> Unit
-) {
-    val allInputsValid = draftRows.all { row ->
-        (row.stockPriceInput.isBlank() || row.stockPriceInput.toNullableEditableAmount()?.let { it > 0.0 } == true) &&
-            (row.annualDividendInput.isBlank() || row.annualDividendInput.toNullableEditableAmount() != null)
-    }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        containerColor = SurfaceContainerLow,
-        contentColor = OnSurface,
-        scrimColor = Color.Black.copy(alpha = 0.75f),
-        dragHandle = null
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.92f)
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 14.dp)
-                .padding(bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .padding(top = 4.dp)
-                    .width(44.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(SurfaceContainerHighest)
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceContainer)
-                        .border(1.dp, BorderColor, RoundedCornerShape(10.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Edit, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(19.dp))
-                }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text("配当金の推移を編集", color = OnSurface, fontWeight = FontWeight.Bold, fontSize = AppTextSize.body)
-                    Text("過去8期の株価と年間配当金", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(SurfaceContainer)
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = "閉じる", tint = OnSurfaceVariant, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            HorizontalDivider(color = BorderColor, thickness = 0.5.dp)
-
-            Text(
-                "株価は各年12月の最終営業日終値です。空欄は未入力として扱います。",
-                color = OnSurfaceVariant,
-                fontSize = AppTextSize.dense,
-                lineHeight = 15.sp
-            )
-
-            when {
-                splitHistoryLoading -> Text("分割・併合情報を取得中です。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                splitHistoryError != null -> Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        if (splitHistory?.events?.isNotEmpty() == true) "分割・併合情報を再取得できません。保存済み履歴を表示しています。"
-                        else "分割・併合情報を取得できません。",
-                        color = ErrorRed,
-                        fontSize = AppTextSize.dense,
-                        lineHeight = 15.sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = onRetrySplitHistory, modifier = Modifier.testTag("dividend_history_split_retry"), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                        Text("再試行", color = PrimaryEmerald)
-                    }
-                }
-                splitHistory?.events?.isNotEmpty() == true -> Text(
-                    if (splitHistory?.historyStatus == "failed") "保存済みの分割・併合履歴を表示しています。最新データの取得は失敗しています。"
-                    else "分割・併合イベントは該当する年の行に表示しています。",
-                    color = OnSurfaceVariant,
-                    fontSize = AppTextSize.dense,
-                    lineHeight = 15.sp
-                )
-                splitHistory?.historyStatus == "not_fetched" || splitHistory == null -> Text(
-                    "分割・併合履歴は未取得です。",
-                    color = OnSurfaceVariant,
-                    fontSize = AppTextSize.dense
-                )
-                splitHistory.historyStatus == "failed" -> Text(
-                    "最新の取得に失敗したため、分割・併合の有無を確認できません。",
-                    color = OnSurfaceVariant,
-                    fontSize = AppTextSize.dense,
-                    lineHeight = 15.sp
-                )
-                else -> Text("この期間の分割・併合イベントはありません。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("年度", modifier = Modifier.width(46.dp), color = OnSurfaceVariant, fontSize = AppTextSize.caption)
-                Text("株価（$currency）", modifier = Modifier.weight(1f), color = OnSurfaceVariant, fontSize = AppTextSize.caption, maxLines = 1)
-                Text("年間配当金（1株）", modifier = Modifier.weight(1f), color = OnSurfaceVariant, fontSize = AppTextSize.caption, maxLines = 1)
-            }
-
-            Column(
-                modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                draftRows.forEachIndexed { index, row ->
-                    val yearEvents = splitHistory?.events.orEmpty().filter { it.date.year == row.year }
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "${row.year}年",
-                                modifier = Modifier.width(46.dp),
-                                color = OnSurface,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = AppTextSize.dense,
-                                maxLines = 1
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                DividendHistoryCompactInput(
-                                    value = row.stockPriceInput,
-                                    onValueChange = { value -> onDraftRowsChange(draftRows.toMutableList().also {
-                                        it[index] = row.copy(stockPriceInput = value)
-                                    }) },
-                                    contentDescription = "${row.year}年の株価（$currency）"
-                                )
-                                val edited = isEditableValueModified(row.stockPriceInput, row.defaultStockPrice)
-                                Text(
-                                    if (edited) "ユーザー編集" else "初期値",
-                                    color = if (edited) PrimaryEmerald else OnSurfaceVariant,
-                                    fontSize = AppTextSize.chartLabel,
-                                    lineHeight = 10.sp,
-                                    maxLines = 1
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                DividendHistoryCompactInput(
-                                    value = row.annualDividendInput,
-                                    onValueChange = { value -> onDraftRowsChange(draftRows.toMutableList().also {
-                                        it[index] = row.copy(annualDividendInput = value)
-                                    }) },
-                                    contentDescription = "${row.year}年の年間配当金（1株）"
-                                )
-                                val edited = isEditableValueModified(row.annualDividendInput, row.defaultAnnualDividend)
-                                Text(
-                                    if (edited) "ユーザー編集" else "初期値",
-                                    color = if (edited) PrimaryEmerald else OnSurfaceVariant,
-                                    fontSize = AppTextSize.chartLabel,
-                                    lineHeight = 10.sp,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                        yearEvents.forEach { event ->
-                            Text(
-                                formatShareSplitEvent(event),
-                                modifier = Modifier.padding(start = 52.dp, top = 1.dp, bottom = 2.dp),
-                                color = PrimaryEmerald,
-                                fontSize = AppTextSize.caption,
-                                lineHeight = 12.sp,
-                                maxLines = 1
-                            )
-                        }
-                        HorizontalDivider(color = BorderColor.copy(alpha = 0.55f), thickness = 0.5.dp)
-                    }
-                }
-            }
-
-            if (!allInputsValid) {
-                Text(
-                    "株価は0より大きく、年間配当金は0以上の数値を入力してください。",
-                    color = ErrorRed,
-                    fontSize = AppTextSize.caption,
-                    lineHeight = 13.sp
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                TextButton(onClick = onReset, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                    Text("初期値に戻す", color = PrimaryEmerald, fontSize = AppTextSize.dense)
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                    Text("キャンセル", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                }
-                Button(
-                    enabled = allInputsValid,
-                    onClick = {
-                        onSave(draftRows.map { row ->
-                            DividendHistoryEditValue(
-                                year = row.year,
-                                stockPrice = row.stockPriceInput.toNullableEditableAmount(),
-                                annualDividend = row.annualDividendInput.toNullableEditableAmount()
-                            )
-                        })
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryEmerald, contentColor = OnPrimary),
-                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
-                ) {
-                    Text("保存", fontWeight = FontWeight.Bold, fontSize = AppTextSize.dense)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DividendHistoryCompactInput(
-    value: String,
-    onValueChange: (String) -> Unit,
-    contentDescription: String
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(34.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(SurfaceContainer)
-            .border(1.dp, BorderColor, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            modifier = Modifier.fillMaxWidth().semantics { this.contentDescription = contentDescription },
-            singleLine = true,
-            textStyle = TextStyle(color = OnSurface, fontSize = AppTextSize.caption, fontWeight = FontWeight.SemiBold),
-            cursorBrush = SolidColor(PrimaryEmerald),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            decorationBox = { innerTextField ->
-                if (value.isBlank()) Text("未入力", color = OnSurfaceVariant, fontSize = AppTextSize.dense, maxLines = 1)
-                innerTextField()
-            }
-        )
-    }
-}
-
-private fun formatShareSplitEvent(event: com.kurogane.dividend.data.CloudflareShareSplitEvent): String {
-    val formatter = NumberFormat.getNumberInstance(Locale.JAPAN).apply {
-        maximumFractionDigits = 4
-        minimumFractionDigits = 0
-    }
-    return if (event.ratio > 1.0) {
-        "${event.date} 株式分割（比率 ${formatter.format(event.ratio)}:1）"
-    } else {
-        "${event.date} 株式併合（比率 1:${formatter.format(1.0 / event.ratio)}）"
-    }
-}
-
-private fun isEditableValueModified(input: String, defaultValue: Double?): Boolean {
-    if (input.isBlank()) return defaultValue != null
-    val value = input.toNullableEditableAmount() ?: return true
-    return !sameEditableAmount(value, defaultValue)
-}
-
-private fun Double?.toEditableAmount(): String = this?.takeIf { it.isFinite() }?.let {
-    java.math.BigDecimal.valueOf(it)
-        .setScale(1, java.math.RoundingMode.HALF_UP)
-        .stripTrailingZeros()
-        .toPlainString()
-}.orEmpty()
-
-private fun Double?.toEditableStockPrice(code: String): String = this?.takeIf { it.isFinite() }?.let {
-    com.kurogane.dividend.model.formatStockPriceDisplay(it, code).replace(",", "")
-}.orEmpty()
-
-private fun String.toNullableEditableAmount(): Double? {
-    if (isBlank()) return null
-    return replace(",", "").trim().toDoubleOrNull()?.takeIf {
-        it.isFinite() && it >= 0.0 && com.kurogane.dividend.model.PortfolioMath.validMoney(it)
-    }
-}
-
-private fun sameEditableAmount(left: Double?, right: Double?): Boolean = when {
-    left == null || right == null -> left == right
-    else -> java.math.BigDecimal.valueOf(left).setScale(1, java.math.RoundingMode.HALF_UP)
-        .compareTo(java.math.BigDecimal.valueOf(right).setScale(1, java.math.RoundingMode.HALF_UP)) == 0
-}
-
-private data class StockAnalysisPositionItem(
-    val label: String,
-    val formattedValue: String,
-    val bandLabel: String,
-    val positionLabel: String,
-    val score: Int?,
-    val text: String
-)
-
-private fun com.kurogane.dividend.model.StockAnalysisFinding.toStockAnalysisPositionItem() =
-    StockAnalysisPositionItem(
-        label = label,
-        formattedValue = formattedValue,
-        bandLabel = bandLabel,
-        positionLabel = evaluationPositionLabel ?: position.label,
-        score = score,
-        text = text
-    )
-
-private fun positionWithinBand(value: Double, lower: Double, upper: Double): String {
-    val width = upper - lower
-    if (!width.isFinite() || width <= 0.0) return "中央"
-    val relativePosition = ((value - lower) / width).coerceIn(0.0, 1.0)
-    val labels = listOf(
-        "下端に近い位置", "下端寄り", "下側寄り", "中央より下", "中央付近",
-        "中央より上", "上側寄り", "上端寄り", "上端に近い位置"
-    )
-    val index = (relativePosition * labels.size).toInt().coerceIn(labels.indices)
-    return labels[index]
-}
-
-@Composable
-private fun StockAnalysisPositionRow(item: StockAnalysisPositionItem) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            stringResource(
-                R.string.stock_detail_text_87,
-                item.label,
-                item.formattedValue,
-                item.bandLabel,
-                item.positionLabel
-            ),
-            color = when {
-                item.score == null -> OnSurfaceVariant
-                item.score >= 65 -> PrimaryEmerald
-                else -> AccentAmber
-            },
-            fontSize = AppTextSize.dense,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            item.text,
-            color = OnSurfaceVariant,
-            fontSize = AppTextSize.dense,
-            lineHeight = 15.sp
-        )
-    }
-}
-
-@Composable
-private fun JreitAnalysisCard(
-    title: String,
-    items: List<com.kurogane.dividend.model.JreitMetricExplanation>,
-    categoryUnknown: Boolean
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = BackgroundDark,
-        border = BorderStroke(1.dp, PrimaryEmerald.copy(alpha = 0.3f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(title, color = OnSurface, fontSize = AppTextSize.body, fontWeight = FontWeight.Bold)
-            if (categoryUnknown) {
-                Text("銘柄の種類を取得できないため、評価と解説を保留しています。通信状況を確認して、もう一度銘柄情報を開いてください。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-            } else {
-                Text("J-REITの指標を参考表示します。総合点や評価帯は付けていません。分配性向は取得元の数値で、対象期間や分配金の内訳を確認してください。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                HorizontalDivider(color = BorderColor)
-                items.forEach { item ->
-                    StockAnalysisPositionRow(StockAnalysisPositionItem(
-                        label = item.label, formattedValue = item.value,
-                        bandLabel = if (item.value == "未取得") "データなし" else "参考情報",
-                        positionLabel = "点数対象外", score = null, text = item.text
-                    ))
-                }
-                Text("LTV、稼働率、借入条件や分配金の内訳は最新の開示資料でも確認してください。", color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-            }
-        }
-    }
-}
-
-@Composable
-private fun StockAnalysisNarrativeCard(
-    analysisNarrative: StockAnalysisNarrative
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = BackgroundDark,
-        border = BorderStroke(1.dp, PrimaryEmerald.copy(alpha = 0.3f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            AdaptiveRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.stock_detail_text_79), color = OnSurface, fontSize = AppTextSize.body, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(2.dp))
-                        StockAnalysisInfoPopup(
-                            contentDescription = stringResource(R.string.stock_detail_indicator_evaluation_info_content_description),
-                            title = stringResource(R.string.stock_detail_indicator_evaluation_info_title),
-                            description = stringResource(R.string.stock_detail_indicator_evaluation_info_description)
-                        )
-                    }
-                    Text(stringResource(R.string.stock_detail_text_80), color = OnSurfaceVariant, fontSize = AppTextSize.dense)
-                }
-                if (analysisNarrative.score != null) {
-                    Text(
-                        stringResource(R.string.stock_detail_text_81, analysisNarrative.grade.toString(), analysisNarrative.score),
-                        color = PrimaryEmerald,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = AppTextSize.body
-                    )
-                }
-            }
-            HorizontalDivider(color = BorderColor)
-            analysisNarrative.findings.forEach { finding ->
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        stringResource(R.string.stock_detail_text_87 , finding.label, finding.formattedValue, finding.bandLabel, finding.position.label),
-                        color = if (finding.score >= 65) PrimaryEmerald else AccentAmber,
-                        fontSize = AppTextSize.dense,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(finding.text, color = OnSurfaceVariant, fontSize = AppTextSize.dense, lineHeight = 15.sp)
-                }
-            }
-            Text(
-                stringResource(R.string.stock_detail_text_88),
-                color = OnSurfaceVariant,
-                fontSize = AppTextSize.dense,
-                lineHeight = 14.sp
-            )
-        }
-    }
-}
-
-@Composable
-private fun ExternalResearchLink(
-    label: String,
-    indicatorColor: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(CircleShape)
-            .background(BackgroundDark)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(Modifier.size(7.dp).clip(CircleShape).background(indicatorColor))
-        Spacer(Modifier.width(4.dp))
-        Text(
-            label,
-            modifier = Modifier.weight(1f),
-            color = OnSurface,
-            fontSize = AppTextSize.dense * 0.8f,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-        )
-        Spacer(Modifier.width(4.dp))
-        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = OnSurfaceVariant, modifier = Modifier.size(12.dp))
-    }
-}
-
-@Composable
-private fun StockAnalysisInfoPopup(
-    contentDescription: String,
-    title: String,
-    description: String
-) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.size(28.dp)) {
-            Icon(
-                Icons.Default.Info,
-                contentDescription = contentDescription,
-                tint = OnSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier.widthIn(max = 320.dp),
-            shape = RoundedCornerShape(16.dp),
-            containerColor = CardDark,
-            tonalElevation = 0.dp,
-            shadowElevation = 12.dp
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = CircleShape,
-                        color = PrimaryEmerald.copy(alpha = 0.14f),
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Default.Info, contentDescription = null, tint = NeonGreen, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        title,
-                        color = OnSurface,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = AppTextSize.body
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = BorderBlue, thickness = 0.75.dp)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    description,
-                    color = OnSurfaceVariant,
-                    fontSize = AppTextSize.caption,
-                    lineHeight = 20.sp
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StockDetailMetricTitleWithInfo(
-    title: String,
-    contentDescription: String,
-    description: String,
-    expanded: Boolean,
-    onExpandedChange: (Boolean) -> Unit
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        Text(
-            title,
-            modifier = Modifier.weight(1f, fill = false),
-            color = OnSurfaceVariant,
-            fontSize = AppTextSize.dense,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis
-        )
-        Box {
-            IconButton(onClick = { onExpandedChange(true) }, modifier = Modifier.size(26.dp)) {
-                Icon(
-                    Icons.Default.Info,
-                    contentDescription = contentDescription,
-                    tint = OnSurfaceVariant,
-                    modifier = Modifier.size(17.dp)
-                )
-            }
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { onExpandedChange(false) },
-                modifier = Modifier.widthIn(max = 300.dp),
-                shape = RoundedCornerShape(16.dp),
-                containerColor = SurfaceContainerLow,
-                tonalElevation = 0.dp,
-                shadowElevation = 12.dp
-            ) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            shape = CircleShape,
-                            color = PrimaryEmerald.copy(alpha = 0.14f),
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.Info, contentDescription = null, tint = PrimaryEmerald, modifier = Modifier.size(17.dp))
-                            }
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Text(title, color = OnSurface, fontWeight = FontWeight.Bold, fontSize = AppTextSize.body)
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    HorizontalDivider(color = BorderColor, thickness = 0.75.dp)
-                    Spacer(Modifier.height(12.dp))
-                    Text(description, color = OnSurfaceVariant, fontSize = AppTextSize.caption, lineHeight = 20.sp)
-                }
-            }
-        }
     }
 }

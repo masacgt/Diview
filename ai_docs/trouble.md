@@ -1,5 +1,10 @@
 # Trouble
 
+- 12月31日の配当予想テスト。AssetDataRefreshTest の模擬権利落ち日は同年12月31日で、当日は AnnualDividendResolver が将来の予想から除外する。変更前の 6a6181f33 でも2件再現。端末当日の保有値と12月30日時点の60円予想を別々に検証する。
+
+## 2026-12-31 分割イベント欠落による配当の桁ずれ
+市場側に併合だけが残り、その後の分割がないと過去配当を現在の株数で集計できない。発行体の効力日と市場の権利落ち日を照合し、当時の金額から換算する。8303の2024・2025年は40,000,000÷14,000,000≒2.86円。暦年明細がない年は参考額として区別し、入金イベントを生成しない。比率の衝突は Worker テストで検出する。
+
 - 2026-12-19 JST. 株価同期の定期実行49514421044〜50352330849は実行作成時点で翌日。同期開始までは作成後約1分。実行時の最新確定取引日とR2公開日を複数回照合する。50415990661では前回404の158件を再取得せず公開後に終了コード1。今後はYahooの企業情報とチャートがともに取得不能と確認できた場合だけ公開後に警告とし、その他の例外は失敗として保持する。
 
 - 2026-12-18. Watchlist の前日比を表示用に一覧全体へコピーすると、月別試算・並び替えが元一覧との参照比較で破棄される。カード内で前日比を決定するよう修正し、Pixel 6/API 35 でオフライン候補、並び替え、300件の検索・復元テストが成功。
@@ -223,3 +228,13 @@ The global Python 3.13.15 environment lacks numpy and cannot import the full YFi
 ## D1 Account Analytics daily aggregation can lag current reads (2026-11-20)
 
 Daily `d1AnalyticsAdaptiveGroups` may omit reads that are already visible in minute groups. A migration preflight that checks only the daily total can therefore understate account usage between consecutive phases. For the current UTC date, compare daily totals with exact minute totals from midnight and use the larger count per database for the read-budget gate. Retain the raw daily snapshot separately for before/after deltas, and carry the effective preflight total into postflight reserve calculations. If positive daily usage has no minute groups or any minute confidence bound is uncertain, fail closed. Historical-date inspection can remain daily-only because it is not a current budget gate.
+
+## 2026-12-30 S20 銘柄詳細の配当欠落
+本番8d587222はIRBANK最新実績の置換時と予想返却時にfield_unitsが欠落。稼働版に単位補完を加えた884333f7を100%公開。mainとはプライバシールート等に差がある。S20では2914の取得日時を無効化して再取得。権利落ち後はfutureEventChartYearがnullになるため、StockDetailScreenで当期の有効な会社予想も参照する。JDK 17ビルドと実機APKハッシュ一致、2025期234円・2026期予想272円を確認。
+
+## 2026-12-30 資産管理のJ-REIT分配金
+8953の発行体予想は空で、旧Workerはmarket.summary.dividendRateの単位・統計取得日時・状態を返さずAndroidが予想を採用できなかった。本番27b5b540でsummary_field_units.dividendRate、statistics_last_fetched_at、statistics_dividend_rate_statusを返却。S20で銘柄詳細から再取得後、資産管理の合計も再起動後まで確認。統計はstaleでも既存の45日以内の条件を満たす場合に参照される。
+
+## 2026-12-31 配当履歴の単位と株数基準
+本番27b5b540は暦年配当の単位と発行体識別子が欠落。bc99dacfはcalendar_year_distribution_per_shareにjpy_per_share、issuer_dividendsにedinet_codeを追加。Androidは起動時の株価更新済み判定と独立に契約8へ更新する。決算日当日の会社予想を有効とし、国内株の公表年額を参考値で置換しない。8095の権利日計はグラフのみに使用。
+8303は未調整の暦年値×現在株数で過去240億円になった。FinancialDataはunverified_incomplete_corporate_action_historyの暦年値を集計に渡さず、詳細には発行体の公表値を残す。分割前の開示は https://corp.sbishinseibank.co.jp/ja/news/news/auto_20260513528625/pdfFile.pdf を参照。

@@ -13,7 +13,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.kurogane.dividend.data.MarketFetchPolicy
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -29,7 +28,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -41,23 +39,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -81,128 +70,6 @@ val NeonGreen: Color @Composable get() = PrimaryEmeraldContainer
 val NeonGreenLight: Color @Composable get() = PrimaryEmerald
 val SoftGray: Color @Composable get() = OnSurfaceVariant
 val BorderBlue: Color @Composable get() = BorderColor
-
-private data class OdometerGlyph(val character: Char, val layout: TextLayoutResult)
-
-private const val ODOMETER_STEP_COUNT = 8
-private const val ODOMETER_STEP_INTERVAL_MS = 38f
-private const val ODOMETER_TRANSITION_DURATION_MS = 49f
-private const val ODOMETER_ANIMATION_DURATION_MS =
-    ODOMETER_STEP_COUNT * ODOMETER_STEP_INTERVAL_MS + ODOMETER_TRANSITION_DURATION_MS
-
-@Composable
-private fun OdometerAmount(
-    targetValue: Long,
-    animate: Boolean = true,
-    numberFormat: NumberFormat,
-    modifier: Modifier = Modifier
-) {
-    val targetNumber = numberFormat.format(targetValue)
-    val textMeasurer = rememberTextMeasurer()
-    val textStyle = TextStyle(
-        fontSize = AppTextSize.hero,
-        fontWeight = FontWeight.ExtraBold,
-        color = OnSurface,
-        fontFamily = AppNumericFontFamily,
-        fontFeatureSettings = "\"tnum\" 1, \"kern\" 1, \"palt\" 1",
-        letterSpacing = (-0.5).sp
-    )
-    val glyphs = remember(targetNumber, textStyle, textMeasurer) {
-        targetNumber.map { character ->
-            OdometerGlyph(
-                character = character,
-                layout = textMeasurer.measure(
-                    text = AnnotatedString(character.toString()),
-                    style = textStyle,
-                    softWrap = false,
-                    maxLines = 1
-                )
-            )
-        }
-    }
-    val digitLayouts = remember(textStyle, textMeasurer) {
-        (0..9).map { digit ->
-            textMeasurer.measure(
-                text = AnnotatedString(digit.toString()),
-                style = textStyle,
-                softWrap = false,
-                maxLines = 1
-            )
-        }
-    }
-    val numberWidthPx = glyphs.sumOf { it.layout.size.width }
-    val numberHeightPx = glyphs.maxOfOrNull { it.layout.size.height } ?: 0
-    val density = LocalDensity.current
-    val numberWidth = with(density) { numberWidthPx.toDp() }
-    val numberHeight = with(density) { numberHeightPx.toDp() }
-    val elapsedMillis = remember { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(animate, targetValue) {
-        if (!animate) {
-            elapsedMillis.floatValue = ODOMETER_ANIMATION_DURATION_MS
-            return@LaunchedEffect
-        }
-
-        elapsedMillis.floatValue = 0f
-        val animationStartNanos = withFrameNanos { it }
-        do {
-            val frameNanos = withFrameNanos { it }
-            val elapsed = (frameNanos - animationStartNanos) / 1_000_000f
-            elapsedMillis.floatValue = elapsed.coerceAtMost(ODOMETER_ANIMATION_DURATION_MS)
-        } while (elapsed < ODOMETER_ANIMATION_DURATION_MS)
-    }
-
-    Row(
-        modifier = modifier.clearAndSetSemantics {
-            contentDescription = "¥${numberFormat.format(targetValue)}"
-        },
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(text = "¥", style = textStyle)
-        Canvas(modifier = Modifier.size(width = numberWidth, height = numberHeight)) {
-            val elapsed = elapsedMillis.floatValue
-            var x = 0f
-
-            glyphs.forEach { glyph ->
-                if (!animate || elapsed >= ODOMETER_ANIMATION_DURATION_MS || !glyph.character.isDigit()) {
-                    drawText(glyph.layout, topLeft = Offset(x, 0f))
-                } else {
-                    val finalDigit = glyph.character.digitToInt()
-                    for (step in 0..ODOMETER_STEP_COUNT) {
-                        val enterStart = step * ODOMETER_STEP_INTERVAL_MS
-                        val exitStart = (step + 1) * ODOMETER_STEP_INTERVAL_MS
-
-                        if (step > 0 && elapsed < enterStart) continue
-                        if (step < ODOMETER_STEP_COUNT && elapsed >= exitStart + ODOMETER_TRANSITION_DURATION_MS) continue
-
-                        val enterProgress = if (step == 0) {
-                            1f
-                        } else {
-                            ((elapsed - enterStart) / ODOMETER_TRANSITION_DURATION_MS).coerceIn(0f, 1f)
-                        }
-                        val exitProgress = if (step == ODOMETER_STEP_COUNT) {
-                            0f
-                        } else {
-                            ((elapsed - exitStart) / ODOMETER_TRANSITION_DURATION_MS).coerceIn(0f, 1f)
-                        }
-                        val enterAlpha = if (step == 0) 1f else FastOutSlowInEasing.transform(enterProgress)
-                        val exitAlpha = if (step == ODOMETER_STEP_COUNT) 1f else 1f - FastOutSlowInEasing.transform(exitProgress)
-                        val enterOffset = if (step == 0) 0f else size.height * (1f - LinearOutSlowInEasing.transform(enterProgress))
-                        val exitOffset = if (step == ODOMETER_STEP_COUNT) 0f else -size.height * LinearOutSlowInEasing.transform(exitProgress)
-                        val digit = (finalDigit + 2 + step) % 10
-                        drawText(
-                            textLayoutResult = digitLayouts[digit],
-                            topLeft = Offset(x, enterOffset + exitOffset),
-                            alpha = enterAlpha * exitAlpha
-                        )
-                    }
-                }
-
-                x += glyph.layout.size.width
-            }
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -937,8 +804,8 @@ fun AssetManagementScreen(
                     val annualDividendChange = latestDividendChange?.let {
                         holding.shares * it / holding.priceUnit * holding.currencyFactor
                     }
-                    val payoutMonthSummary = remember(holding.dividendMonths) {
-                        holding.dividendMonths.sorted()
+                    val payoutMonthSummary = remember(holding.dividendMonths, holding.isNoDividendConfirmed) {
+                        if (holding.isNoDividendConfirmed) "無配" else holding.dividendMonths.sorted()
                             .joinToString("・") { "${it}月" }
                             .ifEmpty { "配当月未取得" }
                     }
@@ -1175,7 +1042,7 @@ fun AssetManagementScreen(
                                         )
                                         HoldingMetricDivider()
                                         HoldingMetricTile(
-                                            label = resources.getString(R.string.asset_management_label_32),
+                                            label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                             value = annualDividendValue,
                                             detail = payoutMonthSummary,
                                             modifier = Modifier.weight(1f)
@@ -1216,7 +1083,7 @@ fun AssetManagementScreen(
                                     )
                                     HoldingMetricDivider()
                                     HoldingMetricTile(
-                                        label = resources.getString(R.string.asset_management_label_32),
+                                        label = if (financialData?.annualReference != null) "年間配当（参考）" else resources.getString(R.string.asset_management_label_32),
                                         value = annualDividendValue,
                                         detail = payoutMonthSummary,
                                         modifier = Modifier.weight(1f)
@@ -1628,303 +1495,4 @@ fun AssetManagementScreen(
     quickEditHolding?.let { holding ->
         HoldingQuickEditModal(holding, viewModel) { quickEditHolding = null }
     }
-}
-
-@Composable
-@OptIn(ExperimentalMaterial3Api::class)
-fun HoldingQuickEditModal(
-    holding: Holding,
-    viewModel: DividendViewModel,
-    onDismiss: () -> Unit
-) {
-    var quickEditShares by remember(holding.id) { mutableStateOf(holding.shares.toString()) }
-    var quickEditAcqPrice by remember(holding.id) { mutableStateOf(holding.acqPrice.toString().removeSuffix(".0")) }
-    var quickEditMarketPrice by remember(holding.id) { mutableDoubleStateOf(holding.price) }
-    val javaCurrencyFormat = remember { NumberFormat.getNumberInstance(Locale.JAPAN) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val shares = quickEditShares.toIntOrNull()?.coerceAtLeast(0) ?: 0
-    val editValid = quickEditShares.toIntOrNull()?.let { it >= 0 } == true && quickEditAcqPrice.toDoubleOrNull()?.let(com.kurogane.dividend.model.PortfolioMath::validMoney) == true
-    val averagePrice = quickEditAcqPrice.toDoubleOrNull()?.takeIf(com.kurogane.dividend.model.PortfolioMath::validMoney) ?: 0.0
-    val currencyFactor = holding.currencyFactor
-    val cost = shares * averagePrice / holding.priceUnit * currencyFactor
-    val currentPrice = quickEditMarketPrice.takeIf { it > 0.0 } ?: holding.price
-    val valuation = shares * currentPrice / holding.priceUnit * currencyFactor
-    val gain = valuation - cost
-    val gainPct = if (cost > 0.0) gain / cost * 100.0 else 0.0
-    val projectedDividend = shares * holding.dps / holding.priceUnit * currencyFactor
-    val modalCurrency = if (holding.currency == "$") "$" else "¥"
-    ModalBottomSheet(
-        onDismissRequest = { onDismiss() },
-        sheetState = sheetState,
-        containerColor = CardDark,
-        contentColor = OnSurface,
-        scrimColor = Color.Black.copy(alpha = 0.72f),
-        dragHandle = null,
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.86f)
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 16.dp)
-                .padding(top = 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                Modifier.align(Alignment.CenterHorizontally).width(44.dp).height(5.dp)
-                    .clip(CircleShape).background(BorderBlue)
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    Modifier.size(42.dp).clip(RoundedCornerShape(12.dp))
-                        .background(CardDarkLighter).border(1.dp, BorderBlue, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Tune, null, tint = NeonGreenLight, modifier = Modifier.size(22.dp))
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.asset_management_text_22), color = OnSurface, fontSize = AppTextSize.headline, fontWeight = FontWeight.ExtraBold, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-                    Text(stringResource(R.string.asset_management_1_s_2_s_3_s , holding.code, viewModel.japaneseDisplayName(holding.code, holding.name), holding.market), color = SoftGray, fontSize = AppTextSize.caption, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-                }
-                IconButton(onClick = { onDismiss() }) {
-                    Icon(Icons.Default.Close, contentDescription = stringResource(R.string.close), tint = SoftGray)
-                }
-            }
-
-            AdaptiveRow(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(BackgroundDark)
-                    .border(1.dp, BorderBlue, RoundedCornerShape(16.dp)).padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(stringResource(R.string.asset_management_text_23), color = SoftGray, fontSize = AppTextSize.dense)
-                    Text(stringResource(R.string.add_holding_1_s_2_s_2 , modalCurrency, com.kurogane.dividend.model.formatStockPriceDisplay(currentPrice, holding.code)), color = OnSurface, fontSize = AppTextSize.metric, fontWeight = FontWeight.ExtraBold, fontFamily = AppNumericFontFamily)
-                }
-                Surface(shape = CircleShape, color = NeonGreen.copy(alpha = 0.18f)) {
-                    Text(
-                        stringResource(R.string.asset_management_text_24 , holding.dailyChange),
-                        Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        color = if (holding.isPositive) StatusSuccess else ErrorRed,
-                        fontSize = AppTextSize.dense,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-            AdaptiveRow(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(BackgroundDark).padding(horizontal = 9.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Text(stringResource(R.string.asset_management_text_25), color = SoftGray, fontSize = AppTextSize.dense, modifier = Modifier.weight(1f))
-                listOf(-50.0, -10.0, 10.0, 50.0).forEach { delta ->
-                    val label = if (delta > 0) "+${delta.toInt()}" else delta.toInt().toString()
-                    Surface(
-                        modifier = Modifier.clickable { quickEditMarketPrice = (currentPrice + delta).coerceAtLeast(1.0) },
-                        shape = RoundedCornerShape(7.dp),
-                        color = CardDarkLighter
-                    ) {
-                        Text(label, Modifier.padding(horizontal = 7.dp, vertical = 6.dp), color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                    }
-                }
-                TextButton(onClick = { quickEditMarketPrice = holding.price }, contentPadding = PaddingValues(horizontal = 3.dp, vertical = 0.dp)) {
-                    Text(stringResource(R.string.asset_management_text_26), color = NeonGreenLight, fontSize = AppTextSize.dense)
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Inventory2, null, tint = NeonGreenLight, modifier = Modifier.size(19.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.asset_management_text_27), color = OnSurface, fontSize = AppTextSize.section, fontWeight = FontWeight.Bold)
-                    }
-                    Text(stringResource(R.string.asset_management_text_28), color = SoftGray, fontSize = AppTextSize.caption)
-                }
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    QuickEditStepButton("−", enabled = shares > 1) { quickEditShares = (shares - 10).coerceAtLeast(1).toString() }
-                    OutlinedTextField(
-                        value = quickEditShares,
-                        onValueChange = { quickEditShares = it.filter(Char::isDigit).ifEmpty { "1" } },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.titleLarge.copy(color = OnSurface, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily, textAlign = TextAlign.Center),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        suffix = { Text(stringResource(R.string.asset_management_text_29), color = SoftGray) },
-                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = FocusRingColor, unfocusedBorderColor = ControlOutline, focusedContainerColor = BackgroundDark, unfocusedContainerColor = BackgroundDark)
-                    )
-                    QuickEditStepButton("＋") { quickEditShares = com.kurogane.dividend.model.PortfolioMath.addShares(shares, 10).toString() }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    listOf("1単元 (100株)" to { quickEditShares = "100" }, "+10" to { quickEditShares = com.kurogane.dividend.model.PortfolioMath.addShares(shares, 10).toString() }, "+100" to { quickEditShares = com.kurogane.dividend.model.PortfolioMath.addShares(shares, 100).toString() }, "+500" to { quickEditShares = com.kurogane.dividend.model.PortfolioMath.addShares(shares, 500).toString() }).forEach { (label, action) ->
-                        Surface(Modifier.clickable(onClick = action), shape = RoundedCornerShape(10.dp), color = CardDarkLighter, border = BorderStroke(1.dp, BorderBlue)) {
-                            Text(label, Modifier.padding(horizontal = 10.dp, vertical = 9.dp), color = OnSurface, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily)
-                        }
-                    }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Sell, null, tint = NeonGreenLight, modifier = Modifier.size(19.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.asset_management_text_30 , modalCurrency), color = OnSurface, fontSize = AppTextSize.section, fontWeight = FontWeight.Bold)
-                    }
-                    TextButton(onClick = { quickEditAcqPrice = currentPrice.toString().removeSuffix(".0") }) {
-                        Text(stringResource(R.string.add_holding_text_9), color = NeonGreenLight, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                    }
-                }
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    QuickEditStepButton("−", enabled = averagePrice > 1) { quickEditAcqPrice = (averagePrice - 10).coerceAtLeast(1.0).toString().removeSuffix(".0") }
-                    OutlinedTextField(
-                        value = quickEditAcqPrice,
-                        onValueChange = { quickEditAcqPrice = it.filter { ch -> ch.isDigit() || ch == '.' }.ifEmpty { "1" } },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.titleLarge.copy(color = OnSurface, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily, textAlign = TextAlign.Center),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        prefix = { Text(modalCurrency, color = SoftGray) },
-                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = FocusRingColor, unfocusedBorderColor = ControlOutline, focusedContainerColor = BackgroundDark, unfocusedContainerColor = BackgroundDark)
-                    )
-                    QuickEditStepButton("＋") { quickEditAcqPrice = (averagePrice + 10).toString().removeSuffix(".0") }
-                }
-            }
-
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(BackgroundDark)
-                    .border(1.dp, NeonGreenLight.copy(alpha = 0.45f), RoundedCornerShape(16.dp)).padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Analytics, null, tint = NeonGreenLight, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.asset_management_text_31), color = NeonGreenLight, fontSize = AppTextSize.body, fontWeight = FontWeight.Bold)
-                    }
-                    Surface(shape = CircleShape, color = NeonGreen.copy(alpha = 0.18f)) {
-                        Text(stringResource(R.string.asset_management_text_32), Modifier.padding(horizontal = 9.dp, vertical = 5.dp), color = NeonGreenLight, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold)
-                    }
-                }
-                HorizontalDivider(color = BorderBlue)
-                AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    QuickEditSummary("投資元本", "$modalCurrency${javaCurrencyFormat.format(cost.toLong())}", OnSurface, Modifier.weight(1f))
-                    QuickEditSummary("評価損益", "${if (gain >= 0) "+" else "−"}$modalCurrency${javaCurrencyFormat.format(kotlin.math.abs(gain).toLong())}\n(${String.format(Locale.JAPAN, "%+.1f%%", gainPct)})", if (gain >= 0) StatusSuccess else ErrorRed, Modifier.weight(1f), Alignment.CenterHorizontally)
-                    QuickEditSummary("年間予想配当金", "$modalCurrency${com.kurogane.dividend.model.formatFinancialAmountDisplay(projectedDividend)}/年", NeonGreenLight, Modifier.weight(1f), Alignment.End)
-                }
-            }
-
-            AdaptiveRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { onDismiss() },
-                    modifier = Modifier.weight(0.8f).heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(containerColor = CardDarkLighter, contentColor = OnSurface),
-                    border = BorderStroke(1.dp, ControlOutline)
-                ) { Text(stringResource(R.string.cancel), fontWeight = FontWeight.Bold) }
-                Button(
-                    onClick = {
-                        if (viewModel.updateHolding(holding.code, shares, averagePrice, currentPrice)) onDismiss()
-                    },
-                    enabled = editValid,
-                    modifier = Modifier.weight(1.5f).heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen)
-                ) {
-                    Icon(Icons.Default.Check, null, tint = OnPrimaryContainer)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.asset_management_text_33), color = OnPrimaryContainer, fontWeight = FontWeight.ExtraBold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickEditStepButton(label: String, enabled: Boolean = true, onClick: () -> Unit) {
-    Surface(
-        modifier = Modifier.size(50.dp).clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = CardDarkLighter,
-        border = BorderStroke(1.dp, ControlOutline)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(label, color = if (enabled) OnSurface else SoftGray, fontSize = AppTextSize.metric, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun QuickEditSummary(label: String, value: String, valueColor: Color, modifier: Modifier, alignment: Alignment.Horizontal = Alignment.Start) {
-    Column(modifier, horizontalAlignment = alignment, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, color = SoftGray, fontSize = AppTextSize.dense, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-        Text(value, color = valueColor, fontSize = AppTextSize.caption, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily, maxLines = 2)
-    }
-}
-
-@Composable
-private fun HoldingMetricTile(
-    label: String,
-    value: String,
-    detail: String,
-    modifier: Modifier = Modifier,
-    valueColor: Color = OnSurface,
-    detailColor: Color = SoftGray,
-    showEditHint: Boolean = false,
-    onClick: (() -> Unit)? = null
-) {
-    val shape = RoundedCornerShape(8.dp)
-    val clickModifier = if (onClick != null) {
-        Modifier
-            .clip(shape)
-            .clickable(role = Role.Button, onClick = onClick)
-    } else Modifier
-    Column(
-        modifier = modifier
-            .then(clickModifier)
-            .padding(horizontal = if (showEditHint) 3.dp else 2.dp, vertical = 0.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, color = SoftGray, fontSize = AppTextSize.tiny, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-            if (showEditHint) {
-                Icon(
-                    Icons.Default.Edit,
-                    contentDescription = null,
-                    tint = NeonGreenLight.copy(alpha = 0.72f),
-                    modifier = Modifier.size(10.dp)
-                )
-            }
-        }
-        Text(value, color = valueColor, fontSize = AppTextSize.dense, fontWeight = FontWeight.Bold, fontFamily = AppNumericFontFamily, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-        Text(detail, color = detailColor, fontSize = AppTextSize.chartLabel, maxLines = if (androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f) Int.MAX_VALUE else 1)
-    }
-}
-
-@Composable
-private fun HoldingMetricDivider() {
-    Box(
-        Modifier
-            .width(1.dp)
-            .height(24.dp)
-            .background(BorderBlue)
-    )
-}
-
-private fun compactAccountLabel(accountType: String): String = when {
-    accountType.startsWith("特定口座") -> accountType
-        .replace("特定口座", "特定")
-        .replace(" (四半期)", "・四半期")
-        .replace("(四半期)", "・四半期")
-    accountType.startsWith("新NISA成長枠") -> accountType.replace("新NISA成長枠", "新NISA")
-    accountType.startsWith("新NISAつみたて投資枠") -> accountType.replace("新NISAつみたて投資枠", "新NISA積立")
-    else -> accountType
 }

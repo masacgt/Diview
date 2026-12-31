@@ -36,6 +36,7 @@ import com.kurogane.dividend.ui.theme.*
 import com.kurogane.dividend.data.CloudflareSecurity
 import com.kurogane.dividend.data.CloudflareSearchHit
 import com.kurogane.dividend.data.runCatchingCancellable
+import com.kurogane.dividend.model.DividendTax
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.PortfolioMath
@@ -298,7 +299,7 @@ fun AddHoldingSheet(
     val totalCost = nisaCost + tsumitateCost + tokuteiCost + generalCost
     val weightedAvgAcqPrice = if (totalShares > 0) (nShares * nPrice + tShares * tPrice + tkShares * tkPrice + gShares * gPrice) / totalShares else selectedStock.price
     val totalNetDividend = nisaDividend + tsumitateDividend + tokuteiDividend + generalDividend
-    val nisaTaxBenefits = (nShares + tShares) * selectedStock.dps * 0.20315 * fxRate
+    val nisaTaxBenefits = (nShares + tShares) * selectedStock.dps * DividendTax.JAPAN_RATE * fxRate
 
     ModalBottomSheet(
         modifier = dismissSwipeObserver,

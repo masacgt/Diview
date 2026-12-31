@@ -132,7 +132,7 @@ object PortfolioMath {
         val amount = "$currency${java.text.NumberFormat.getNumberInstance(Locale.JAPAN).format(payout)}"
         return copy(
             yieldRate = liveYield, yoc = liveYoc, nextPayoutAmount = amount,
-            nextPayoutTiming = nextMonth?.let { "次回: ${it}月 ($amount)" } ?: "配当月未取得"
+            nextPayoutTiming = if (isNoDividendConfirmed) "無配" else nextMonth?.let { "次回: ${it}月 ($amount)" } ?: "配当月未取得"
         )
     }
 }

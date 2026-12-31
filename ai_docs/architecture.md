@@ -1,5 +1,14 @@
 # Architecture
 
+- DividendViewModel owns lifecycle, restoration, StateFlows and save scheduling. MarketQuoteReader and DividendEventStore handle cached quotes and events. WatchlistEditor delegates save requests to the ViewModel. HoldingAllocator computes merged positions and PortfolioImportCoordinator merges DVM backups before the ViewModel publishes their state.
+- AnnualDividendScreen delegates to MonthlyDividendEstimateCard, CompositionAnalysisSection, CompoundingSimulationSection and AssetTrackingSection. MonthlyDividendCalculator groups both chart bases in one pass per holding. WatchlistScreen reuses the immediately computed filtered and ordered lists for display and interactions.
+- StockDetailScreen owns screen state and delegates rendering to StockDetailHeader, DividendHistoryEditorSheet, StockAnalysisCards and BuyUpSimulatorSheet in ui/screens. DividendViewModel initializes the watchlist from data/DefaultWatchlistData.kt before restoration.
+
+## 2026-12-31 配当の株数基準と年額
+- Worker の `src/dividend-policy.mjs` は国内普通株の発行体開示と市場の分割・併合を統合する。期末後の比率を報告額に一度だけ適用し、暦年イベントと決算期補完値（`historical_references`）を分離する。
+- 年間予想を確認できないときの `annual_reference` は直近実績。目標下限・中間額は年間予想にしない。開示資料による補完は発行体・対象期・出典を保持し、配信済み予想を優先。補完表は自動更新されないため修正開示時に要確認。
+- Android の財務キャッシュ版は9。保有・監視・詳細・年間配当は年間予想と参考額を区別し、過去年額には暦年実績を優先する。
+
 - Daily sync retries a missing close with an explicit end-exclusive date range. Publication requires fresh closes for at least 95% of the larger of the candidate catalog and prior priced count, plus 90% of the entire issuer universe. Bootstrap requires 95% of the universe. Same-session price loss blocks publication. Each scheduled check skips a completed publication unless the R2 schedule records outstanding operational failures. After validated publication, confirmed missing Yahoo profiles with missing charts are warnings. Legacy failure_count retains all unsuccessful symbols, split into unavailable_count and operational_failure_count.
 - The active manifest is the price publication authority. An immutable catalog is written before advancing the manifest; mutable compatibility mirrors follow. API readers do not substitute a per-security candidate price for the committed price once the manifest exists. Old immutable generations can omit raw previous close; display no delta rather than borrowing a mutable one.
 - Android checks one targeted quote on cold startup inside the usual cooldown, subject to retry backoff. A changed run ID refreshes the Japanese portfolio and watchlist with a pinned generation. checked_price_run_id records a completed check, applied_price_run_id requires matching dates for all targets. HTTP 405 on notification-prices selects live-quotes for this repository instance; there is no endpoint fallback on 429/5xx. Watchlist and detail derive movement from the same accepted JPY close and raw previous close, never from sample change strings.

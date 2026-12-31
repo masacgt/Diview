@@ -11,6 +11,7 @@ import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.model.MonthlyDividend
 import com.kurogane.dividend.model.RoadmapStep
 import com.kurogane.dividend.model.StepStatus
+import com.kurogane.dividend.data.defaultWatchlistStocks
 import com.kurogane.dividend.model.WatchlistStock
 import com.kurogane.dividend.model.WatchlistProjectionCache
 import com.kurogane.dividend.model.ShareholderBenefit
@@ -44,7 +45,6 @@ import com.kurogane.dividend.data.assetManagementSectorLabel
 import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.CsvHoldingRow
 import com.kurogane.dividend.data.DvmBackupPreview
-import com.kurogane.dividend.data.DvmBackupKind
 import com.kurogane.dividend.data.LocalImportStore
 import com.kurogane.dividend.data.PortfolioImporter
 import com.kurogane.dividend.data.runCatchingCancellable
@@ -168,12 +168,7 @@ class DividendViewModel @JvmOverloads constructor(
     }.stateIn(viewModelScope, SharingStarted.Eagerly,
         _securityCategoryCache.value.entries.mapValues { it.value.category })
     private val marketQuoteCacheLock = Any()
-    private val parsedPrices = com.kurogane.dividend.data.ParsedPreferenceCache<Map<String, Double>>()
-    private val parsedDividends = com.kurogane.dividend.data.ParsedPreferenceCache<Map<String, Double>>()
-    private val parsedYields = com.kurogane.dividend.data.ParsedPreferenceCache<Map<String, Double>>()
-    private val parsedYfinanceYields = com.kurogane.dividend.data.ParsedPreferenceCache<Map<String, Double>>()
-    private val parsedNoDividendCodes = com.kurogane.dividend.data.ParsedPreferenceCache<Set<String>>()
-    private val parsedDividendStatusCodes = com.kurogane.dividend.data.ParsedPreferenceCache<Set<String>>()
+    private val quoteReader = MarketQuoteReader(marketPreferences)
     private val _publishedJapaneseQuotes = MutableStateFlow<Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote>>(emptyMap())
     internal val publishedJapaneseQuotes = _publishedJapaneseQuotes.asStateFlow()
     private val marketCatalogRefreshGate = MarketCatalogRefreshGate()
@@ -494,9 +489,11 @@ class DividendViewModel @JvmOverloads constructor(
     val cloudflareSecurityData = _cloudflareSecurityData.asStateFlow()
     private val _dividendEventRevision = MutableStateFlow(0)
     val dividendEventRevision = _dividendEventRevision.asStateFlow()
-    private val dividendEventCacheLock = Any()
-    private val dividendEventCache = mutableMapOf<String, List<CloudflareDividendEvent>>()
-    private val upcomingDividendEventCache = mutableMapOf<String, CloudflareUpcomingDividendEvent?>()
+    private val dividendEventStore = DividendEventStore(
+        marketPreferences,
+        onRevision = { _dividendEventRevision.update { it + 1 } },
+        onUpcomingChanged = { refreshRuntimeValues(it) }
+    )
     private val watchlistProjectionCache = WatchlistProjectionCache()
     private val financialFetches = FinancialFetchGate()
     private val financialGenerationLock = Any()
@@ -518,18 +515,24 @@ class DividendViewModel @JvmOverloads constructor(
             else -> fallback
         }
 
+    private fun publishedDps(code: String, quote: Double?): Double? {
+        val data = _financialData.value[normalizedSecurityCode(code)] ?: return quote
+        if (!data.issuerIsKnownEquity) return quote
+        return com.kurogane.dividend.model.AnnualDividendResolver.publishedAnnual(data) ?: quote
+    }
+
     private fun runtimeHolding(
         holding: Holding,
-        cachedPrices: Map<String, Double> = readCachedPrices(),
-        cachedDividendsPerShare: Map<String, Double> = readCachedDividendsPerShare(),
-        cachedNoDividendCodes: Set<String> = readCachedNoDividendCodes(),
-        cachedDividendStatusCodes: Set<String> = readCachedDividendStatusCodes(),
-        cachedYieldRates: Map<String, Double> = readCachedYieldRates(),
-        cachedYfinanceYieldRates: Map<String, Double> = readCachedYfinanceYieldRates()
+        cachedPrices: Map<String, Double> = quoteReader.readCachedPrices(),
+        cachedDividendsPerShare: Map<String, Double> = quoteReader.readCachedDividendsPerShare(),
+        cachedNoDividendCodes: Set<String> = quoteReader.readCachedNoDividendCodes(),
+        cachedDividendStatusCodes: Set<String> = quoteReader.readCachedDividendStatusCodes(),
+        cachedYieldRates: Map<String, Double> = quoteReader.readCachedYieldRates(),
+        cachedYfinanceYieldRates: Map<String, Double> = quoteReader.readCachedYfinanceYieldRates()
     ): Holding {
         val code = holding.code.uppercase(java.util.Locale.ROOT)
         val price = cachedPrices[code] ?: holding.price
-        val quoteDps = cachedDividendsPerShare[code]
+        val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
         val noDividendConfirmed = resolveNoDividendStatus(
             code, quoteDps, holding.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
         )
@@ -563,6 +566,7 @@ class DividendViewModel @JvmOverloads constructor(
             holding,
             com.kurogane.dividend.model.AnnualDividendResolver.forecast(
                 holding.category, _financialData.value[code], dividendEventsFor(code), upcomingDividendEventFor(code),
+                hasPublishedDividend = holding.hasKnownAnnualDividend,
                 isJreit = !holding.isNoDividendConfirmed && com.kurogane.dividend.model.isJreitProduct(holding.category,
                     _securityCategoryCache.value.entries[normalizeJapaneseSecurityCode(code)]?.category,
                     com.kurogane.dividend.data.JpxFundMarketMaster.market(getApplication(), code))
@@ -575,16 +579,16 @@ class DividendViewModel @JvmOverloads constructor(
 
     private fun refreshRuntimeValues(onlyCode: String? = null) {
         val normalizedOnlyCode = onlyCode?.let(::normalizedSecurityCode)
-        val cachedPrices = if (normalizedOnlyCode == null) readCachedPrices() else emptyMap()
+        val cachedPrices = if (normalizedOnlyCode == null) quoteReader.readCachedPrices() else emptyMap()
         val cachedDividendsPerShare = if (normalizedOnlyCode == null) {
-            readCachedDividendsPerShare()
+            quoteReader.readCachedDividendsPerShare()
         } else {
-            readCachedDividendPerShare(normalizedOnlyCode)?.let { mapOf(normalizedOnlyCode to it) }.orEmpty()
+            quoteReader.readCachedDividendPerShare(normalizedOnlyCode)?.let { mapOf(normalizedOnlyCode to it) }.orEmpty()
         }
-        val cachedNoDividendCodes = readCachedNoDividendCodes()
-        val cachedDividendStatusCodes = readCachedDividendStatusCodes()
-        val cachedYieldRates = readCachedYieldRates()
-        val cachedYfinanceYieldRates = readCachedYfinanceYieldRates()
+        val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes()
+        val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes()
+        val cachedYieldRates = quoteReader.readCachedYieldRates()
+        val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates()
         _holdings.update { list ->
             list.map { holding ->
                 if (normalizedOnlyCode == null || normalizedSecurityCode(holding.code) == normalizedOnlyCode) {
@@ -597,7 +601,7 @@ class DividendViewModel @JvmOverloads constructor(
             if (normalizedOnlyCode != null && normalizedSecurityCode(stock.code) != normalizedOnlyCode) return@map stock
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = cachedPrices[code] ?: stock.price
-            val quoteDps = cachedDividendsPerShare[code]
+            val quoteDps = publishedDps(code, cachedDividendsPerShare[code])
             val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, cachedNoDividendCodes, cachedDividendStatusCodes
             )
@@ -881,7 +885,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     private fun effectiveDividendMonths(symbol: String): List<Int> =
         com.kurogane.dividend.model.DividendMonthResolver.resolve(
-            cachedDividendMonths(symbol), dividendEventsForSymbol(symbol), LocalDate.now(ZoneId.of("Asia/Tokyo"))
+            cachedDividendMonths(symbol), dividendEventStore.dividendEventsForSymbol(symbol), LocalDate.now(ZoneId.of("Asia/Tokyo"))
         )
 
     private fun storeDividendMonths(symbol: String, months: List<Int>, fetchedOnJapanDate: String) {
@@ -907,7 +911,7 @@ class DividendViewModel @JvmOverloads constructor(
             list.map { stock ->
                 if (yahooSymbol(stock) == symbol) stock.copy(
                     payoutMonths = months,
-                    payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
+                    payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" }
                 ) else stock
             }
         }
@@ -926,7 +930,7 @@ class DividendViewModel @JvmOverloads constructor(
                 effectiveDividendMonths(symbol)
             } ?: emptyList()
             stock.copy(payoutMonths = months,
-                payoutTiming = months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
+                payoutTiming = if (stock.isNoDividendConfirmed) "無配" else months.joinToString(" / ") { "${it}月" }.ifBlank { "配当月未取得" })
         } }
     }
 
@@ -973,105 +977,12 @@ class DividendViewModel @JvmOverloads constructor(
 
     fun dividendEventsFor(code: String): List<CloudflareDividendEvent> {
         val normalized = yahooSymbol(Category.JAPAN, code) ?: yahooSymbol(Category.US, code) ?: return emptyList()
-        return dividendEventsForSymbol(normalized)
-    }
-
-    private fun dividendEventsForSymbol(normalized: String): List<CloudflareDividendEvent> {
-        synchronized(dividendEventCacheLock) { dividendEventCache[normalized] }?.let { return it }
-
-        val parsed: List<CloudflareDividendEvent> = runCatching {
-            val rows = marketPreferences.getString("dividend_events_$normalized", null)?.let(::JSONArray)
-                ?: return@runCatching emptyList()
-            (0 until rows.length()).mapNotNull { index ->
-                val row = rows.optJSONObject(index) ?: return@mapNotNull null
-                val date = runCatching { LocalDate.parse(row.optString("date")) }.getOrNull() ?: return@mapNotNull null
-                val amount = row.optDouble("amount", Double.NaN).takeIf { it.isFinite() && it > 0.0 } ?: return@mapNotNull null
-                val finalRightsDate = runCatching { LocalDate.parse(row.optString("final_rights_date")) }.getOrNull()
-                val recordDate = runCatching { LocalDate.parse(row.optString("record_date")) }.getOrNull()
-                val paymentStartDate = runCatching { LocalDate.parse(row.optString("payment_start_date")) }.getOrNull()
-                CloudflareDividendEvent(date, amount, finalRightsDate, recordDate, paymentStartDate)
-            }.sortedBy { it.date }
-        }.getOrDefault(emptyList())
-
-        return synchronized(dividendEventCacheLock) {
-            dividendEventCache.getOrPut(normalized) { parsed }
-        }
+        return dividendEventStore.dividendEventsForSymbol(normalized)
     }
 
     fun upcomingDividendEventFor(code: String): CloudflareUpcomingDividendEvent? {
         val normalized = yahooSymbol(Category.JAPAN, code) ?: yahooSymbol(Category.US, code) ?: return null
-        synchronized(dividendEventCacheLock) {
-            if (upcomingDividendEventCache.containsKey(normalized)) return upcomingDividendEventCache[normalized]
-        }
-        val parsed = runCatching {
-            val row = marketPreferences.getString("upcoming_dividend_event_$normalized", null)
-                ?.takeIf { it.isNotBlank() }?.let(::JSONObject) ?: return@runCatching null
-            val exDividendDate = LocalDate.parse(row.optString("ex_dividend_date"))
-            val finalRightsDate = runCatching { LocalDate.parse(row.optString("final_rights_date")) }.getOrNull()
-            val recordDate = runCatching { LocalDate.parse(row.optString("record_date")) }.getOrNull()
-            val paymentStartDate = runCatching { LocalDate.parse(row.optString("payment_start_date")) }.getOrNull()
-            CloudflareUpcomingDividendEvent(
-                exDividendDate, finalRightsDate, recordDate, paymentStartDate,
-                estimatedFromHistory = row.optBoolean("estimated_from_history", false)
-            )
-        }.getOrNull()
-        return synchronized(dividendEventCacheLock) {
-            upcomingDividendEventCache.getOrPut(normalized) { parsed }
-        }
-    }
-
-    private fun storeUpcomingDividendEvent(
-        symbol: String,
-        event: CloudflareUpcomingDividendEvent?
-    ) {
-        val normalized = symbol.uppercase(java.util.Locale.ROOT)
-        if (event == null) {
-            marketPreferences.edit().putString("upcoming_dividend_event_$normalized", "").apply()
-        } else {
-            marketPreferences.edit().putString("upcoming_dividend_event_$normalized", JSONObject()
-                .put("ex_dividend_date", event.exDividendDate.toString())
-                .put("final_rights_date", event.finalRightsDate?.toString().orEmpty())
-                .put("record_date", event.recordDate?.toString().orEmpty())
-                .put("payment_start_date", event.paymentStartDate?.toString().orEmpty())
-                .put("estimated_from_history", event.estimatedFromHistory).toString()).apply()
-        }
-        synchronized(dividendEventCacheLock) {
-            upcomingDividendEventCache[normalized] = event
-        }
-        _dividendEventRevision.update { it + 1 }
-        refreshRuntimeValues(normalized.removeSuffix(".T"))
-    }
-
-    private fun storeDividendEvents(
-        symbol: String,
-        events: List<com.kurogane.dividend.data.CloudflareDividendEvent>,
-        replaceYears: Set<Int>? = null
-    ) {
-        val normalized = symbol.uppercase(java.util.Locale.ROOT)
-        val existing = dividendEventsForSymbol(normalized)
-        val recentCutoff = LocalDate.now(ZoneId.of("Asia/Tokyo")).minusDays(365)
-        val retained = if (replaceYears == null) {
-            existing.filter { it.date < recentCutoff }
-        } else {
-            existing.filter { it.date.year !in replaceYears }
-        }
-        val mergedEvents = (retained + events)
-            .distinctBy { it.date to it.amountPerShare }
-            .sortedBy { it.date }
-        val rows = JSONArray()
-        mergedEvents.forEach { event ->
-            rows.put(JSONObject()
-                .put("date", event.date.toString())
-                .put("amount", event.amountPerShare)
-                .put("final_rights_date", event.finalRightsDate?.toString())
-                .put("record_date", event.recordDate?.toString())
-                .put("payment_start_date", event.paymentStartDate?.toString()))
-        }
-        marketPreferences.edit().putString("dividend_events_$normalized", rows.toString()).apply()
-        synchronized(dividendEventCacheLock) {
-            dividendEventCache[normalized] = mergedEvents
-        }
-        _dividendEventRevision.update { it + 1 }
+        return dividendEventStore.upcomingDividendEventForSymbol(normalized)
     }
 
     private suspend fun refreshDividendMonths(symbols: Collection<String>) = dividendMonthRefreshMutex.withLock {
@@ -1105,8 +1016,8 @@ class DividendViewModel @JvmOverloads constructor(
                 recordFetchOutcome("dividend_fetch_attempt_at_$symbol", months == null)
                 if (months == null) continue
                 storeDividendMonths(symbol, months, today)
-                storeDividendEvents(symbol, eventsBySymbol[symbol].orEmpty())
-                storeUpcomingDividendEvent(symbol, result.getOrThrow().upcomingEventsBySymbol[symbol])
+                dividendEventStore.storeDividendEvents(symbol, eventsBySymbol[symbol].orEmpty())
+                dividendEventStore.storeUpcomingDividendEvent(symbol, result.getOrThrow().upcomingEventsBySymbol[symbol])
                 marketPreferences.edit().putString("dividend_events_fetched_jst_$symbol", today).apply()
                 applyDividendMonths(symbol, effectiveDividendMonths(symbol))
             }
@@ -1234,13 +1145,13 @@ class DividendViewModel @JvmOverloads constructor(
             }
 
             if (dueYears.isEmpty()) {
-                storeDividendEvents(normalized, fetchedEvents)
+                dividendEventStore.storeDividendEvents(normalized, fetchedEvents)
             } else if (fetchedYears.isNotEmpty()) {
-                storeDividendEvents(normalized, fetchedEvents, fetchedYears)
+                dividendEventStore.storeDividendEvents(normalized, fetchedEvents, fetchedYears)
             }
             // Newly fetched history can fill an empty month list without inventing events.
             applyDividendMonths(normalized, effectiveDividendMonths(normalized))
-            storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
+            dividendEventStore.storeUpcomingDividendEvent(normalized, history.upcomingEventsBySymbol[normalized])
             val successEditor = marketPreferences.edit()
                 .putString("dividend_events_fetched_jst_$normalized", today)
             fetchedYears.forEach { year ->
@@ -1400,8 +1311,8 @@ class DividendViewModel @JvmOverloads constructor(
         val newlyHeld = next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
             .distinctBy { normalizedSecurityCode(it.code) }
         hasRestoredLocalHoldings = true
-        val prices = readCachedPrices()
-        val dividends = readCachedDividendsPerShare()
+        val prices = quoteReader.readCachedPrices()
+        val dividends = quoteReader.readCachedDividendsPerShare()
         _holdings.value = next.map { runtimeHolding(it, prices, dividends) }
         saveRequests.trySend(Unit)
         if (newlyHeld.isNotEmpty()) scheduleAddedHoldingDataFetch(newlyHeld, forceRefresh = forceNewHoldingData)
@@ -1551,48 +1462,29 @@ class DividendViewModel @JvmOverloads constructor(
             runCatching { Tse33IndustryMaster.industries(getApplication()) }.getOrDefault(emptyMap())
         }
         val next = PortfolioImporter.importRows(_holdings.value, rows, fields, industries)
-        holdingsLoadFailed = false
-        updatePortfolio(next)
-        applyCachedDividendMonths()
-        refreshRuntimeValues()
-        persistCurrentHoldings()
-        refreshAssetManagementData()
+        finishPortfolioImport(next)
     }
+
+    private val portfolioImport = PortfolioImportCoordinator(localImportStore)
 
     suspend fun importDvmBackups(backups: List<DvmBackupPreview>) {
         restoration.await()
-        val stocks = backups.filter { it.kind == DvmBackupKind.STOCKS }.flatMap { it.stocks }
-        val next = PortfolioImporter.importStocks(_holdings.value, stocks).map {
-            it.copy(dividendMonths = emptyList()).refreshPayout()
-        }
-        val extras = backups.map { it.extras }
-        val watchlistBackup = extras.mapNotNull { it.watchlist }.lastOrNull()
-        val nextWatchlist = _watchlist.value.toMutableList().apply {
-            watchlistBackup.orEmpty().forEach { imported ->
-                val index = indexOfFirst { it.code.equals(imported.code, ignoreCase = true) }
-                if (index >= 0) this[index] = imported else add(imported)
-            }
-        }
-        val nextBenefits = _shareholderBenefits.value.toMutableMap().apply { extras.forEach { putAll(it.shareholderBenefits) } }
-        val nextExcludedCodes = _yieldExcludedCodes.value + extras.flatMap { it.yieldExcludedCodes }
-        val nextClimates = _stockClimateOverrides.value.toMutableMap().apply { extras.forEach { putAll(it.stockClimateOverrides) } }
-        val nextDividendHistory = _dividendHistoryOverrides.value.toMutableMap().apply { extras.forEach { putAll(it.dividendHistoryOverrides) } }
-        withContext(Dispatchers.IO) {
-            if (watchlistBackup != null) localImportStore.saveWatchlist(nextWatchlist)
-            backups.forEach { preview -> localImportStore.saveBackup(preview.kind, preview.payload) }
-            localImportStore.saveShareholderBenefits(nextBenefits)
-            localImportStore.saveStockClimateOverrides(nextClimates)
-            localImportStore.saveYieldExcludedCodes(nextExcludedCodes)
-            localImportStore.saveDividendHistoryOverrides(nextDividendHistory)
-        }
-        _shareholderBenefits.value = nextBenefits
-        _stockClimateOverrides.value = nextClimates
-        _yieldExcludedCodes.value = nextExcludedCodes
-        _dividendHistoryOverrides.value = nextDividendHistory
-        if (watchlistBackup != null) {
+        val imported = portfolioImport.importBackups(
+            backups, _holdings.value, _watchlist.value, _shareholderBenefits.value,
+            _yieldExcludedCodes.value, _stockClimateOverrides.value, _dividendHistoryOverrides.value
+        )
+        _shareholderBenefits.value = imported.benefits
+        _yieldExcludedCodes.value = imported.excludedCodes
+        _stockClimateOverrides.value = imported.climates
+        _dividendHistoryOverrides.value = imported.dividendHistory
+        imported.watchlist?.let {
             watchlistLoadFailed = false
-            _watchlist.value = nextWatchlist
+            _watchlist.value = it
         }
+        finishPortfolioImport(imported.holdings)
+    }
+
+    private suspend fun finishPortfolioImport(next: List<Holding>) {
         holdingsLoadFailed = false
         updatePortfolio(next)
         applyCachedDividendMonths()
@@ -1601,695 +1493,7 @@ class DividendViewModel @JvmOverloads constructor(
         refreshAssetManagementData()
     }
 
-    private val _watchlist = MutableStateFlow(
-        listOf(
-            WatchlistStock(
-                code = "7203",
-                name = "トヨタ自動車",
-                market = "東証PRM",
-                sector = "輸送用機器 · 日本株",
-                category = "jp",
-                price = 2600.0,
-                dps = 72.8,
-                currentYield = 2.80,
-                targetYield = 3.00,
-                targetPrice = 2427.0,
-                dailyChange = "+35 (+1.36%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 輸送用機器",
-                alertEnabled = false,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "2914",
-                name = "日本たばこ産業 (JT)",
-                market = "東証PRM",
-                sector = "食料品 · 日本株",
-                category = "jp",
-                price = 4100.0,
-                dps = 194.0,
-                currentYield = 4.73,
-                targetYield = 4.80,
-                targetPrice = 4041.0,
-                dailyChange = "+45 (+1.11%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月下旬",
-                desc = "東証PRM · 高配当ディフェンシブ",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "8306",
-                name = "三菱UFJフィナンシャルG",
-                market = "東証PRM",
-                sector = "銀行業 · 日本株",
-                category = "jp",
-                price = 1540.0,
-                dps = 50.0,
-                currentYield = 3.25,
-                targetYield = 3.50,
-                targetPrice = 1428.0,
-                dailyChange = "+12 (+0.78%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · メガバンク",
-                alertEnabled = true,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "8316",
-                name = "三井住友フィナンシャルG",
-                market = "東証PRM",
-                sector = "銀行業 · 日本株",
-                category = "jp",
-                price = 3150.0,
-                dps = 130.0,
-                currentYield = 4.13,
-                targetYield = 3.80,
-                targetPrice = 3421.0,
-                dailyChange = "-22 (-0.69%)",
-                isPositive = false,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 銀行業",
-                alertEnabled = true,
-                badge = "絶好の買場到達 (利回り4.13%)"
-            ),
-            WatchlistStock(
-                code = "8411",
-                name = "みずほフィナンシャルG",
-                market = "東証PRM",
-                sector = "銀行業 · 日本株",
-                category = "jp",
-                price = 2850.0,
-                dps = 115.0,
-                currentYield = 4.03,
-                targetYield = 4.20,
-                targetPrice = 2738.0,
-                dailyChange = "+14 (+0.49%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 銀行業",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "8058",
-                name = "三菱商事",
-                market = "東証PRM",
-                sector = "卸売業 · 日本株",
-                category = "jp",
-                price = 3020.0,
-                dps = 100.0,
-                currentYield = 3.31,
-                targetYield = 3.50,
-                targetPrice = 2857.0,
-                dailyChange = "+34 (+1.14%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 総合商社",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "8031",
-                name = "三井物産",
-                market = "東証PRM",
-                sector = "卸売業 · 日本株",
-                category = "jp",
-                price = 3200.0,
-                dps = 105.0,
-                currentYield = 3.28,
-                targetYield = 3.40,
-                targetPrice = 3088.0,
-                dailyChange = "+40 (+1.27%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 総合商社",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "8766",
-                name = "東京海上ホールディングス",
-                market = "東証PRM",
-                sector = "保険業 · 日本株",
-                category = "jp",
-                price = 3620.0,
-                dps = 126.0,
-                currentYield = 3.48,
-                targetYield = 3.60,
-                targetPrice = 3500.0,
-                dailyChange = "+20 (+0.56%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 損害保険",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "9432",
-                name = "日本電信電話 (NTT)",
-                market = "東証PRM",
-                sector = "情報・通信業 · 日本株",
-                category = "jp",
-                price = 154.2,
-                dps = 5.2,
-                currentYield = 3.37,
-                targetYield = 4.00,
-                targetPrice = 130.0,
-                dailyChange = "0.0 (0.00%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月上旬",
-                desc = "東証PRM · 情報・通信業",
-                alertEnabled = true,
-                badge = "ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "9433",
-                name = "KDDI",
-                market = "東証PRM",
-                sector = "情報・通信業 · 日本株",
-                category = "jp",
-                price = 4500.0,
-                dps = 145.0,
-                currentYield = 3.22,
-                targetYield = 3.40,
-                targetPrice = 4264.0,
-                dailyChange = "+15 (+0.33%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 通信キャリア",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "9434",
-                name = "ソフトバンク",
-                market = "東証PRM",
-                sector = "情報・通信業 · 日本株",
-                category = "jp",
-                price = 195.0,
-                dps = 8.6,
-                currentYield = 4.41,
-                targetYield = 4.50,
-                targetPrice = 191.0,
-                dailyChange = "+1.5 (+0.78%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 通信キャリア",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "1605",
-                name = "INPEX",
-                market = "東証PRM",
-                sector = "鉱業 · 日本株",
-                category = "jp",
-                price = 2010.0,
-                dps = 86.0,
-                currentYield = 4.28,
-                targetYield = 4.50,
-                targetPrice = 1911.0,
-                dailyChange = "+32 (+1.62%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 資源開発最大手",
-                alertEnabled = false,
-                badge = "超高配当"
-            ),
-            WatchlistStock(
-                code = "1928",
-                name = "積水ハウス",
-                market = "東証PRM",
-                sector = "建設業 · 日本株",
-                category = "jp",
-                price = 3340.0,
-                dps = 125.0,
-                currentYield = 3.74,
-                targetYield = 3.80,
-                targetPrice = 3289.0,
-                dailyChange = "+10 (+0.30%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "1月下旬 / 7月下旬",
-                desc = "東証PRM · ハウスメーカー大手",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "1925",
-                name = "大和ハウス工業",
-                market = "東証PRM",
-                sector = "建設業 · 日本株",
-                category = "jp",
-                price = 4120.0,
-                dps = 145.0,
-                currentYield = 3.52,
-                targetYield = 3.60,
-                targetPrice = 4027.0,
-                dailyChange = "-15 (-0.36%)",
-                isPositive = false,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 住宅・不動産開発",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "2503",
-                name = "キリンホールディングス",
-                market = "東証PRM",
-                sector = "食料品 · 日本株",
-                category = "jp",
-                price = 2180.0,
-                dps = 71.0,
-                currentYield = 3.26,
-                targetYield = 3.40,
-                targetPrice = 2088.0,
-                dailyChange = "+5 (+0.23%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 飲料最大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "2502",
-                name = "アサヒグループHD",
-                market = "東証PRM",
-                sector = "食料品 · 日本株",
-                category = "jp",
-                price = 5410.0,
-                dps = 125.0,
-                currentYield = 2.31,
-                targetYield = 2.50,
-                targetPrice = 5000.0,
-                dailyChange = "+20 (+0.37%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 飲料・ビール大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "4502",
-                name = "武田薬品工業",
-                market = "東証PRM",
-                sector = "医薬品 · 日本株",
-                category = "jp",
-                price = 4300.0,
-                dps = 188.0,
-                currentYield = 4.37,
-                targetYield = 4.40,
-                targetPrice = 4272.0,
-                dailyChange = "+10 (+0.23%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 製薬国内首位",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "4503",
-                name = "アステラス製薬",
-                market = "東証PRM",
-                sector = "医薬品 · 日本株",
-                category = "jp",
-                price = 1720.0,
-                dps = 74.0,
-                currentYield = 4.30,
-                targetYield = 4.50,
-                targetPrice = 1644.0,
-                dailyChange = "-12 (-0.69%)",
-                isPositive = false,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 医療用医薬品首位級",
-                alertEnabled = false,
-                badge = "超高配当"
-            ),
-            WatchlistStock(
-                code = "7751",
-                name = "キヤノン",
-                market = "東証PRM",
-                sector = "電気機器 · 日本株",
-                category = "jp",
-                price = 3820.0,
-                dps = 150.0,
-                currentYield = 3.93,
-                targetYield = 4.00,
-                targetPrice = 3750.0,
-                dailyChange = "+45 (+1.19%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 精密機器・カメラ",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "7267",
-                name = "本田技研工業 (ホンダ)",
-                market = "東証PRM",
-                sector = "輸送用機器 · 日本株",
-                category = "jp",
-                price = 1680.0,
-                dps = 68.0,
-                currentYield = 4.05,
-                targetYield = 4.20,
-                targetPrice = 1619.0,
-                dailyChange = "+18 (+1.08%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 二輪車世界首位級",
-                alertEnabled = false,
-                badge = "超高配当"
-            ),
-            WatchlistStock(
-                code = "5108",
-                name = "ブリヂストン",
-                market = "東証PRM",
-                sector = "ゴム製品 · 日本株",
-                category = "jp",
-                price = 5850.0,
-                dps = 210.0,
-                currentYield = 3.59,
-                targetYield = 3.70,
-                targetPrice = 5675.0,
-                dailyChange = "+20 (+0.34%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · タイヤ世界首位級",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "5401",
-                name = "日本製鉄",
-                market = "東証PRM",
-                sector = "鉄鋼 · 日本株",
-                category = "jp",
-                price = 3200.0,
-                dps = 160.0,
-                currentYield = 5.00,
-                targetYield = 5.20,
-                targetPrice = 3076.0,
-                dailyChange = "-32 (-0.99%)",
-                isPositive = false,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 鉄鋼国内最大手",
-                alertEnabled = true,
-                badge = "超高配当 (利回り5.00%)"
-            ),
-            WatchlistStock(
-                code = "6301",
-                name = "小松製作所 (コマツ)",
-                market = "東証PRM",
-                sector = "機械 · 日本株",
-                category = "jp",
-                price = 4230.0,
-                dps = 167.0,
-                currentYield = 3.95,
-                targetYield = 4.00,
-                targetPrice = 4175.0,
-                dailyChange = "+34 (+0.81%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 建機世界2位",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "6326",
-                name = "クボタ",
-                market = "東証PRM",
-                sector = "機械 · 日本株",
-                category = "jp",
-                price = 2120.0,
-                dps = 48.0,
-                currentYield = 2.26,
-                targetYield = 2.50,
-                targetPrice = 1920.0,
-                dailyChange = "+5 (+0.24%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 農機国内首位",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "6501",
-                name = "日立製作所",
-                market = "東証PRM",
-                sector = "電気機器 · 日本株",
-                category = "jp",
-                price = 3650.0,
-                dps = 80.0,
-                currentYield = 2.19,
-                targetYield = 2.30,
-                targetPrice = 3478.0,
-                dailyChange = "+55 (+1.53%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 総合電気最大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "6758",
-                name = "ソニーグループ",
-                market = "東証PRM",
-                sector = "電気機器 · 日本株",
-                category = "jp",
-                price = 2850.0,
-                dps = 85.0,
-                currentYield = 2.98,
-                targetYield = 3.00,
-                targetPrice = 2833.0,
-                dailyChange = "+12 (+0.42%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · ゲーム、映画、音楽",
-                alertEnabled = true,
-                badge = "買場目安近接"
-            ),
-            WatchlistStock(
-                code = "6752",
-                name = "パナソニックHD",
-                market = "東証PRM",
-                sector = "電気機器 · 日本株",
-                category = "jp",
-                price = 1320.0,
-                dps = 35.0,
-                currentYield = 2.65,
-                targetYield = 2.80,
-                targetPrice = 1250.0,
-                dailyChange = "+2 (+0.15%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 総合家電大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "6902",
-                name = "デンソー",
-                market = "東証PRM",
-                sector = "輸送用機器 · 日本株",
-                category = "jp",
-                price = 2240.0,
-                dps = 52.0,
-                currentYield = 2.32,
-                targetYield = 2.50,
-                targetPrice = 2080.0,
-                dailyChange = "+12 (+0.54%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 自動車部品最大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "6981",
-                name = "村田製作所",
-                market = "東証PRM",
-                sector = "電気機器 · 日本株",
-                category = "jp",
-                price = 2820.0,
-                dps = 54.0,
-                currentYield = 1.91,
-                targetYield = 2.00,
-                targetPrice = 2700.0,
-                dailyChange = "+10 (+0.36%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 電子部品大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "4452",
-                name = "花王",
-                market = "東証PRM",
-                sector = "化学 · 日本株",
-                category = "jp",
-                price = 5800.0,
-                dps = 152.0,
-                currentYield = 2.62,
-                targetYield = 2.80,
-                targetPrice = 5428.0,
-                dailyChange = "+20 (+0.17%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 34期連続増配企業",
-                alertEnabled = true,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "4063",
-                name = "信越化学工業",
-                market = "東証PRM",
-                sector = "化学 · 日本株",
-                category = "jp",
-                price = 6120.0,
-                dps = 104.0,
-                currentYield = 1.70,
-                targetYield = 1.80,
-                targetPrice = 5777.0,
-                dailyChange = "+45 (+0.74%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 塩ビ・ウエハ世界一",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "8267",
-                name = "イオン",
-                market = "東証PRM",
-                sector = "小売業 · 日本株",
-                category = "jp",
-                price = 3410.0,
-                dps = 40.0,
-                currentYield = 1.17,
-                targetYield = 1.30,
-                targetPrice = 3076.0,
-                dailyChange = "-10 (-0.29%)",
-                isPositive = false,
-                payoutMonths = emptyList(),
-                payoutTiming = "2月下旬 / 8月下旬",
-                desc = "東証PRM · 小売国内最大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "7974",
-                name = "任天堂",
-                market = "東証PRM",
-                sector = "その他製品 · 日本株",
-                category = "jp",
-                price = 8120.0,
-                dps = 186.0,
-                currentYield = 2.29,
-                targetYield = 2.50,
-                targetPrice = 7440.0,
-                dailyChange = "+150 (+1.88%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · ゲーム専用機世界首位",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "8801",
-                name = "三井不動産",
-                market = "東証PRM",
-                sector = "不動産業 · 日本株",
-                category = "jp",
-                price = 1450.0,
-                dps = 34.0,
-                currentYield = 2.34,
-                targetYield = 2.50,
-                targetPrice = 1360.0,
-                dailyChange = "+12 (+0.83%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 不動産総合デベロッパー",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "9020",
-                name = "東日本旅客鉄道 (JR東日本)",
-                market = "東証PRM",
-                sector = "陸運業 · 日本株",
-                category = "jp",
-                price = 2850.0,
-                dps = 60.0,
-                currentYield = 2.11,
-                targetYield = 2.30,
-                targetPrice = 2608.0,
-                dailyChange = "+10 (+0.35%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "6月下旬 / 12月中旬",
-                desc = "東証PRM · 鉄道・生活サービス最大手",
-                alertEnabled = false,
-                badge = "優良ディフェンシブ"
-            ),
-            WatchlistStock(
-                code = "AAPL",
-                name = "アップル",
-                market = "NASDAQ",
-                sector = "テクノロジー · 米国株",
-                category = "us",
-                price = 220.0,
-                currency = "$",
-                dps = 1.0,
-                currentYield = 0.45,
-                targetYield = 0.50,
-                targetPrice = 200.0,
-                dailyChange = "+1.45 (+0.66%)",
-                isPositive = true,
-                payoutMonths = emptyList(),
-                payoutTiming = "各月中旬 (四半期)",
-                desc = "NASDAQ · US Tech · 米国株",
-                alertEnabled = false,
-                badge = "自社株買い+連続増配"
-            )
-        )
-    )
+    private val _watchlist = MutableStateFlow(defaultWatchlistStocks())
     val watchlist: StateFlow<List<WatchlistStock>> = _watchlist.asStateFlow()
 
     fun watchlistProjectionFor(stocks: List<WatchlistStock>) = watchlistProjectionCache.get(stocks)
@@ -2348,8 +1552,8 @@ class DividendViewModel @JvmOverloads constructor(
                     val before = _holdings.value
                     val merged = allocatedHolding(code, allocations, security, before, replaceExisting) ?: return@withContext null
                     val updated = if (before.any { it.id == merged.id }) before.map { if (it.id == merged.id) merged else it } else before + merged
-                    val prices = readCachedPrices()
-                    val dividends = readCachedDividendsPerShare()
+                    val prices = quoteReader.readCachedPrices()
+                    val dividends = quoteReader.readCachedDividendsPerShare()
                     val next = updated.map { runtimeHolding(it, prices, dividends) }
                     withContext(Dispatchers.IO) { localImportStore.saveHoldings(next) }
                     // If a price refresh or another edit happened during IO, merge onto that
@@ -2507,12 +1711,12 @@ class DividendViewModel @JvmOverloads constructor(
     private fun cacheSecurityQuoteValues(security: CloudflareSecurity) {
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
-            val cachedPrices = readCachedPrices()
-            val cachedDividends = readCachedDividendsPerShare()
-            val cachedNoDividendCodes = readCachedNoDividendCodes()
-            val cachedDividendStatusCodes = readCachedDividendStatusCodes()
-            val cachedYieldRates = readCachedYieldRates()
-            val cachedYfinanceYieldRates = readCachedYfinanceYieldRates()
+            val cachedPrices = quoteReader.readCachedPrices()
+            val cachedDividends = quoteReader.readCachedDividendsPerShare()
+            val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes()
+            val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes()
+            val cachedYieldRates = quoteReader.readCachedYieldRates()
+            val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates()
             val prices = cachedPrices.toMutableMap()
             val dividends = cachedDividends.toMutableMap()
             val noDividendCodes = cachedNoDividendCodes.toMutableSet()
@@ -2575,7 +1779,7 @@ class DividendViewModel @JvmOverloads constructor(
             val missingHoldingPrice = _holdings.value.any {
                 it.category == Category.JAPAN && it.shares > 0 && normalizeJapaneseSecurityCode(it.code) == normalized &&
                     (!it.price.isFinite() || it.price <= 0.0)
-            } && readCachedPrices()[normalized] == null
+            } && quoteReader.readCachedPrices()[normalized] == null
             val runChanged = marketPreferences.getString("applied_price_run_id", null) !=
                 marketPreferences.getString("security_run_id_$normalized", null)
             val shouldRefresh = if (runChanged && !fetchFailed(attemptKey)) true else if (missingHoldingPrice) MarketFetchPolicy.shouldFetch(now,
@@ -2606,7 +1810,7 @@ class DividendViewModel @JvmOverloads constructor(
                 val missingPrice = security?.marketPrice?.let { it.isFinite() && it > 0.0 } != true &&
                     _holdings.value.any { it.category == Category.JAPAN && it.shares > 0 &&
                         normalizeJapaneseSecurityCode(it.code) == normalized && (!it.price.isFinite() || it.price <= 0.0) } &&
-                    readCachedPrices()[normalized] == null
+                    quoteReader.readCachedPrices()[normalized] == null
                 recordFetchOutcome(attemptKey, missingPrice)
             }.getOrNull() ?: return cached
             val enriched = withContext(Dispatchers.IO) {
@@ -2954,11 +2158,11 @@ class DividendViewModel @JvmOverloads constructor(
             heldQuotes[code]?.let { it.annualDividendPerShare != null || it.isNoDividendConfirmed } == true
         }
         if (heldQuotes.isNotEmpty()) {
-            val cachedDividendsPerShare = readCachedDividendsPerShare().toMutableMap()
-            val cachedNoDividendCodes = readCachedNoDividendCodes().toMutableSet()
-            val cachedDividendStatusCodes = readCachedDividendStatusCodes().toMutableSet()
-            val cachedYieldRates = readCachedYieldRates().toMutableMap()
-            val cachedYfinanceYieldRates = readCachedYfinanceYieldRates().toMutableMap()
+            val cachedDividendsPerShare = quoteReader.readCachedDividendsPerShare().toMutableMap()
+            val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes().toMutableSet()
+            val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes().toMutableSet()
+            val cachedYieldRates = quoteReader.readCachedYieldRates().toMutableMap()
+            val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates().toMutableMap()
             heldQuotes.forEach { (code, quote) ->
                 cachedDividendsPerShare.updateAnnualDividend(code, quote.annualDividendPerShare,
                     quote.isNoDividendConfirmed, quote.hasDividendStatus)
@@ -2993,7 +2197,7 @@ class DividendViewModel @JvmOverloads constructor(
                     cachedYfinanceYieldRates.forEach { (code, rate) -> put(code, rate) }
                 }.toString())
                 .apply()
-            applyPrices(readCachedPrices(), cachedDividendsPerShare, cachedNoDividendCodes,
+            applyPrices(quoteReader.readCachedPrices(), cachedDividendsPerShare, cachedNoDividendCodes,
                 cachedDividendStatusCodes, cachedYieldRates, cachedYfinanceYieldRates)
             saveRequests.trySend(Unit)
         }
@@ -3046,11 +2250,11 @@ class DividendViewModel @JvmOverloads constructor(
                 val fetchedQuotes = snapshot.quotes
                 val fetchedPrices = fetchedQuotes.filterValues { snapshot.marketDataDate != null && it.quoteDate == snapshot.marketDataDate }
                     .mapValues { (_, quote) -> quote.price }
-                val cachedDividendsPerShare = readCachedDividendsPerShare().toMutableMap()
-                val cachedNoDividendCodes = readCachedNoDividendCodes().toMutableSet()
-                val cachedDividendStatusCodes = readCachedDividendStatusCodes().toMutableSet()
-                val cachedYieldRates = readCachedYieldRates().toMutableMap()
-                val cachedYfinanceYieldRates = readCachedYfinanceYieldRates().toMutableMap()
+                val cachedDividendsPerShare = quoteReader.readCachedDividendsPerShare().toMutableMap()
+                val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes().toMutableSet()
+                val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes().toMutableSet()
+                val cachedYieldRates = quoteReader.readCachedYieldRates().toMutableMap()
+                val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates().toMutableMap()
                 fetchedQuotes.forEach { (code, catalogQuote) ->
                     // The per-security current record may be newer than the catalog.
                     val currentQuote = heldQuotes[code]
@@ -3100,7 +2304,7 @@ class DividendViewModel @JvmOverloads constructor(
                             .put("currency", if (quote.previousClose != null) "JPY" else JSONObject.NULL))
                     }
                 }
-                val mergedPrices = readCachedPrices() + fetchedPrices
+                val mergedPrices = quoteReader.readCachedPrices() + fetchedPrices
                 val json = JSONObject().apply { mergedPrices.forEach { (code, price) -> put(code, price) } }
                 val dividendJson = JSONObject().apply { cachedDividendsPerShare.forEach { (code, dps) -> put(code, dps) } }
                 val noDividendJson = JSONArray().apply { cachedNoDividendCodes.sorted().forEach { put(it) } }
@@ -3174,80 +2378,6 @@ class DividendViewModel @JvmOverloads constructor(
             }
     }
 
-    private fun readPublishedJapaneseQuotes(): Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote> = runCatching {
-        val json = JSONObject(marketPreferences.getString("published_jp_quotes_v1", "{}") ?: "{}")
-        json.keys().asSequence().mapNotNull { code ->
-            val row = json.optJSONObject(code) ?: return@mapNotNull null
-            com.kurogane.dividend.model.PublishedJapaneseQuote.from(
-                code, row.optString("date"), row.optDouble("close"), row.optDouble("previous_close"),
-                row.optString("currency")
-            )?.let { it.code to it }
-        }.toMap()
-    }.getOrDefault(emptyMap())
-
-    private fun readCachedPrices(): Map<String, Double> = parsedPrices.read(marketPreferences.getString("prices", null)) { raw ->
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
-            ?: return@read emptyMap()
-        buildMap {
-            json.keys().forEach { code ->
-                val price = json.optDouble(code, Double.NaN)
-                if (PortfolioMath.validMoney(price) && price > 0.0) put(code.uppercase(java.util.Locale.ROOT), price)
-            }
-        }
-    }
-
-    private fun readCachedDividendsPerShare(): Map<String, Double> = parsedDividends.read(marketPreferences.getString("dividend_per_share", null)) { raw ->
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
-            ?: return@read emptyMap()
-        buildMap {
-            json.keys().forEach { code ->
-                val dps = json.optDouble(code, Double.NaN)
-                if (dps.isFinite() && dps >= 0.0 && PortfolioMath.validMoney(dps)) put(code.uppercase(java.util.Locale.ROOT), dps)
-            }
-        }
-    }
-
-    private fun readCachedYieldRates(): Map<String, Double> = parsedYields.read(marketPreferences.getString("market_yield_rates", null)) { raw ->
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
-            ?: return@read emptyMap()
-        buildMap {
-            json.keys().forEach { code ->
-                val rate = json.optDouble(code, Double.NaN)
-                if (rate.isFinite() && rate in 0.0..100.0) put(code.uppercase(java.util.Locale.ROOT), rate)
-            }
-        }
-    }
-
-    private fun readCachedYfinanceYieldRates(): Map<String, Double> = parsedYfinanceYields.read(marketPreferences.getString("yfinance_yield_rates", null)) { raw ->
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrNull()
-            ?: return@read emptyMap()
-        buildMap {
-            json.keys().forEach { code ->
-                val rate = json.optDouble(code, Double.NaN)
-                if (rate.isFinite() && rate in 0.0..100.0) put(code.uppercase(java.util.Locale.ROOT), rate)
-            }
-        }
-    }
-
-    private fun readCachedDividendPerShare(code: String): Double? =
-        readCachedDividendsPerShare()[code.uppercase(java.util.Locale.ROOT)]
-
-    private fun readCachedNoDividendCodes(): Set<String> = parsedNoDividendCodes.read(marketPreferences.getString("confirmed_no_dividend_codes", null)) { raw -> runCatching {
-        val rows = JSONArray(raw ?: "[]")
-        (0 until rows.length()).mapNotNull { index ->
-            rows.optString(index).trim().uppercase(java.util.Locale.ROOT)
-                .takeIf { it.matches(CACHED_SECURITY_CODE) }
-        }.toSet()
-    }.getOrDefault(emptySet()) }
-
-    private fun readCachedDividendStatusCodes(): Set<String> = parsedDividendStatusCodes.read(marketPreferences.getString("known_dividend_status_codes", null)) { raw -> runCatching {
-        val rows = JSONArray(raw ?: "[]")
-        (0 until rows.length()).mapNotNull { index ->
-            rows.optString(index).trim().uppercase(java.util.Locale.ROOT)
-                .takeIf { it.matches(CACHED_SECURITY_CODE) }
-        }.toSet()
-    }.getOrDefault(emptySet()) }
-
     private fun resolveNoDividendStatus(
         code: String,
         quoteDps: Double?,
@@ -3256,13 +2386,17 @@ class DividendViewModel @JvmOverloads constructor(
         knownStatusCodes: Set<String>
     ): Boolean = when {
         quoteDps?.let { it > 0.0 } == true -> false
+        // An unknown quote does not cancel an explicit zero from an active issuer forecast.
+        com.kurogane.dividend.model.AnnualDividendResolver.issuerForecast(
+            _financialData.value[normalizedSecurityCode(code)], LocalDate.now(ZoneId.of("Asia/Tokyo"))
+        ) == 0.0 -> true
         code in knownStatusCodes -> code in noDividendCodes
         else -> existingStatus || code in noDividendCodes
     }
 
     private fun applyCachedPrices() = applyPrices(
-        readCachedPrices(), readCachedDividendsPerShare(), readCachedNoDividendCodes(),
-        readCachedDividendStatusCodes(), readCachedYieldRates(), readCachedYfinanceYieldRates()
+        quoteReader.readCachedPrices(), quoteReader.readCachedDividendsPerShare(), quoteReader.readCachedNoDividendCodes(),
+        quoteReader.readCachedDividendStatusCodes(), quoteReader.readCachedYieldRates(), quoteReader.readCachedYfinanceYieldRates()
     )
 
     private fun applyPrices(
@@ -3282,7 +2416,7 @@ class DividendViewModel @JvmOverloads constructor(
         _watchlist.update { list -> list.map { stock ->
             val code = stock.code.uppercase(java.util.Locale.ROOT)
             val price = prices[code] ?: stock.price
-            val quoteDps = dividendsPerShare[code]
+            val quoteDps = publishedDps(code, dividendsPerShare[code])
             val noDividendConfirmed = resolveNoDividendStatus(
                 code, quoteDps, stock.isNoDividendConfirmed, noDividendCodes, knownStatusCodes
             )
@@ -3337,80 +2471,25 @@ class DividendViewModel @JvmOverloads constructor(
         _selectedCategory.value = cat
     }
 
-    fun updateTargetYield(code: String, delta: Double) {
-        if (!restoration.isCompleted || !canEditWatchlist()) return
-        _watchlist.update { list ->
-            list.map { stock ->
-                if (stock.code == code) {
-                    if (!delta.isFinite()) return@map stock
-                    val newTarget = PortfolioMath.adjustedTarget(stock.targetYield, delta)
-                    stock.copy(targetYield = newTarget, targetPrice = stock.dps / (newTarget / 100))
-                } else stock
-            }
-        }
-        saveRequests.trySend(Unit)
-    }
+    private val watchlistEditor = WatchlistEditor(
+        stocks = _watchlist,
+        canEdit = { restoration.isCompleted && canEditWatchlist() },
+        usdJpy = { _exchangeRate.value?.usdJpy },
+        requestSave = { saveRequests.trySend(Unit) },
+        applyCachedDividendMonths = ::applyCachedDividendMonths
+    )
 
-    fun toggleWatchlistStock(code: String) {
-        if (!restoration.isCompleted || !canEditWatchlist()) return
-        _watchlist.update { list ->
-            list.map { stock ->
-                if (stock.code == code) {
-                    stock.copy(alertEnabled = !stock.alertEnabled)
-                } else stock
-            }
-        }
-        saveRequests.trySend(Unit)
-    }
+    fun updateTargetYield(code: String, delta: Double) = watchlistEditor.updateTargetYield(code, delta)
 
-    fun removeWatchlistStock(code: String): WatchlistStock? {
-        if (!restoration.isCompleted || !canEditWatchlist()) return null
-        val removed = _watchlist.value.firstOrNull { it.code.equals(code, true) } ?: return null
-        _watchlist.update { list -> list.filterNot { it.code.equals(code, true) } }
-        saveRequests.trySend(Unit)
-        return removed
-    }
+    fun toggleWatchlistStock(code: String) = watchlistEditor.toggleWatchlistStock(code)
 
-    fun restoreWatchlistStock(stock: WatchlistStock): Boolean {
-        if (!restoration.isCompleted || !canEditWatchlist()) return false
-        if (_watchlist.value.any { it.code.equals(stock.code, true) }) return false
-        _watchlist.update { list -> list + stock }
-        saveRequests.trySend(Unit)
-        return true
-    }
+    fun removeWatchlistStock(code: String): WatchlistStock? = watchlistEditor.removeWatchlistStock(code)
 
-    fun toggleWatchlistMembership(holding: Holding) {
-        if (!restoration.isCompleted || !canEditWatchlist()) return
-        _watchlist.update { list ->
-            if (list.any { it.code.equals(holding.code, true) }) list.filterNot { it.code.equals(holding.code, true) }
-            else list + WatchlistStock(holding.code, holding.name, holding.market, holding.sector,
-                if (holding.category == Category.US) "us" else "jp", holding.price, holding.currency, holding.dps,
-                holding.liveYield, holding.liveYield.coerceAtLeast(0.1), holding.price, holding.dailyChange, holding.isPositive,
-                holding.dividendMonths, holding.nextPayoutTiming, "", false, usdJpyRate = _exchangeRate.value?.usdJpy,
-                isNoDividendConfirmed = holding.isNoDividendConfirmed)
-        }
-        saveRequests.trySend(Unit)
-        applyCachedDividendMonths()
-    }
+    fun restoreWatchlistStock(stock: WatchlistStock): Boolean = watchlistEditor.restoreWatchlistStock(stock)
 
-    fun addHoldingToWatchlist(holding: Holding) {
-        if (!restoration.isCompleted || !canEditWatchlist()) return
-        val stock = WatchlistStock(
-            holding.code, holding.name, holding.market, holding.sector,
-            if (holding.category == Category.US) "us" else "jp", holding.price, holding.currency, holding.dps,
-            holding.liveYield, holding.liveYield.coerceAtLeast(0.1), holding.price, holding.dailyChange, holding.isPositive,
-            holding.dividendMonths, holding.nextPayoutTiming, "", false, usdJpyRate = _exchangeRate.value?.usdJpy,
-            isNoDividendConfirmed = holding.isNoDividendConfirmed,
-            yfinanceYieldRate = holding.yfinanceYieldRate,
-            irbankYieldRate = holding.irbankYieldRate,
-            irbankYieldDps = holding.irbankYieldDps
-        )
-        _watchlist.update { list ->
-            if (list.any { it.code.equals(holding.code, true) }) list else list + stock
-        }
-        saveRequests.trySend(Unit)
-        applyCachedDividendMonths()
-    }
+    fun toggleWatchlistMembership(holding: Holding) = watchlistEditor.toggleWatchlistMembership(holding)
+
+    fun addHoldingToWatchlist(holding: Holding) = watchlistEditor.addHoldingToWatchlist(holding)
 
     suspend fun registerWatchlistStock(code: String): Boolean {
         restoration.await()
@@ -3499,49 +2578,11 @@ class DividendViewModel @JvmOverloads constructor(
         applyCachedDividendMonths()
     }
 
+    private val holdingAllocator = HoldingAllocator({ _watchlist.value }, quoteReader::readCachedPrices)
+
     private fun allocatedHolding(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, holdings: List<Holding>, replaceExisting: Boolean = false): Holding? {
         if (!restoration.isCompleted || holdingsLoadFailed) return null
-        val normalized = PortfolioMath.normalizeCode(code)
-        if (!PortfolioMath.validCode(normalized) || allocations.isEmpty() || allocations.none { it.shares > 0 } ||
-            allocations.any { it.shares < 0 || !PortfolioMath.validMoney(it.acquisitionPrice) || it.accountType.isBlank() }) return null
-        val old = holdings.firstOrNull { it.code.equals(normalized, true) }
-        val preset = _watchlist.value.firstOrNull { it.code.equals(normalized, true) }
-        if (old == null && preset == null && security == null) return null
-        val securityHasDividend = security?.annualDividendPerShare?.let { it > 0.0 } == true
-        val noDividendConfirmed = when {
-            securityHasDividend -> false
-            security?.hasDividendStatus == true -> security.isNoDividendConfirmed
-            old?.isNoDividendConfirmed == true || preset?.isNoDividendConfirmed == true -> true
-            else -> false
-        }
-        val dps = when {
-            security?.isNoDividendConfirmed == true -> 0.0
-            security?.annualDividendPerShare != null -> security.annualDividendPerShare
-            security?.hasDividendStatus == true -> 0.0
-            noDividendConfirmed -> 0.0
-            else -> old?.dps ?: preset?.dps ?: 0.0
-        }
-        val price = readCachedPrices()[normalized] ?: security?.marketPrice ?: old?.price ?: preset?.price ?: 0.0
-        if (!PortfolioMath.validMoney(dps) || !PortfolioMath.validMoney(price)) return null
-        val currency = old?.currency ?: preset?.currency ?: if (normalized.matches(Regex("[A-Z]+"))) "$" else "¥"
-        val template = old ?: Holding(
-            id = "holding-$normalized", code = normalized, name = security?.name ?: preset?.name.orEmpty(),
-            sector = security?.industry ?: preset?.sector ?: "業種未登録",
-            market = preset?.market ?: if (currency == "$") "米国株" else "東証", category = if (currency == "$") Category.US else Category.JAPAN,
-            price = price, currency = currency, shares = 0, acqPrice = 0.0, dps = dps, yieldRate = 0.0, yoc = 0.0,
-            nextPayoutTiming = "配当月未取得", nextPayoutAmount = "—", dividendMonths = emptyList(),
-            dividendType = "", accountType = "", dailyChange = "—", isPositive = true
-        )
-        val mergeBase = if (replaceExisting && old != null) {
-            template.copy(shares = 0, acqPrice = 0.0, taxFreeShares = 0, accountType = "")
-        } else template
-        val merged = runCatching {
-            PortfolioMath.mergeAllocations(mergeBase.copy(
-                price = price, dps = dps, name = security?.name ?: template.name,
-                isNoDividendConfirmed = noDividendConfirmed
-            ), allocations)
-        }.getOrNull() ?: return null
-        return merged
+        return holdingAllocator.allocate(code, allocations, security, holdings, replaceExisting)
     }
 
     fun addHoldingAllocations(code: String, allocations: List<HoldingAllocation>): Boolean = addAllocations(code, allocations, null)
@@ -3614,7 +2655,7 @@ class DividendViewModel @JvmOverloads constructor(
                 localImportStore.saveHoldings(emptyList())
                 localImportStore.saveWatchlist(emptyList())
                 check(marketPreferences.edit().clear().commit()) { "価格キャッシュを初期化できませんでした" }
-                synchronized(dividendEventCacheLock) { dividendEventCache.clear() }
+                dividendEventStore.clearHistoryCache()
                 check(displayPreferences.edit().clear().putBoolean("popular_r2_holdings_seeded_v1", true).commit()) { "設定を初期化できませんでした" }
             }
             _watchlistSortSelection.value = null
@@ -3675,7 +2716,7 @@ class DividendViewModel @JvmOverloads constructor(
                 _yieldExcludedCodes.value = runCatching { localImportStore.loadYieldExcludedCodes() }.getOrDefault(emptySet())
                 _dividendHistoryOverrides.value = runCatching { localImportStore.loadDividendHistoryOverrides() }.getOrDefault(emptyMap())
                 _cloudflareSecurityData.value = loadCachedCloudflareSecurityData()
-                _publishedJapaneseQuotes.value = readPublishedJapaneseQuotes()
+                _publishedJapaneseQuotes.value = quoteReader.readPublishedJapaneseQuotes()
                 runCatching { localImportStore.loadHoldings() } to runCatching { localImportStore.loadWatchlist() }
             }
             heldResult.onSuccess { restored ->
@@ -3687,7 +2728,7 @@ class DividendViewModel @JvmOverloads constructor(
             }
             watchedResult.onSuccess { restored ->
                 _watchlist.value = (restored ?: _watchlist.value).map {
-                    it.copy(payoutMonths = emptyList(), payoutTiming = "配当月未取得")
+                    it.copy(payoutMonths = emptyList(), payoutTiming = if (it.isNoDividendConfirmed) "無配" else "配当月未取得")
                 }
             }.onFailure {
                 watchlistLoadFailed = true
@@ -3738,6 +2779,16 @@ class DividendViewModel @JvmOverloads constructor(
                     marketPreferences.getLong("startup_fetch_attempt_at", 0L),
                     marketPreferences.getString("startup_fetch_attempt_jst", null))
                 if (!startupRefreshDue) {
+                    // A same-day app update can invalidate the payload without changing price freshness.
+                    launch {
+                        val codes = (_holdings.value.filter { it.category == Category.JAPAN && it.shares > 0 }.map { it.code } +
+                            _watchlist.value.filter { it.category == "jp" }.map { it.code })
+                            .map { normalizeJapaneseSecurityCode(it) }.distinct()
+                            .filter { marketPreferences.getInt("financial_contract_version_$it", 0) < FINANCIAL_PAYLOAD_VERSION }
+                        for (batch in codes.chunked(4)) coroutineScope {
+                            batch.map { code -> async { runCatchingCancellable { fetchFinancialData(code) } } }.awaitAll()
+                        }
+                    }
                     launch { refreshMarketPricesIfDue(onStartup = true, pricesOnly = true) }
                     return@launch
                 }
@@ -3760,10 +2811,9 @@ class DividendViewModel @JvmOverloads constructor(
 
     private companion object {
         const val MAX_PRICE_RETRY_AFTER_SECONDS = 7L * 24L * 60L * 60L
-        val CACHED_SECURITY_CODE = Regex("[A-Z0-9.\\-]{1,16}")
         const val IRBANK_DIVIDEND_CACHE_VERSION = 3
         const val QUOTE_CHANGE_CONTRACT_VERSION = 1
-        const val FINANCIAL_PAYLOAD_VERSION = 7
+        const val FINANCIAL_PAYLOAD_VERSION = 9
         const val FINANCIAL_REVISION_CACHE_MILLIS = 60_000L
         const val STOCK_ANALYSIS_PAYLOAD_VERSION = 3
         val WATCHLIST_SORT_CRITERIA = setOf("ach", "yield", "price", "code")
