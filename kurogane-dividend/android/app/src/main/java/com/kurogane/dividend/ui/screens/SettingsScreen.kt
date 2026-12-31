@@ -408,6 +408,11 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    NotificationSubsection {
+                        NotificationDiagnosticsSection(notificationSettings,
+                            notificationAccess.priceAllowed, notificationAccess.dividendAllowed,
+                            notificationAccess.dividendChangeAllowed)
+                    }
                 }
             }
         }

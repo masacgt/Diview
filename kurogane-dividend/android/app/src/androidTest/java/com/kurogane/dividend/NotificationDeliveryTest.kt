@@ -85,6 +85,48 @@ class NotificationDeliveryTest {
         load: suspend () -> Map<String, CachedNotificationPrice> = { cacheReads++; NotificationPriceCache(app).read() }) = NotificationDeliveryEngine(
         app, load, clock, { allowed }, { _, _, _ -> posted++; publish })
 
+    @Test fun diagnosticRecordsAreBoundedAndCannotBeRecreatedAfterReset() {
+        store.setEnabled(NotificationKind.PRICE, true)
+        val first = store.beginCheck(NotificationKind.PRICE)
+        val latest = store.beginCheck(NotificationKind.PRICE)
+        store.finishCheck(first, NotificationCheckResult.POSTED)
+        assertEquals(NotificationCheckResult.RUNNING, store.lastCheck(NotificationKind.PRICE)?.result)
+        store.finishCheck(latest, NotificationCheckResult.NO_PENDING)
+        assertEquals(NotificationCheckResult.NO_PENDING, NotificationStore(app).lastCheck(NotificationKind.PRICE)?.result)
+        val stale = store.beginCheck(NotificationKind.PRICE)
+        val diagnostic = app.getSharedPreferences("notification_delivery", Context.MODE_PRIVATE).all.filterKeys { it.startsWith("diagnostic_") }
+        assertEquals(1, diagnostic.size)
+        val row = org.json.JSONObject(diagnostic.values.single().toString())
+        assertEquals(setOf("id", "at", "result"), row.keys().asSequence().toSet())
+        store.clear()
+        store.finishCheck(stale, NotificationCheckResult.POSTED)
+        assertNull(store.lastCheck(NotificationKind.PRICE))
+        assertNull(store.beginCheck(NotificationKind.PRICE))
+    }
+
+    @Test fun diagnosticsDistinguishActualPostFromNoPendingAndPermissionBlock() = runBlocking {
+        store.setEnabled(NotificationKind.PRICE, true)
+        currentTime = ZonedDateTime.parse("2026-10-05T19:45:00+09:00[Asia/Tokyo]")
+        val fresh = mapOf("7203" to CachedNotificationPrice(2500.0, "2026-10-05"))
+        assertEquals(NotificationCheckResult.NOT_AVAILABLE, engine(allowed = false).run(NotificationKind.PRICE, true))
+        assertEquals(NotificationCheckResult.POSTED, engine(load = { fresh }).run(NotificationKind.PRICE, true))
+        assertEquals(NotificationCheckResult.NO_PENDING, engine(load = { fresh }).run(NotificationKind.PRICE, true))
+        assertEquals(1, posted)
+    }
+
+    @Test fun diagnosticsKeepDataRefreshSeparateFromNotificationDelivery() {
+        store.setEnabled(NotificationKind.DIVIDEND, true)
+        store.finishCheck(store.beginCheck(NotificationKind.DIVIDEND, refresh = true), NotificationCheckResult.DATA_PARTIAL)
+        store.finishCheck(store.beginCheck(NotificationKind.DIVIDEND), NotificationCheckResult.NO_PENDING)
+        assertEquals(NotificationCheckResult.DATA_PARTIAL, store.lastCheck(NotificationKind.DIVIDEND, refresh = true)?.result)
+        assertEquals(NotificationCheckResult.NO_PENDING, store.lastCheck(NotificationKind.DIVIDEND)?.result)
+        val old = store.beginCheck(NotificationKind.DIVIDEND)
+        store.setEnabled(NotificationKind.DIVIDEND, false)
+        store.setEnabled(NotificationKind.DIVIDEND, true)
+        store.finishCheck(old, NotificationCheckResult.POSTED)
+        assertEquals(NotificationCheckResult.RUNNING, store.lastCheck(NotificationKind.DIVIDEND)?.result)
+    }
+
     @Test fun disabledOrUnpermittedNotificationsDoNotFetchOrSend() = runBlocking {
         engine().run(NotificationKind.PRICE)
         store.setEnabled(NotificationKind.PRICE, true)
