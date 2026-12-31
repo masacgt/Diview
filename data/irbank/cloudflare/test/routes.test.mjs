@@ -1990,3 +1990,27 @@ test('dividend event verification distinguishes partitions, omitted years and co
   ), unavailable);
   assert.deepEqual((await conflict.json()).items[0].verified_event_years, []);
 });
+test('monthly reference price returns verified daily closes, never an ordinary unverified monthly candle', async () => {
+  const root = 'market/yfinance/v2';
+  const base = `${root}/securities/7203.T/prices/monthly`;
+  const documents = new Map([
+    [`${root}/catalog/current.json`, { generation: '2027-01-04', market_data_date: '2027-01-04', items: [] }],
+    [`${base}/2026.json`, { points: [
+      { month: '2026-06', date: '2026-06-30', close: 80 },
+      { month: '2026-07', date: '2026-07-31', close: 100, verification_status: 'verified' },
+      { month: '2026-08', date: '2026-08-31', close: 140, verification_status: 'unverified' },
+      { month: '2026-09', date: '2026-10-30', close: 150, verification_status: 'verified' },
+      { month: '2026-12', date: '2026-12-30', close: 120 },
+    ] }],
+    [`${base}/2027.json`, { points: [{ month: '2027-01', date: '2027-01-29', close: 200, verification_status: 'verified' }] }],
+  ]);
+  const reads = [];
+  const response = await worker.fetch(new Request('https://example.com/api/v1/monthly-price-history?codes=7203&months=2026-06,2026-07,2026-08,2026-09,2026-12,2027-01'), dividendEnvironment(documents, true, reads));
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).items[0].prices, [
+    { month: '2026-07', date: '2026-07-31', close: 100, verification_status: 'verified' },
+    { month: '2026-08', date: '2026-08-31', close: null, verification_status: 'unverified' },
+    { month: '2026-12', date: '2026-12-30', close: 120 },
+  ]);
+  assert.equal(reads.filter(key => key.includes('/prices/monthly/')).length, 4);
+});

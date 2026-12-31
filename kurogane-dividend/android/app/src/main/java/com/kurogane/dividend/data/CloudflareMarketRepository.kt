@@ -246,7 +246,8 @@ data class CloudflarePopularStocksPage(
 data class CloudflareMonthlyPrice(
     val month: String,
     val date: String,
-    val close: Double
+    val close: Double,
+    val verifiedReferenceMonth: Boolean = false
 )
 
 data class CloudflareMonthlyPriceSeries(
@@ -886,7 +887,10 @@ class CloudflareMarketRepository(
                 if (month !in monthKeys || !date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) || close <= 0.0 || !close.isFinite()) {
                     return@mapNotNull null
                 }
-                CloudflareMonthlyPrice(month, date, close)
+                val isReferenceMonth = !month.endsWith("-12")
+                if (isReferenceMonth && (point.optString("verification_status") != "verified" ||
+                    !date.startsWith("$month-") || runCatching { LocalDate.parse(date) }.isFailure)) return@mapNotNull null
+                CloudflareMonthlyPrice(month, date, close, verifiedReferenceMonth = isReferenceMonth)
             }
             CloudflareMonthlyPriceSeries(code, monthlyPrices.filterNot { it.month in unverifiedMonths }, unverifiedMonths)
         }

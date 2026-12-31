@@ -1683,11 +1683,16 @@ async function readV2MonthlyPrices(env, code, months) {
     if (!point || typeof point !== 'object') continue;
     const month = String(point.month || '');
     const previous = points.get(month);
-    if (previous?.verification_status === 'unverified' && point.verification_status !== 'verified') continue;
+    if ((previous?.verification_status === 'unverified'
+        || (!month.endsWith('-12') && previous?.verification_status === 'verified'))
+        && point.verification_status !== 'verified' && point.verification_status !== 'unverified') continue;
     points.set(month, point);
   }
   return months.map(month => points.get(month))
-    .filter(point => point && (point.verification_status === 'unverified' || finiteNumber(point.close) > 0))
+    .filter(point => point && (point.verification_status === 'unverified'
+      || (finiteNumber(point.close) > 0 && (String(point.month).endsWith('-12')
+        || (point.verification_status === 'verified' && isValidDividendEventDate(point.date)
+          && String(point.date).slice(0, 7) === point.month)))))
     .map(point => point.verification_status === 'unverified'
       ? { month: point.month, date: point.date, close: null, verification_status: 'unverified' }
       : { month: point.month, date: point.date, close: point.close,
@@ -3344,7 +3349,9 @@ export default {
       });
       const items = (await Promise.all(codes.map(async code => {
         const v2Prices = await readV2MonthlyPrices(env, code, months);
-        return { code, prices: v2Prices || [] };
+        // A collection run may have written a month-end partition before the
+        // stable catalog changes. Do not expose a future close until publication.
+        return { code, prices: (v2Prices || []).filter(point => point.date <= stableMarketDate) };
       }))).filter(Boolean);
       const response = json({ items, requested_months: months });
       response.headers.set('cache-control', 'public, max-age=300');

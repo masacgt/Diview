@@ -1690,6 +1690,71 @@ class OfflineFinancialSyncTests(TestCase):
             sync.save_monthly_prices(store, "b", "7203.T", [{"month": "2026-12", "date": "2026-12-30", "close": 129}], as_of=date(2027, 1, 14))
         self.assertEqual(store.documents[hot]["points"], [retained])
 
+    def test_reference_month_end_uses_exact_daily_rows_without_december_or_partial_month(self):
+        # February 2028 is a leap month; July 2027 closes on Friday 30.
+        as_of = date(2028, 3, 15)
+        sessions = sync.completed_month_sessions(as_of)
+        self.assertEqual(len(sessions), 12)
+        self.assertEqual(sessions[0], date(2027, 3, 31))
+        self.assertEqual(sessions[-1], date(2028, 2, 29))
+        self.assertIn(date(2027, 7, 30), sessions)
+        chart = pd.DataFrame({"Close": [90, 100, 130, 140, 200, 210, 300]},
+            index=pd.to_datetime(["2027-07-29", "2027-07-30", "2027-12-30",
+                                 "2028-02-28", "2028-02-29", "2028-02-29", "2028-03-15"]))
+        rows = sync.verified_reference_months(chart, as_of)
+        self.assertEqual(rows, [{"month": "2027-07", "date": "2027-07-30", "close": 100.0,
+                                 "verification_status": "verified"}])
+        last_day = date(2027, 7, 30)
+        rows = sync.verified_reference_months(None, last_day, {"date": last_day.isoformat(), "close": 111})
+        self.assertEqual(rows[0]["close"], 111)
+        self.assertEqual(sync.verified_reference_months(None, date(2027, 7, 29),
+                         {"date": "2027-07-29", "close": 111}), [])
+
+    def test_reference_refresh_keeps_daily_work_unchanged_after_month_check(self):
+        as_of = date(2027, 8, 2)
+        chart = pd.DataFrame({"Close": [100]}, index=pd.to_datetime(["2027-07-30"]))
+        rows, checked, incremental = sync.reference_month_refresh({}, as_of, chart, None,
+            full_daily_frame=False, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, None, "2027-07"))
+        previous = {"reference_monthly_incremental_through": incremental}
+        rows, checked, incremental = sync.reference_month_refresh(previous, as_of, chart, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, "2027-07", "2027-07"))
+        previous["reference_monthly_checked_through"] = checked
+        self.assertEqual(sync.reference_month_refresh(previous, date(2027, 8, 3), chart, None,
+            full_daily_frame=True, new_split=False), ([], checked, incremental))
+        previous["reference_monthly_split_refresh_pending"] = True
+        self.assertEqual(len(sync.reference_month_refresh(previous, as_of, chart, None,
+            full_daily_frame=True, new_split=False)[0]), 1)
+        missing = pd.DataFrame({"Close": [100]}, index=pd.to_datetime(["2027-06-30"]))
+        rows, checked, incremental = sync.reference_month_refresh({}, as_of, missing, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(rows), checked, incremental), (1, "2027-07", None))
+        recovered, _, incremental = sync.reference_month_refresh(
+            {"reference_monthly_checked_through": checked}, as_of, chart, None,
+            full_daily_frame=True, new_split=False)
+        self.assertEqual((len(recovered), incremental), (1, "2027-07"))
+
+    def test_reference_month_storage_keeps_december_and_quarantines_old_split_basis(self):
+        hot = sync.object_key("securities", "7203.T", "prices", "monthly", "2027.json")
+        annual = sync.object_key("archive", "prices", "monthly", "7203.T", "2024.json")
+        old_dec = {"month": "2024-12", "date": "2024-12-30", "close": 250}
+        previous = {"month": "2027-06", "date": "2027-06-30", "close": 100, "verification_status": "verified"}
+        exact = {"month": "2027-07", "date": "2027-07-30", "close": 200, "verification_status": "verified"}
+        store = self.Store({hot: {"points": [previous]}, annual: {"points": [old_dec]}})
+        with patch.object(sync, "read_json", side_effect=store.read) as read, patch.object(sync, "put_json_if_changed", side_effect=store.write):
+            sync.save_monthly_prices(store, "b", "7203.T", [exact], as_of=date(2027, 8, 2),
+                                     invalidate_reference_months=True, reference_only=True)
+            self.assertFalse(any(call.args[2] == annual for call in read.call_args_list))
+            self.assertEqual(store.documents[hot]["points"], [{**previous, "verification_status": "unverified"}, exact])
+            self.assertEqual(store.documents[annual]["points"], [old_dec])
+            # An ordinary monthly candle cannot replace either the quarantined or verified point.
+            sync.save_monthly_prices(store, "b", "7203.T", [{**previous, "verification_status": None, "close": 1},
+                {**exact, "verification_status": None, "close": 1}], as_of=date(2027, 8, 3))
+            self.assertEqual(store.documents[hot]["points"], [{**previous, "verification_status": "unverified"}, exact])
+            sync.save_monthly_prices(store, "b", "7203.T", [previous], as_of=date(2027, 8, 3))
+            self.assertEqual(store.documents[hot]["points"], [previous, exact])
+
     def test_compact_statement_keys_and_unsupported_valuation(self):
         ticker = self.ticker()
         with patch.object(sync, "read_json", return_value=None):

@@ -2040,8 +2040,11 @@ class DividendViewModel @JvmOverloads constructor(
             val month = row.optString("month")
             val date = row.optString("date")
             val close = row.optDouble("close", Double.NaN)
-            if (month.matches(Regex("\\d{4}-(0[1-9]|1[0-2])")) && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && close.isFinite() && close > 0.0)
-                com.kurogane.dividend.data.CloudflareMonthlyPrice(month, date, close) else null
+            val isReferenceMonth = !month.endsWith("-12")
+            val verifiedReference = row.optBoolean("verified_reference_month")
+            if (month.matches(Regex("\\d{4}-(0[1-9]|1[0-2])")) && date.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && close.isFinite() && close > 0.0 &&
+                (!isReferenceMonth || (verifiedReference && date.startsWith("$month-") && runCatching { LocalDate.parse(date) }.isSuccess)))
+                com.kurogane.dividend.data.CloudflareMonthlyPrice(month, date, close, verifiedReferenceMonth = isReferenceMonth) else null
         }.associateBy { it.month }
     }.getOrDefault(emptyMap())
 
@@ -2053,7 +2056,8 @@ class DividendViewModel @JvmOverloads constructor(
         val merged = mergeMonthlyPriceCache(current, prices, unverified)
         if (merged == current && unverified == priorUnverified) return
         val rows = JSONArray().apply {
-            merged.values.sortedBy { it.month }.forEach { put(JSONObject().put("month", it.month).put("date", it.date).put("close", it.close)) }
+            merged.values.sortedBy { it.month }.forEach { put(JSONObject().put("month", it.month).put("date", it.date).put("close", it.close)
+                .put("verified_reference_month", it.verifiedReferenceMonth)) }
         }
         marketPreferences.edit().putString("monthly_prices_v2_$code", rows.toString())
             .putStringSet("monthly_prices_unverified_v2_$code", unverified).apply()

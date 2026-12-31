@@ -42,6 +42,24 @@ class CloudflareMarketRepositoryTest {
         assertEquals(3, urls.size)
     }
 
+    @Test fun monthlyReferencePricesRequireVerificationAndValidSameMonthDate() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(200, """{"items":[{"code":"7203","prices":[
+            {"month":"2026-06","date":"2026-06-30","close":80},
+            {"month":"2026-07","date":"2026-07-31","close":100,"verification_status":"verified"},
+            {"month":"2026-08","date":"2026-08-31","close":null,"verification_status":"unverified"},
+            {"month":"2026-09","date":"2026-09-31","close":140,"verification_status":"verified"},
+            {"month":"2026-10","date":"2026-11-30","close":160,"verification_status":"verified"},
+            {"month":"2026-12","date":"2026-12-30","close":180}
+        ]}]}""")), urls)
+        val rows = repo.fetchMonthlyPriceHistory(listOf("7203"),
+            listOf("2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-12")).single()
+        assertEquals(listOf("2026-07", "2026-12"), rows.prices.map { it.month })
+        assertTrue(rows.prices.first().verifiedReferenceMonth)
+        assertFalse(rows.prices.last().verifiedReferenceMonth)
+        assertEquals(setOf("2026-08"), rows.unverifiedMonths)
+    }
+
     @Test fun searchQuoteCacheExpiresAndPreservesDividendStatus() {
         var now = 0L
         val cache = SearchQuoteCache(nowMillis = { now }, maxEntries = 2)
