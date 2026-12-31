@@ -57,6 +57,7 @@ object AnnualDividendResolver {
         upcoming: CloudflareUpcomingDividendEvent?, today: LocalDate
     ): Pair<Double, Double>? {
         if (financial?.issuerIsKnownEquity != true || financial.issuerIsInvestmentFund ||
+            financial.dividendShareBasisStatus == "unverified_incomplete_corporate_action_history" ||
             financial.period != "${year - 1}/12" || year != today.year ||
             upcoming?.exDividendDate?.let { it.isAfter(today) && it.year == year && it.monthValue == 12 } != true ||
             annualForecast == null || !annualForecast.isFinite() || annualForecast <= 0.0) return null
@@ -84,8 +85,9 @@ object AnnualDividendResolver {
         financial: FinancialData?, year: Int, events: List<CloudflareDividendEvent>, today: LocalDate
     ): Double? {
         if (financial?.issuerIsKnownEquity != true || financial.issuerIsInvestmentFund ||
+            financial.dividendShareBasisStatus == "unverified_incomplete_corporate_action_history" ||
             financial.period.substringBefore('/').toIntOrNull() != year - 1 ||
-            financial.issuerDividends.none { it.fiscalYear == year - 1 && (it.displayDps ?: 0.0) > 0.0 } ||
+            financial.issuerDividends.none { it.fiscalYear == year - 1 && (it.comparableDps ?: 0.0) > 0.0 } ||
             financial.issuerDividends.any { it.fiscalYear == year }) return null
         val month = financial.period.substringAfter('/').toIntOrNull()?.takeIf { it in 1..12 } ?: return null
         val end = java.time.YearMonth.of(year, month).atEndOfMonth()
@@ -100,7 +102,7 @@ object AnnualDividendResolver {
     /** Annual fiscal-period chart values must not incorporate calendar-year events. */
     fun issuerFiscalHistory(financial: FinancialData?): Map<Int, Double> =
         financial?.noDividendFiscalYears.orEmpty().associateWith { 0.0 } + financial?.issuerDividends.orEmpty().groupBy { it.fiscalYear }.mapNotNull { (year, periods) ->
-            periods.singleOrNull()?.displayDps?.let { year to it }
+            periods.singleOrNull()?.comparableDps?.let { year to it }
         }.toMap()
 
     fun issuerFiscalForecast(financial: FinancialData?, fiscalYear: Int, today: LocalDate): Double? =
@@ -109,7 +111,8 @@ object AnnualDividendResolver {
     fun issuerForecast(financial: FinancialData?, today: LocalDate): Double? =
         financial?.forecastAnnualDividend?.takeIf {
             it.isFinite() && it >= 0.0 && financial.forecastFiscalYear?.let { year -> year >= today.year } == true &&
-                (financial.forecastPeriodEnd == null || !financial.forecastPeriodEnd.isBefore(today)) &&
+                (financial.forecastPeriodEnd == null || (!financial.forecastPeriodEnd.isBefore(today) &&
+                    financial.forecastPeriodEnd.year == financial.forecastFiscalYear)) &&
                 (!financial.issuerIsInvestmentFund || financial.forecastFirstPeriodEnd?.isAfter(today) == true)
         }
 
@@ -118,15 +121,19 @@ object AnnualDividendResolver {
         today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo"))
     ): Double? {
         if (upcoming == null || !upcoming.exDividendDate.isAfter(today)) return null
-        val observed = events.filter { !it.date.isAfter(today) && it.amountPerShare.isFinite() && it.amountPerShare >= 0.0 }
-        val currentYearDps = observed.filter { it.date.year == today.year }.sumOf { it.amountPerShare }
-        return when {
-            // Completed observations are historical distributions, not a forecast.
-            upcoming.exDividendDate.year > today.year -> null
-            upcoming.exDividendDate.year == today.year -> observed.maxByOrNull { it.date }
-                ?.let { currentYearDps + it.amountPerShare }
-            else -> null
-        }
+        if (upcoming.exDividendDate.year != today.year) return null
+        val grouped = events.filter { !it.date.isAfter(today) && it.amountPerShare.isFinite() && it.amountPerShare > 0.0 }
+            .groupBy { it.date }
+        if (grouped.values.any { rows -> rows.map { it.amountPerShare }.distinct().size > 1 }) return null
+        val observed = grouped.values.map { it.first() }
+        val current = observed.filter { it.date.year == today.year }
+        val latest = current.maxByOrNull { it.date } ?: return null
+        // A one-off or changed distribution cannot establish the next amount.
+        // Inconsistent observed amounts are not evidence of a recurring cash amount.
+        if (current.any { kotlin.math.abs(it.amountPerShare - latest.amountPerShare) > 1e-8 }) return null
+        if (observed.any { it.date.year == today.year - 1 && it.date.monthValue == latest.date.monthValue &&
+                kotlin.math.abs(it.amountPerShare - latest.amountPerShare) > 1e-8 }) return null
+        return (current.sumOf { it.amountPerShare } + latest.amountPerShare).takeIf { it.isFinite() }
     }
 
     fun forecast(
@@ -143,7 +150,9 @@ object AnnualDividendResolver {
             (financial.annualReference != null || financial.issuerDividends.isNotEmpty() || financial.yahooDividendCurrentStatus == "no_dividend")) return null
         // A secondary estimate must not displace the published annual amount or confirmed zero.
         if (category == Category.JAPAN && hasPublishedDividend && !isJreit) return null
-        return eventForecast(events, upcoming, today)?.takeIf { knownEquity && it.isFinite() && it >= 0.0 }
+        val comparableEvents = financial?.dividendShareBasisStatus != "unverified_incomplete_corporate_action_history"
+        return eventForecast(events.takeIf { comparableEvents }.orEmpty(), upcoming, today)
+            ?.takeIf { knownEquity && it.isFinite() && it >= 0.0 }
             ?: financial?.yahooForwardAnnualDividendRate?.takeIf {
                 (knownEquity || (category == Category.JAPAN && isJreit && financial.yahooDividendRateStatus != "failed" &&
                     financial.yahooDividendCurrentStatus != "no_dividend")) && it.isFinite() && it > 0.0 &&

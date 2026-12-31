@@ -996,30 +996,76 @@ function isFreshDividendBasis(basis, current) {
   return Number.isFinite(basisTime) && (!Number.isFinite(currentTime) || basisTime >= currentTime);
 }
 
+function hasVerifiedDividendBasis(basis) {
+  return basis?.amount_verification_status === 'verified' && Array.isArray(basis.records)
+    && !(basis.coverage?.documents_with_errors > 0)
+    && basis.records.every(record => {
+      const amount = finiteNumber(record?.amount);
+      const raw = finiteNumber(record?.raw_amount);
+      const factor = finiteNumber(record?.share_adjustment_factor);
+      const historical = record?.source_amount_basis === 'historical_share_basis';
+      const alreadyCurrent = ['current_share_basis', 'same_basis_no_subsequent_actions'].includes(record?.source_amount_basis);
+      if (!isValidDividendEventDate(record?.date) || !(amount > 0) || !(raw > 0) || !(factor > 0)
+          || (!historical && (!alreadyCurrent || factor !== 1))) return false;
+      const expected = raw / factor;
+      return Number.isFinite(expected) && Math.abs(amount - expected) <= Math.max(5e-9, Math.abs(expected) * 1e-12);
+    });
+}
+
 function isCurrentDividendBasis(basis, current) {
-  return basis?.status === 'available' && isFreshDividendBasis(basis, current);
+  return basis?.status === 'available' && isFreshDividendBasis(basis, current) && hasVerifiedDividendBasis(basis);
+}
+
+function dividendBasisReviewStatus(basis, current) {
+  if (basis?.status === 'review_required') return 'review_required';
+  return isCurrentDividendBasis(basis, current) ? 'available' : 'review_required_amount_basis';
+}
+
+function verifiedActionRatios(actionDocument, asOfDate) {
+  if (actionDocument?.status !== 'available' || !Array.isArray(actionDocument.events)
+      || (actionDocument.errors || []).length > 0
+      || (actionDocument.coverage?.documents_with_errors || 0) > 0
+      || (actionDocument.coverage?.conflicting_dates || []).length > 0) return null;
+  const from = String(actionDocument.coverage?.disclosures_from || '');
+  const to = String(actionDocument.coverage?.disclosures_to || '');
+  if (!isValidDividendEventDate(from) || !isValidDividendEventDate(to) || to < asOfDate || from > to) return null;
+  const ratios = new Map();
+  for (const action of actionDocument.events || []) {
+    const day = String(action?.effective_date || '');
+    const ratio = finiteNumber(action?.ratio);
+    if (!isValidDividendEventDate(day) || ratio === null || ratio <= 0) return null;
+    if (ratios.has(day) && ratios.get(day) !== ratio) return null;
+    ratios.set(day, ratio);
+  }
+  return { from, ratios };
 }
 
 function currentShareBasisDps(record, issuerFinancialPeriods, actionDocument, asOfDate) {
   const sourceDps = finiteNumber(record?.annual_dps);
-  if (sourceDps === null || actionDocument?.status !== 'available'
-    || (actionDocument?.errors || []).length > 0
-    || (actionDocument?.coverage?.conflicting_dates || []).length > 0) return null;
-  const fiscalYear = String(record?.fiscal_year ?? '').slice(0, 4);
-  const periods = (Array.isArray(issuerFinancialPeriods) ? issuerFinancialPeriods : []).filter(row =>
-    String(row?.fiscal_year || '').slice(0, 4) === fiscalYear
-      && /^\d{4}-\d{2}-\d{2}$/.test(String(row?.period_end || '')));
+  const actions = verifiedActionRatios(actionDocument, asOfDate);
+  if (sourceDps === null || !actions) return null;
+  const periodKey = String(record?.period_end || record?.fiscal_period || record?.period || record?.fiscal_year || '').replaceAll('/', '-');
+  const periods = (Array.isArray(issuerFinancialPeriods) ? issuerFinancialPeriods : []).filter(row => {
+    const end = String(row?.period_end || '');
+    return isValidDividendEventDate(end)
+      && (end === periodKey || end.startsWith(periodKey + '-'));
+  });
   if (periods.length !== 1) return null;
   const periodEnd = String(periods[0].period_end);
-  const coverageFrom = String(actionDocument?.coverage?.disclosures_from || '');
-  const coverageTo = String(actionDocument?.coverage?.disclosures_to || '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(coverageFrom) || coverageFrom > periodEnd
-    || !/^\d{4}-\d{2}-\d{2}$/.test(coverageTo) || coverageTo < asOfDate) return null;
+  if (actions.from > periodEnd || periodEnd > asOfDate) return null;
+  // An annual amount may combine interim and final dividends around a split
+  // occurring within that fiscal period. Without explicit basis evidence it
+  // is not safe to divide the combined amount as if it were one event.
+  const previousEnds = (issuerFinancialPeriods || []).map(row => String(row?.period_end || ''))
+    .filter(day => isValidDividendEventDate(day) && day < periodEnd).sort();
+  const periodStart = String(periods[0].period_start || '');
+  const conservativeStart = [periodEnd.slice(0, 4) - 1, periodEnd.slice(5, 7), periodEnd.slice(8, 10)].join('-');
+  const lowerBound = isValidDividendEventDate(periodStart) && periodStart < periodEnd
+    ? periodStart : previousEnds.at(-1) || conservativeStart;
+  if ([...actions.ratios].some(([day, ratio]) => day >= lowerBound && day <= periodEnd && ratio !== 1)) return null;
   let factor = 1;
-  for (const action of actionDocument.events || []) {
-    const actionDate = String(action?.effective_date || '');
-    const ratio = finiteNumber(action?.ratio);
-    if (actionDate > periodEnd && actionDate <= asOfDate && ratio !== null && ratio > 0) factor *= ratio;
+  for (const [actionDate, ratio] of actions.ratios) {
+    if (actionDate > periodEnd && actionDate <= asOfDate) factor *= ratio;
   }
   if (!Number.isFinite(factor) || factor <= 0) return null;
   return {
@@ -1522,18 +1568,18 @@ async function readV2FinancialPayload(env, code, listing = null) {
   );
   const shareActions = await readIssuerShareActions(env, code);
   const normalizedBasis = await readNormalizedDividendBasis(env, `${code}.T`);
-  const normalizedBasisFresh = isFreshDividendBasis(normalizedBasis, current);
+  const normalizedBasisPresent = normalizedBasis != null;
   const normalizedBasisCurrent = isCurrentDividendBasis(normalizedBasis, current);
   const effectiveDividendHistory = normalizedBasisCurrent
     ? yfinanceCalendarYearDividends(normalizedBasis.records, normalizedBasis.amount_basis)
-    : normalizedBasisFresh
-      ? { records: [], status: normalizedBasis.status || 'review_required', amount_basis: 'unverified' }
+    : normalizedBasisPresent
+      ? { records: [], status: dividendBasisReviewStatus(normalizedBasis, current), amount_basis: 'unverified' }
       : dividendHistory;
   const calendarYearMetrics = current?.dividend?.calendar_year_metrics || null;
-  const effectiveDividendMetrics = normalizedBasisFresh
+  const effectiveDividendMetrics = normalizedBasisPresent
     ? calendarYearDividendTrend(effectiveDividendHistory.records)
     : calendarYearMetrics;
-  const dividendRows = normalizedBasisFresh
+  const dividendRows = normalizedBasisPresent
     ? effectiveDividendHistory.records
     : Array.isArray(calendarYearMetrics?.annual_records)
     ? calendarYearMetrics.annual_records
@@ -1556,7 +1602,7 @@ async function readV2FinancialPayload(env, code, listing = null) {
     const reportedDps = finiteNumber(record.annual_dps);
     const adjustedDps = finiteNumber(record.annual_dps_adjusted);
     if (reportedDps === null && adjustedDps === null) continue;
-    const period = String(record.period_end || record.fiscal_period || record.period || fiscalYearMatch[1]).replaceAll('/', '-');
+    const period = String(record.period_end || record.fiscal_period || record.period || record.fiscal_year || fiscalYearMatch[1]).replaceAll('/', '-');
     if (!/^\d{4}(?:-(?:0[1-9]|1[0-2])(?:-\d{2})?)?$/.test(period)) continue;
     issuerDividendRecordsByPeriod.set(period, {
       ...record,
@@ -1586,10 +1632,16 @@ async function readV2FinancialPayload(env, code, listing = null) {
     });
   }
   const issuerFinancialPeriods = annual.length ? annual : irbankOverview?.financials?.annual || [];
-  const asOfDate = new Date().toISOString().slice(0, 10);
+  const asOfDate = japanDate();
+  const hasActionEvidence = Boolean(shareActions && ((shareActions.events || []).length > 0
+    || shareActions.status === 'review_required' || (shareActions.errors || []).length > 0
+    || shareActions.coverage?.documents_with_errors > 0 || (shareActions.coverage?.conflicting_dates || []).length > 0));
   const issuerDividendRecords = [...issuerDividendRecordsByPeriod.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([, record]) => {
+      const reportedZero = finiteNumber(record.annual_dps) === 0 &&
+        [record.annual_dps_adjusted, record.annual_dps_current_share_basis]
+          .every(value => finiteNumber(value) === null || finiteNumber(value) === 0);
       const adjusted = currentShareBasisDps(record, issuerFinancialPeriods, shareActions, asOfDate);
       return ({
       ...record,
@@ -1599,7 +1651,8 @@ async function readV2FinancialPayload(env, code, listing = null) {
         share_basis_period_end: adjusted.period_end,
         share_basis_as_of: adjusted.as_of,
         share_basis_status: 'verified_from_issuer_actions',
-      } : {}),
+      } : hasActionEvidence ? { share_basis_status: 'unverified_incomplete_corporate_action_history',
+        excluded_from_comparison: !reportedZero } : {}),
       field_units: {
         ...(record.field_units && typeof record.field_units === 'object' ? record.field_units : {}),
         ...(finiteNumber(record.annual_dps) !== null ? { annual_dps: financialUnitContract.api_units.per_share } : {}),
@@ -1609,6 +1662,24 @@ async function readV2FinancialPayload(env, code, listing = null) {
       },
       });
     });
+  // Year-level zero is never derived from a current no-dividend status or an
+  // empty history. Emit only explicit issuer actuals tied to an exact known period.
+  const confirmedNoDividendFiscalYears = issuerDividendRecords.flatMap(record => {
+    if (record.excluded_from_comparison || finiteNumber(record.annual_dps) !== 0
+        || [record.annual_dps_adjusted, record.annual_dps_current_share_basis]
+          .some(value => finiteNumber(value) !== null && finiteNumber(value) !== 0)) return [];
+    const periodKey = String(record.fiscal_period || '');
+    const ends = (Array.isArray(issuerFinancialPeriods) ? issuerFinancialPeriods : []).map(row => String(row?.period_end || ''))
+      .filter(day => isValidDividendEventDate(day) && (day === periodKey || day.startsWith(periodKey + '-')));
+    if (new Set(ends).size !== 1 || ends[0] >= asOfDate) return [];
+    const historicalConflicts = irbankIssuerDividendRecords.filter(raw => {
+      const rawPeriod = String(raw?.period_end || raw?.fiscal_period || raw?.period || raw?.fiscal_year || '').replaceAll('/', '-');
+      return rawPeriod === periodKey && [raw.annual_dps, raw.annual_dps_adjusted].some(value => finiteNumber(value) > 0);
+    });
+    if (historicalConflicts.length) return [];
+    return [{ fiscal_year: record.fiscal_year, period_end: ends[0], annual_dps: 0,
+      unit: 'jpy_per_share', source: 'IRBANK', evidence: 'issuer_reported_actual' }];
+  });
   const issuerForecast = irbankDividendItem?.forecast && typeof irbankDividendItem.forecast === 'object'
     ? {
       ...irbankDividendItem.forecast,
@@ -1620,12 +1691,13 @@ async function readV2FinancialPayload(env, code, listing = null) {
       },
     }
     : null;
-  const shareBasisStatus = shareActions?.status === 'available' && (shareActions.events || []).length > 0
-    && !(shareActions.errors || []).length
-    ? 'verified_from_issuer_actions'
-    : shareActions?.status === 'review_required' || (shareActions?.errors || []).length
-      ? 'unverified_incomplete_corporate_action_history'
-      : null;
+  const calendarShareBasisStatus = normalizedBasisCurrent && (!hasActionEvidence || verifiedActionRatios(shareActions, asOfDate)) ? 'verified_from_issuer_actions'
+    : normalizedBasisPresent || hasActionEvidence ? 'unverified_incomplete_corporate_action_history' : null;
+  const issuerVerifiedRows = issuerDividendRecords.filter(row => row.share_basis_status === 'verified_from_issuer_actions').length;
+  const issuerShareBasisStatus = hasActionEvidence
+    ? issuerVerifiedRows === issuerDividendRecords.length && issuerVerifiedRows > 0 ? 'verified_from_issuer_actions'
+      : issuerVerifiedRows > 0 ? 'partially_verified_from_issuer_actions' : 'unverified_incomplete_corporate_action_history'
+    : null;
   const dividendHistoryStatus = current?.field_status?.dividend_history;
   const rawPayoutRatio = finiteNumber(current?.statistics?.payoutRatio);
   const rawPayoutUnit = yfinanceStatisticsFieldUnit(current, 'payoutRatio');
@@ -1649,12 +1721,13 @@ async function readV2FinancialPayload(env, code, listing = null) {
       metrics_as_of_year: finiteNumber(effectiveDividendMetrics?.latest_completed_year),
       source: 'Yahoo Finance via yfinance',
       current: current?.dividend || null,
-      ...(shareBasisStatus ? { share_basis_status: shareBasisStatus } : {}),
+      ...(calendarShareBasisStatus ? { share_basis_status: calendarShareBasisStatus,
+        amount_verification_status: calendarShareBasisStatus === 'verified_from_issuer_actions' ? 'verified' : 'unverified' } : {}),
       payout_ratio: payoutRatio,
       field_units: { payout_ratio: financialUnitContract.api_units.ratio },
       field_status: {
         ...(current?.field_status || {}),
-        dividend_history: normalizedBasisFresh ? effectiveDividendHistory.status : dividendHistoryStatus || dividendHistory.status,
+        dividend_history: normalizedBasisPresent ? effectiveDividendHistory.status : dividendHistoryStatus || dividendHistory.status,
         consecutive_dividend_increase_years: effectiveDividendMetrics?.status || 'not_fetched',
         no_cut_years: effectiveDividendMetrics?.status || 'not_fetched',
         payout_ratio: payoutRatio != null ? 'available' : 'empty',
@@ -1662,6 +1735,7 @@ async function readV2FinancialPayload(env, code, listing = null) {
     },
     issuer_dividends: {
       records: issuerDividendRecords,
+      confirmed_no_dividend_fiscal_years: confirmedNoDividendFiscalYears,
       edinet_code: irbankDividendItem?.edinet_code || null,
       latest_actual: latestIssuerActual || issuerDividendRecords.at(-1) || null,
       forecast: issuerForecast,
@@ -1670,9 +1744,10 @@ async function readV2FinancialPayload(env, code, listing = null) {
       source: irbankDividendIndex?.source || 'IRBANK Connect',
       attribution: irbankDividendIndex?.attribution
         || irbankOverview?.sources?.dividends || null,
-      status: issuerDividendRecords.length || irbankDividendItem?.actual_status === 'available' ? 'available' : 'empty',
+      // An empty global result is not year-specific no-dividend proof, including for older clients.
+      status: issuerDividendRecords.length ? 'available' : 'empty_unverified_periods',
       forecast_status: irbankDividendItem?.forecast_status || 'not_fetched',
-      ...(shareBasisStatus ? { share_basis_status: shareBasisStatus } : {}),
+      ...(issuerShareBasisStatus ? { share_basis_status: issuerShareBasisStatus } : {}),
     },
     valuation: { history: valuation, seed_history: seedValuation, field_status: valuationStatus },
     market: current ? {
@@ -3114,16 +3189,16 @@ export default {
             v2Symbol ? readV2Json(env, `${YFINANCE_V2_ROOT}/securities/${v2Symbol}/current.json`) : Promise.resolve(null),
             readNormalizedDividendBasis(env, symbol),
           ]);
-          const basisFresh = isFreshDividendBasis(dividendBasis, current);
+          const basisPresent = dividendBasis != null;
           const basisCurrent = isCurrentDividendBasis(dividendBasis, current);
-          const sourceEvents = basisFresh
-            ? dividendBasis.records.filter(event => years.includes(Number(String(event?.date || '').slice(0, 4))))
+          const sourceEvents = basisPresent
+            ? basisCurrent ? dividendBasis.records.filter(event => years.includes(Number(String(event?.date || '').slice(0, 4)))) : []
             : v2Events?.records;
           const storedHistoryStatus = current?.field_status?.dividend_history
             || (sourceEvents ? (sourceEvents.length > 0 ? 'available' : 'empty') : 'not_fetched');
           const estimatedHistoryEvent = estimatedEventsBySymbol.get(symbol);
-          const historyStatus = basisFresh && dividendBasis.status !== 'available'
-            ? dividendBasis.status || 'review_required'
+          const historyStatus = basisPresent && !basisCurrent
+            ? dividendBasisReviewStatus(dividendBasis, current)
             : estimatedHistoryEvent && ['empty', 'not_fetched'].includes(storedHistoryStatus)
               ? 'available' : storedHistoryStatus;
           // Partition existence or explicit successful dated observation is evidence.
@@ -3134,7 +3209,7 @@ export default {
           const verifiedEventYears = ['available', 'empty'].includes(storedHistoryStatus)
             && ['available', 'empty'].includes(historyStatus)
             ? years.filter(year => !(v2Events?.invalidYears || []).includes(year)
-              && (!basisFresh || (sourceEvents.filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
+              && (!basisPresent || (sourceEvents.filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
                 .every(event => isValidDividendEventDate(event?.date) && finiteNumber(event.amount) > 0)
                 && (v2Events?.records || []).filter(event => Number(String(event?.date || '').slice(0, 4)) === year)
                 .every(raw => sourceEvents.some(event => event.date === raw.date))))

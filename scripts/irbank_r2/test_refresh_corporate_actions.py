@@ -46,13 +46,35 @@ class CorporateActionExtractionTests(unittest.TestCase):
             {"effective_date": "2025-07-27", "ratio": 14_000_000},
         ]
         rows = normalize_raw_dividends([
-            {"date": "2022-03-30", "amount": 12},
+            {"date": "2022-03-30", "amount": 12, "verified_amount_basis": "historical_share_basis"},
             {"date": "2026-03-30", "amount": 42},
         ], actions, date(2026, 11, 3), date(2017, 1, 1))
         self.assertAlmostEqual(rows[0]["amount"], 12 / 4.2, places=7)
         self.assertEqual(rows[0]["share_adjustment_factor"], 4.2)
         self.assertEqual(rows[1]["amount"], 42)
         self.assertEqual(rows[1]["share_adjustment_factor"], 1)
+
+    def test_unknown_basis_before_split_is_not_normalized_or_published(self):
+        actions = [{"effective_date": "2024-05-01", "ratio": 2}]
+        with self.assertRaisesRegex(ValueError, "Unverified dividend amount basis"):
+            normalize_raw_dividends([{"date": "2023-03-30", "amount": 50}], actions,
+                date(2026, 12, 31), date(2017, 1, 1))
+        # The already adjusted amount must stay unchanged; duplicate evidence must
+        # not double the split factor on explicitly historical share amounts.
+        rows = normalize_raw_dividends([
+            {"date": "2023-03-30", "amount": 50, "verified_amount_basis": "current_share_basis"},
+            {"date": "2023-09-30", "amount": 100, "verified_amount_basis": "historical_share_basis"},
+        ], actions + actions, date(2026, 12, 31), date(2017, 1, 1))
+        self.assertEqual([row["amount"] for row in rows], [50, 50])
+        self.assertEqual([row["share_adjustment_factor"] for row in rows], [1, 2])
+        with self.assertRaisesRegex(ValueError, "Conflicting issuer share actions"):
+            normalize_raw_dividends([], actions + [{"effective_date": "2024-05-01", "ratio": 3}],
+                date(2026, 12, 31), date(2017, 1, 1))
+
+    def test_future_cash_event_is_not_used_as_observed_history(self):
+        rows = normalize_raw_dividends([{"date": "2027-01-01", "amount": 100}], [],
+                                       date(2026, 12, 31), date(2017, 1, 1))
+        self.assertEqual(rows, [])
 
     def test_conflicting_values_on_one_ex_date_fail_closed(self):
         with self.assertRaisesRegex(ValueError, "Conflicting raw dividends"):

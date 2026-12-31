@@ -317,6 +317,21 @@ class CloudflareMarketRepositoryTest {
         assertEquals(1, urls.size)
     }
 
+    @Test fun pendingIdentityAlsoRejectsUnexpectedQuoteAndDividend() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(Connection(200, """{"code":"7203","name":"Pending issuer",
+            "identity_status":"pending","listing_status":"active","market_price":{"close":9999},
+            "dividend":{"annual_dps":123},"dividend_status":"available"}""")), urls)
+        val stock = repo.getSecurity("7203")!!
+        assertEquals("pending", stock.identityStatus)
+        assertNull(stock.marketPrice)
+        assertNull(stock.annualDividendPerShare)
+        assertFalse(stock.hasDividendStatus)
+        assertTrue(isIdentityQuarantined(stock.identityStatus))
+        assertFalse(isIdentityQuarantined("verified"))
+        assertEquals(1, urls.size)
+    }
+
     @Test fun explicitInactiveDetailNeverUsesStaleCatalogFallback() = runBlocking {
         val urls = mutableListOf<String>()
         val repo = repository(mutableListOf(

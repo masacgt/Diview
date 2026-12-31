@@ -86,7 +86,7 @@ fun AssetManagementScreen(
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
     val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
-    val reviewCodes = listingData.filterValues { it.identityStatus == "review_required" || it.listingStatus == "inactive" }.keys
+    val reviewCodes = listingData.filterValues { com.kurogane.dividend.data.isIdentityQuarantined(it.identityStatus) || it.listingStatus == "inactive" }.keys
     val hasOldHoldingPrices = holdingsSnapshot.any { com.kurogane.dividend.data.normalizeJapaneseSecurityCode(it.code) in reviewCodes }
     val hasMissingJapaneseHoldingPrices = remember(viewModel, holdingsSnapshot) {
         viewModel.hasMissingJapaneseHoldingPrices()

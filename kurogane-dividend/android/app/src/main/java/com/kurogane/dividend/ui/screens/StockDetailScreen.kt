@@ -227,7 +227,7 @@ fun StockDetailScreen(
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
-            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" && resolvedSecurity?.identityStatus != "review_required" -> 0.0
+            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" && !com.kurogane.dividend.data.isIdentityQuarantined(resolvedSecurity?.identityStatus) -> 0.0
             else -> holding.dps
         }
         val calculatedYield = com.kurogane.dividend.model.PortfolioMath.yieldPercent(dps, price)
@@ -331,8 +331,10 @@ fun StockDetailScreen(
     val currentCalendarYear = currentCalendarDate.year
     val dividendEventYears = (currentCalendarYear - 7..currentCalendarYear).toList()
     val useJreitCalendarHistory = com.kurogane.dividend.model.AnnualDividendResolver.useJreitCalendarHistory(isJreit, financial)
-    val chartDividendEvents = remember(currentHolding.code, dividendEventRevision) {
-        viewModel.dividendEventsFor(currentHolding.code)
+    val calendarAmountsVerified = financial?.dividendShareBasisStatus != "unverified_incomplete_corporate_action_history"
+    val chartDividendEvents = remember(currentHolding.code, dividendEventRevision, calendarAmountsVerified) {
+        // Keep the actual cache intact, but never sum unconfirmed share-basis values.
+        if (calendarAmountsVerified) viewModel.dividendEventsFor(currentHolding.code) else emptyList()
     }
     var dividendEventsLoading by remember(currentHolding.code) { mutableStateOf(true) }
     var dividendEventsLoadFailed by remember(currentHolding.code) { mutableStateOf(false) }
@@ -477,7 +479,8 @@ fun StockDetailScreen(
     }
     val isCalendarYearDividendHistory = financial?.dividendHistoryBasis == "calendar_year_observed_distributions"
     val dividendShareBasisUnverified = financial?.dividendShareBasisStatus == "unverified_incomplete_corporate_action_history"
-        || financial?.issuerDividendShareBasisStatus == "unverified_incomplete_corporate_action_history"
+        || financial?.issuerDividendShareBasisStatus in setOf("unverified_incomplete_corporate_action_history",
+            "partially_verified_from_issuer_actions")
     val baseProfile = financial?.profile ?: com.kurogane.dividend.model.StockFinancialProfile()
     var financialError by remember(currentHolding.code) { mutableStateOf(false) }
     var financialLoading by remember(currentHolding.code) { mutableStateOf(currentHolding.category == com.kurogane.dividend.model.Category.JAPAN) }
@@ -934,7 +937,7 @@ fun StockDetailScreen(
                     "unknown" -> "銘柄の掲載状態は未確認です"
                     else -> null
                 }
-                if (security?.identityStatus == "review_required") {
+                if (com.kurogane.dividend.data.isIdentityQuarantined(security?.identityStatus)) {
                     StatusMessage("銘柄コードの識別情報が変更された可能性があります。保有・取引履歴と手動データを保持し、新しい市場データとの結合を停止しています。要確認。")
                 }
                 status?.let { StatusMessage(if (checkedAt != null) "$it　確認日: $checkedAt" else it) }

@@ -554,12 +554,12 @@ class CloudflareMarketRepository(
         }
         val listingStatus = root.stringOrNull("listing_status")
         val identityStatus = root.stringOrNull("identity_status")
-        if (listingStatus == "inactive" || identityStatus == "review_required") searchResults.forgetCode(normalized)
+        if (listingStatus == "inactive" || isIdentityQuarantined(identityStatus)) searchResults.forgetCode(normalized)
         // Explicitly unavailable current listings must not be resurrected from an older bulk quote cache.
-        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && identityStatus != "review_required" &&
+        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" && !isIdentityQuarantined(identityStatus) &&
             root.stringOrNull("quote_status") != "unavailable") runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
         require(root.optString("code", normalized).equals(normalized, true)) { "Security response code mismatch" }
-        if (identityStatus == "review_required") return@withContext CloudflareSecurity(
+        if (isIdentityQuarantined(identityStatus)) return@withContext CloudflareSecurity(
             code = normalized, name = root.optString("name").ifBlank { normalized },
             annualDividendPerShare = null, marketPrice = null,
             listingStatus = listingStatus, listingCheckedAt = root.stringOrNull("listing_checked_at"),

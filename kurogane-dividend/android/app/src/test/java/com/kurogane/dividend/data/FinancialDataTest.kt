@@ -37,13 +37,41 @@ class FinancialDataTest {
           "dividends":{"records":[],"current":{"dividend_status":"$current"},"field_status":{"dividend_history":"$status"}},
           "financials":{"annual":[{"period_end":"2023-12-31"},{"period_end":"2024-12-31"},
             {"period_end":"2020-07-31"},{"period_end":"2020-12-31"},{"period_end":"2099-12-31"}]}
-        }""")
+        }""").apply {
+            // The success fixture now includes explicit period-scoped issuer
+            // evidence; empty global statuses alone never prove a historical zero.
+            if (status == "empty" && current == "no_dividend" && issuerStatus == "empty") {
+                getJSONObject("issuer_dividends").put("confirmed_no_dividend_fiscal_years", org.json.JSONArray(
+                    listOf("2020-07-31", "2020-12-31", "2023-12-31", "2024-12-31", "2099-12-31").map { day ->
+                        JSONObject().put("fiscal_year", day.take(4).toInt()).put("period_end", day)
+                            .put("annual_dps", 0).put("unit", "jpy_per_share")
+                            .put("source", "IRBANK").put("evidence", "issuer_reported_actual")
+                    }
+                ))
+            }
+        }
         val result = FinancialData.parse(fixture(), "6721")
         assertEquals(setOf(2020, 2023, 2024), result.noDividendFiscalYears)
         assertEquals(mapOf(2020 to 0.0, 2023 to 0.0, 2024 to 0.0), AnnualDividendResolver.issuerFiscalHistory(result))
         assertTrue(FinancialData.parse(fixture(status = "failed"), "6721").noDividendFiscalYears.isEmpty())
         assertTrue(FinancialData.parse(fixture(current = "unknown"), "6721").noDividendFiscalYears.isEmpty())
         assertTrue(FinancialData.parse(fixture(issuerStatus = "failed"), "6721").noDividendFiscalYears.isEmpty())
+        val noEvidence = fixture().apply { getJSONObject("issuer_dividends").remove("confirmed_no_dividend_fiscal_years") }
+        assertTrue(FinancialData.parse(noEvidence, "6721").noDividendFiscalYears.isEmpty())
+        val mismatch = fixture().apply {
+            getJSONObject("issuer_dividends").getJSONArray("confirmed_no_dividend_fiscal_years")
+                .getJSONObject(0).put("period_end", "2020-06-30")
+        }
+        assertEquals(setOf(2023, 2024), FinancialData.parse(mismatch, "6721").noDividendFiscalYears)
+        val contradiction = fixture().apply {
+            getJSONObject("issuer_dividends").getJSONArray("confirmed_no_dividend_fiscal_years")
+                .put(JSONObject().put("fiscal_year", 2023).put("period_end", "2023-12-31")
+                    .put("annual_dps", 50).put("unit", "jpy_per_share").put("source", "IRBANK")
+                    .put("evidence", "issuer_reported_actual"))
+        }
+        assertEquals(setOf(2020, 2024), FinancialData.parse(contradiction, "6721").noDividendFiscalYears)
+        val currentUnknown = fixture().apply { getJSONObject("dividends").getJSONObject("current").put("dividend_status", "unknown") }
+        assertEquals(setOf(2020, 2023, 2024), FinancialData.parse(currentUnknown, "6721").noDividendFiscalYears)
     }
 
     @Test fun reitForecastAndProviderFetchDateSurviveTheApiContract() {
@@ -297,6 +325,8 @@ class FinancialDataTest {
         assertEquals("unverified_incomplete_corporate_action_history", data.dividendShareBasisStatus)
         assertEquals("unverified_incomplete_corporate_action_history", data.issuerDividendShareBasisStatus)
         assertEquals(40000000.0, data.issuerDividends.single().displayDps!!, 0.0)
+        assertNull(data.issuerDividends.single().comparableDps)
+        assertTrue(AnnualDividendResolver.issuerFiscalHistory(data).isEmpty())
     }
     @Test fun prefersVerifiedCurrentShareBasisDpsAndKeepsReportedIssuerValues() {
         val root = JSONObject("""{

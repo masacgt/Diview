@@ -554,7 +554,7 @@ test('financial API normalizes payout ratio only from an explicit ratio or perce
   assert.equal(data.dividends.payout_ratio, null);
 });
 
-test('financial API reports share basis from corporate-action coverage, not a ticker override', async () => {
+test('financial API preserves raw amounts but withholds comparison when corporate-action coverage is incomplete', async () => {
   const base = 'market/yfinance/v2/securities/8303.T';
   const env = dividendEnvironment(new Map([
     [`${base}/profile.json`, { display_name: 'ＳＢＩ新生銀行' }],
@@ -574,8 +574,10 @@ test('financial API reports share basis from corporate-action coverage, not a ti
   const response = await worker.fetch(new Request('https://example.com/api/v1/financial-data/8303'), env);
   assert.equal(response.status, 200);
   const data = await response.json();
-  assert.equal(data.dividends.share_basis_status, 'verified_from_issuer_actions');
-  assert.equal(data.issuer_dividends.share_basis_status, 'verified_from_issuer_actions');
+  assert.equal(data.dividends.share_basis_status, 'unverified_incomplete_corporate_action_history');
+  assert.equal(data.issuer_dividends.share_basis_status, 'unverified_incomplete_corporate_action_history');
+  assert.equal(data.issuer_dividends.records[0].share_basis_status, 'unverified_incomplete_corporate_action_history');
+  assert.equal(Object.hasOwn(data.issuer_dividends.records[0], 'annual_dps_current_share_basis'), false);
   assert.equal(data.issuer_dividends.records[0].annual_dps, 40000000);
   assert.equal(data.issuer_dividends.records[0].annual_dps_adjusted, 40000000);
 
@@ -622,9 +624,10 @@ test('financial API does not report stale dividend streaks when normalized histo
     [`${base}/dividend_basis/current.json`, {
       status: 'available', generated_at: '2026-11-03T00:00:00Z',
       amount_basis: 'current_share_basis_from_raw_yahoo_and_issuer_actions',
+      amount_verification_status: 'verified',
       records: [
-        { date: '2022-03-30', amount: 2.8 },
-        { date: '2023-03-30', amount: 3.0 },
+        { date: '2022-03-30', amount: 2.8, raw_amount: 2.8, share_adjustment_factor: 1, source_amount_basis: 'current_share_basis' },
+        { date: '2023-03-30', amount: 3.0, raw_amount: 3.0, share_adjustment_factor: 1, source_amount_basis: 'current_share_basis' },
       ],
     }],
   ]));
@@ -1866,9 +1869,10 @@ test('dividend-months uses normalized issuer-action basis and removes identical 
     [`${base}/dividend_basis/current.json`, {
       status: 'available', generated_at: '2026-11-03T00:00:00Z',
       amount_basis: 'current_share_basis_from_raw_yahoo_and_issuer_actions',
+      amount_verification_status: 'verified',
       records: [
-        { date: '2022-03-30', amount: 2.85714286, raw_amount: 12, share_adjustment_factor: 4.2 },
-        { date: '2022-03-30', amount: 2.85714286, raw_amount: 12, share_adjustment_factor: 4.2 },
+        { date: '2022-03-30', amount: 2.85714286, raw_amount: 12, share_adjustment_factor: 4.2, source_amount_basis: 'historical_share_basis' },
+        { date: '2022-03-30', amount: 2.85714286, raw_amount: 12, share_adjustment_factor: 4.2, source_amount_basis: 'historical_share_basis' },
       ],
     }],
   ]));
@@ -2013,4 +2017,82 @@ test('monthly reference price returns verified daily closes, never an ordinary u
     { month: '2026-12', date: '2026-12-30', close: 120 },
   ]);
   assert.equal(reads.filter(key => key.includes('/prices/monthly/')).length, 4);
+});
+
+test('ambiguous legacy normalized amount is not reused or replaced by raw fallback', async () => {
+  const base = 'market/yfinance/v2/securities/8303.T';
+  const env = dividendEnvironment(new Map([
+    [`${base}/profile.json`, { display_name: 'Example' }],
+    [`${base}/current.json`, { updated_at: '2026-12-29T00:00:00Z',
+      field_status: { dividend_history: 'available' } }],
+    [`${base}/dividends/2022.json`, { records: [{ date: '2022-03-30', amount: 240000000 }] }],
+    [`${base}/dividend_basis/current.json`, {
+      status: 'available', generated_at: '2026-11-03T00:00:00Z',
+      records: [{ date: '2022-03-30', amount: 2.8, raw_amount: 12, share_adjustment_factor: 4.2 }],
+    }],
+  ]));
+  const eventResponse = await worker.fetch(new Request(
+    'https://example.com/api/v1/dividend-months?symbols=8303.T&event_year=2022'), env);
+  const item = (await eventResponse.json()).items[0];
+  assert.equal(item.history_status, 'review_required_amount_basis');
+  assert.deepEqual(item.events, []);
+  assert.deepEqual(item.verified_event_years, []);
+  const financialResponse = await worker.fetch(new Request('https://example.com/api/v1/financial-data/8303'), env);
+  const financial = await financialResponse.json();
+  assert.equal(financial.dividends.share_basis_status, 'unverified_incomplete_corporate_action_history');
+  assert.deepEqual(financial.dividends.records, []);
+});
+
+test('fiscal transition keeps same-year periods distinct and verifies only unambiguous share amounts', async () => {
+  const code = '1301';
+  const base = `market/yfinance/v2/securities/${code}.T`;
+  const env = dividendEnvironment(new Map([
+    [`${base}/profile.json`, { display_name: 'Example' }],
+    [`${base}/financials/2024-03-31.json`, { annual: { fiscal_year: '2024/03', period_end: '2024-03-31' } }],
+    [`${base}/financials/2024-09-30.json`, { annual: { fiscal_year: '2024/09', period_end: '2024-09-30' } }],
+    [`market/irbank/v1/securities/${code}/overview.json`, {
+      dividends: { records: [
+        { fiscal_year: '2024/03', annual_dps: 100 },
+        { fiscal_year: '2024/09', annual_dps: 40 },
+      ] },
+    }],
+    [`market/irbank/v1/events/share-splits/${code}.json`, {
+      status: 'available', errors: [], coverage: { disclosures_from: '2017-01-01', disclosures_to: '2099-12-31' },
+      events: [{ effective_date: '2024-05-01', ratio: 2 }, { effective_date: '2024-05-01', ratio: 2 }],
+    }],
+  ]));
+  const response = await worker.fetch(new Request(`https://example.com/api/v1/financial-data/${code}`), env);
+  const data = await response.json();
+  assert.equal(data.issuer_dividends.share_basis_status, 'partially_verified_from_issuer_actions');
+  assert.deepEqual(data.issuer_dividends.records.map(row => row.fiscal_period), ['2024-03', '2024-09']);
+  assert.equal(data.issuer_dividends.records[0].annual_dps_current_share_basis, 50);
+  assert.equal(data.issuer_dividends.records[1].annual_dps, 40);
+  assert.equal(data.issuer_dividends.records[1].share_basis_status, 'unverified_incomplete_corporate_action_history');
+  assert.equal(Object.hasOwn(data.issuer_dividends.records[1], 'annual_dps_current_share_basis'), false);
+});
+test('historical zero evidence requires an explicit period-specific issuer actual', async () => {
+  const code = '1301';
+  const base = `market/yfinance/v2/securities/${code}.T`;
+  const documents = new Map([
+    [`${base}/profile.json`, { display_name: 'Example' }],
+    [`${base}/financials/2023-03-31.json`, { annual: { fiscal_year: '2023/03', period_end: '2023-03-31' } }],
+    [`${base}/financials/2024-03-31.json`, { annual: { fiscal_year: '2024/03', period_end: '2024-03-31' } }],
+    [`${base}/financials/2025-03-31.json`, { annual: { fiscal_year: '2025/03', period_end: '2025-03-31' } }],
+    [`${base}/current.json`, { field_status: { dividend_history: 'empty' }, dividend: { dividend_status: 'no_dividend' } }],
+    [`market/irbank/v1/securities/${code}/overview.json`, { dividends: { records: [
+      { fiscal_year: '2023/03', annual_dps: 0 },
+      { fiscal_year: '2024/03', annual_dps: 0, annual_dps_adjusted: 20 },
+    ] } }],
+  ]);
+  const fetchData = async () => (await worker.fetch(new Request(
+    `https://example.com/api/v1/financial-data/${code}`), dividendEnvironment(documents))).json();
+  let data = await fetchData();
+  assert.deepEqual(data.issuer_dividends.confirmed_no_dividend_fiscal_years, [{
+    fiscal_year: 2023, period_end: '2023-03-31', annual_dps: 0, unit: 'jpy_per_share',
+    source: 'IRBANK', evidence: 'issuer_reported_actual',
+  }]);
+  documents.delete(`market/irbank/v1/securities/${code}/overview.json`);
+  data = await fetchData();
+  assert.deepEqual(data.issuer_dividends.confirmed_no_dividend_fiscal_years, []);
+  assert.equal(data.issuer_dividends.status, 'empty_unverified_periods');
 });

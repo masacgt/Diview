@@ -302,7 +302,7 @@ fun WatchlistScreen(
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val watchlist by viewModel.watchlist.collectAsStateWithLifecycle()
     val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
-    val reviewCodes = listingData.filterValues { it.identityStatus == "review_required" || it.listingStatus == "inactive" }.keys
+    val reviewCodes = listingData.filterValues { com.kurogane.dividend.data.isIdentityQuarantined(it.identityStatus) || it.listingStatus == "inactive" }.keys
     val dividendFinancials by viewModel.financialData.collectAsStateWithLifecycle()
     val publishedQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
     val incomeAdviceCatalog by viewModel.incomeAdviceCatalog.collectAsStateWithLifecycle()
