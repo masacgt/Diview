@@ -40,7 +40,13 @@ test('collector bytes cross the financial route with a frozen JST clock', async 
     const expectedYear = snapshot.stage === 'before_midnight' ? snapshot.year - 1 : snapshot.year;
     const marker = body.dividends?.completed_calendar_year;
     assert.equal(marker?.year, expectedYear, snapshot.utc);
-    if (snapshot.stage === 'after_publication') {
+    if (snapshot.stage === 'before_midnight') {
+      assert.ok(!body.dividends.records.some(row => row.calendar_year === snapshot.year), snapshot.utc);
+    } else if (snapshot.stage === 'after_midnight_before_publication') {
+      assert.notEqual(marker.status, 'available', snapshot.utc);
+      assert.ok(!body.dividends.records.some(row => row.calendar_year === snapshot.year && row.calendar_year_distribution_per_share === 0),
+        'no missing year may be fabricated as zero');
+    } else if (snapshot.stage === 'after_publication') {
       assert.equal(marker.status, 'available', snapshot.utc);
       const record = body.dividends.records.find(row => row.calendar_year === snapshot.year);
       assert.ok(record, snapshot.utc);
