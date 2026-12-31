@@ -27,7 +27,9 @@ data class CloudflareSearchHit(
     val industry: String? = null,
     val marketYieldRate: Double? = null,
     val isNoDividendConfirmed: Boolean = false,
-    val yieldSource: String? = null
+    val yieldSource: String? = null,
+    val listingStatus: String? = null,
+    val quoteDate: String? = null
 )
 
 data class CloudflareSearchQuote(
@@ -48,6 +50,18 @@ internal class SearchResultCache(
 ) {
     private data class Entry(val loadedAt: Long, val hits: List<CloudflareSearchHit>)
     private val entries = LinkedHashMap<String, Entry>(16, 0.75f, true)
+
+    private var generation: String? = null
+
+    @Synchronized fun observeGeneration(value: String?) {
+        if (value.isNullOrBlank()) return
+        if (generation != value) entries.clear()
+        generation = value
+    }
+
+    @Synchronized fun forgetCode(code: String) {
+        entries.entries.removeAll { entry -> entry.value.hits.any { it.code == code } }
+    }
 
     @Synchronized fun get(query: String): List<CloudflareSearchHit>? {
         val entry = entries[query] ?: return null
@@ -84,7 +98,7 @@ internal class SearchResultCache(
         // Search identity can be retained longer than market values. Quotes are refreshed separately.
         entries[query] = Entry(nowMillis(), hits.map { hit ->
             hit.copy(cachedPrice = null, annualDividendPerShare = null, marketYieldRate = null,
-                isNoDividendConfirmed = false, yieldSource = null)
+                isNoDividendConfirmed = false, yieldSource = null, quoteDate = null)
         })
         while (entries.size > maxEntries) entries.remove(entries.keys.first())
     }
@@ -140,7 +154,11 @@ data class CloudflareSecurity(
     val marketPriceChange: Double? = null,
     val marketPriceChangePercent: Double? = null,
     val marketPriceDate: String? = null,
-    val marketPriceCurrency: String? = null
+    val marketPriceCurrency: String? = null,
+    val listingStatus: String? = null,
+    val listingCheckedAt: String? = null,
+    val quoteStatus: String? = null,
+    val edinetCode: String? = null
 )
 
 data class CloudflareDataRetrieval(
@@ -328,6 +346,7 @@ class CloudflareMarketRepository(
         searchResults.get(key)?.let { return@withContext it }
         val encoded = URLEncoder.encode(key, Charsets.UTF_8.name())
         val root = getJson("/api/v1/security-search?q=$encoded")
+        searchResults.observeGeneration(root.stringOrNull("generation"))
         val rows = root.optJSONArray("items") ?: return@withContext emptyList()
         val hits = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
@@ -343,7 +362,9 @@ class CloudflareMarketRepository(
                     annualDividendPerShare = row.annualDividendPerShareOrNull(),
                     marketYieldRate = row.numberOrNull("yield_rate")?.takeIf { it in 0.0..100.0 },
                     isNoDividendConfirmed = row.hasConfirmedNoDividend(),
-                    yieldSource = row.stringOrNull("yield_source")
+                    yieldSource = row.stringOrNull("yield_source"),
+                    listingStatus = row.stringOrNull("listing_status"),
+                    quoteDate = row.stringOrNull("quote_date")
                 )
             }
         }
@@ -453,6 +474,7 @@ class CloudflareMarketRepository(
     }
 
     private fun cacheSearchCatalog(root: JSONObject, loadedAt: Long): Map<String, CloudflareSearchQuote> {
+        searchResults.observeGeneration(root.stringOrNull("generation"))
         val rows = root.optJSONArray("items")
             ?: throw IOException("Cloudflareの銘柄カタログにitemsがありません")
         val quotes = buildMap {
@@ -522,7 +544,11 @@ class CloudflareMarketRepository(
         val irbankDividend = dividend?.takeIf {
             it.has("yield_basis") || it.has("trailing_12_month_per_share") || it.optJSONObject("field_status") != null
         }
-        val catalogQuote = if (allowCatalogFallback) runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
+        val listingStatus = root.stringOrNull("listing_status")
+        if (listingStatus == "inactive") searchResults.forgetCode(normalized)
+        // Explicitly unavailable current listings must not be resurrected from an older bulk quote cache.
+        val catalogQuote = if (allowCatalogFallback && listingStatus != "inactive" &&
+            root.stringOrNull("quote_status") != "unavailable") runCatching { searchCatalogQuotes()[normalized] }.getOrNull() else null
         val marketQuote = root.optJSONObject("market_price")
         val detailPrice = marketQuote?.numberOrNull("close")
             ?: root.numberOrNull("market_price")
@@ -564,6 +590,10 @@ class CloudflareMarketRepository(
                         !root.hasDividendStatus() || it.yieldSource == "yfinance_reported_dividendYield"
                     }?.yieldRate,
             marketYieldSource = root.stringOrNull("market_yield_source") ?: catalogQuote?.yieldSource,
+            listingStatus = listingStatus,
+            listingCheckedAt = root.stringOrNull("listing_checked_at"),
+            quoteStatus = root.stringOrNull("quote_status"),
+            edinetCode = root.stringOrNull("edinet_code"),
             isNoDividendConfirmed = if (root.hasDividendStatus()) root.hasConfirmedNoDividend()
                 else catalogQuote?.isNoDividendConfirmed == true,
             hasDividendStatus = root.hasDividendStatus() || catalogQuote?.hasDividendStatus == true,

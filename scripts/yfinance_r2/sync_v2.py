@@ -4183,7 +4183,8 @@ def write_sync_metrics_artifact(path: str | Path, report: dict[str, Any]) -> Non
     temporary.replace(output)
 
 
-def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], session_date: date) -> list[dict[str, Any]]:
+def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], session_date: date,
+                    source_fetched_at: str | None = None) -> list[dict[str, Any]]:
     old = read_json(client, bucket, object_key("universe", "current.json")) or {}
     old_by_code = {str(row.get("code")): row for row in old.get("securities", []) if isinstance(row, dict)}
     rows = []
@@ -4201,6 +4202,9 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
             "jpx_reit_listing_date": entry.get("jpx_reit_listing_date") or previous.get("jpx_reit_listing_date"),
             "jpx_reit_source_url": entry.get("jpx_reit_source_url") or previous.get("jpx_reit_source_url"),
             "status": "active",
+            "name": entry.get("name") or previous.get("name"),
+            "edinet_code": entry.get("edinet_code"),
+            "listing_checked_at": source_fetched_at,
             "first_seen": previous.get("first_seen") or session_date.isoformat(),
             "last_seen": session_date.isoformat(),
             "industry_source": "android_asset_master",
@@ -4209,9 +4213,37 @@ def active_universe(client: Any, bucket: str, fetched: list[dict[str, str]], ses
     current_codes = {row["code"] for row in rows}
     for code, previous in old_by_code.items():
         if code not in current_codes:
-            rows.append({**previous, "status": "inactive", "inactive_since": previous.get("inactive_since") or session_date.isoformat()})
+            rows.append({**previous, "status": "inactive", "listing_checked_at": source_fetched_at,
+                         "inactive_since": previous.get("inactive_since") or session_date.isoformat()})
     rows.sort(key=lambda row: row["code"])
     return rows
+
+
+def attach_listing_master(catalog: dict[str, Any], universe_rows: list[dict[str, Any]],
+                          previous_catalog: dict[str, Any] | None, source: str) -> None:
+    """Keep the quote completeness denominator untouched; include no-price and inactive codes separately."""
+    quote_rows = {row["code"]: row for row in catalog.get("items", [])}
+    prior = previous_catalog or {}
+    prior_names = {row.get("code"): row.get("name") for row in prior.get("items", [])}
+    prior_names.update({row.get("code"): row.get("name") for row in prior.get("listing_master", [])
+                        if row.get("name")})
+    master = []
+    for row in universe_rows:
+        code = row["code"]
+        quote = quote_rows.get(code, {})
+        status = row.get("status")
+        master.append({
+            "code": code,
+            "name": row.get("name") or quote.get("name") or prior_names.get(code) or code,
+            "listing_status": status if status in {"active", "inactive"} else "unknown",
+            "listing_checked_at": row.get("listing_checked_at"),
+            "listing_source": source,
+            "edinet_code": row.get("edinet_code"),
+            "security_type": row.get("security_type"),
+            "quote_status": "available" if quote.get("price") is not None else "unavailable",
+        })
+    catalog["listing_metadata_version"] = 1
+    catalog["listing_master"] = master
 
 
 def publication_exit_code(failures: dict[str, str], unavailable: set[str]) -> int:
@@ -4552,7 +4584,7 @@ def run(
     phase_seconds["security_collection"] = round(collection_ended - phase_started, 3)
     collection_activity = r2_metrics.activity.snapshot(phase_started, collection_ended)
     phase_started = time.perf_counter()
-    universe_rows = active_universe(client, bucket, fetched, session_date)
+    universe_rows = active_universe(client, bucket, fetched, session_date, universe_fetched_at)
     for row in universe_rows:
         code = row["code"]
         if row["status"] != "active":
@@ -4582,6 +4614,7 @@ def run(
     except RuntimeError as exc:
         save_run_metrics("rejected_coverage", rejection=str(exc))
         raise
+    attach_listing_master(catalog, universe_rows, previous_catalog, universe_source)
     generation = catalog["generation"]
     income_advice_catalog = {
         "schema_version": 1,

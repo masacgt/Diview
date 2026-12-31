@@ -293,6 +293,35 @@ class CloudflareMarketRepositoryTest {
         assertEquals("master_only", stock.dataRetrieval?.companyInfo?.status)
     }
 
+    @Test fun listingGenerationAndExplicitRetirementInvalidateOldSearchEntries() {
+        val cache = SearchResultCache()
+        cache.observeGeneration("generation-one")
+        cache.put("old", listOf(CloudflareSearchHit("7203", "Old name", listingStatus = "active")))
+        assertNotNull(cache.get("old"))
+        cache.observeGeneration("generation-two")
+        assertNull(cache.get("old"))
+        cache.put("new", listOf(CloudflareSearchHit("7203", "New name", listingStatus = "active")))
+        cache.forgetCode("7203")
+        assertNull(cache.get("new"))
+    }
+
+    @Test fun explicitInactiveDetailNeverUsesStaleCatalogFallback() = runBlocking {
+        val urls = mutableListOf<String>()
+        val repo = repository(mutableListOf(
+            Connection(200, """{"code":"7203","name":"Retired","listing_status":"inactive",
+                "listing_checked_at":"2026-12-29T00:00:00Z","quote_status":"unavailable",
+                "dividend_status":"unknown","market_price":null}""")
+        ), urls)
+        val stock = repo.getSecurity("7203")!!
+        assertEquals("inactive", stock.listingStatus)
+        assertEquals("2026-12-29T00:00:00Z", stock.listingCheckedAt)
+        assertEquals("unavailable", stock.quoteStatus)
+        assertNull(stock.marketPrice)
+        assertNull(stock.annualDividendPerShare)
+        assertFalse(stock.isNoDividendConfirmed)
+        assertEquals(1, urls.size)
+    }
+
     @Test fun missingDividendAndNullPriceRemainUnknown() = runBlocking {
         val stock = repository(Connection(200, """{"code":"7203","name":"トヨタ","dividend":null,"market_price":{"close":null}}""")).getSecurity("7203")!!
         assertNull(stock.annualDividendPerShare)

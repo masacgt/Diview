@@ -764,6 +764,22 @@ async function readCatalogGeneration(env, generation) {
     && Array.isArray(document.items) ? document : null;
 }
 
+function listingMasterMap(catalog) {
+  if (catalog?.listing_metadata_version !== 1 || !Array.isArray(catalog.listing_master)) return null;
+  return new Map(catalog.listing_master.map(row => [row.code, row]));
+}
+
+function listingMetadata(row, quoteDate = null) {
+  return {
+    listing_status: ['active', 'inactive'].includes(row?.listing_status) ? row.listing_status : 'unknown',
+    listing_checked_at: row?.listing_checked_at || null,
+    listing_source: row?.listing_source || null,
+    edinet_code: row?.edinet_code || null,
+    quote_status: quoteDate ? 'available' : 'unavailable',
+    quote_date: quoteDate,
+  };
+}
+
 function committedQuote(row, marketDataDate) {
   const close = finiteNumber(row?.price);
   if (!(close > 0) || row.quote_date !== marketDataDate || !validCatalogDay(marketDataDate)) return null;
@@ -3514,8 +3530,9 @@ export default {
       const v2Catalog = await readV2Catalog(env);
       if (!v2Catalog) return json({ error: 'search_catalog_unavailable' }, 503);
       const irbankDividendIndex = await readIrbankDividendIndex(env);
+      const { listing_master, ...publicCatalog } = v2Catalog;
       const response = json({
-        ...v2Catalog,
+        ...publicCatalog,
         items: v2Catalog.items.map(({ income_advice, ...row }) => {
           const dividend = searchDividend(row, irbankDividendForCode(irbankDividendIndex, row.code), null);
           const catalogYield = row.yield_source === 'yfinance_reported_dividendYield' ? row.yield_rate : null;
@@ -3548,11 +3565,10 @@ export default {
     if (url.pathname === '/api/v1/security-search') {
       const query = String(url.searchParams.get('q') || '').trim().slice(0, 100);
       if (!query) return json({ items: [] });
-      const [v2Catalog, irbankCatalog] = await Promise.all([
-        readV2Catalog(env),
-        readV2Json(env, 'market/irbank/v1/catalog.json'),
-      ]);
+      const v2Catalog = await readV2Catalog(env);
       if (!v2Catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const master = listingMasterMap(v2Catalog);
+      const irbankCatalog = master ? null : await readV2Json(env, 'market/irbank/v1/catalog.json');
       const irbankDividendIndex = await readIrbankDividendIndex(env);
       const normalizeSearchText = value => String(value || '').normalize('NFKC').toLowerCase();
       const needle = normalizeSearchText(query);
@@ -3577,6 +3593,20 @@ export default {
         const code = irbankR2Code(String(row?.code || ''));
         if (code && !itemsByCode.has(code)) {
           itemsByCode.set(code, { code, name: irbankNamesByCode.get(code) || code });
+        }
+      }
+      if (master) {
+        // New master is authoritative for membership. Never revive missing or
+        // inactive issuers from the unrelated legacy IRBANK catalog.
+        for (const code of itemsByCode.keys()) {
+          if (master.get(code)?.listing_status !== 'active') itemsByCode.delete(code);
+        }
+        for (const [code, row] of master) {
+          if (row.listing_status !== 'active') continue;
+          itemsByCode.set(code, {
+            ...itemsByCode.get(code), ...row, code,
+            name: row.name || itemsByCode.get(code)?.name || code,
+          });
         }
       }
       const items = [...itemsByCode.values()]
@@ -3604,6 +3634,8 @@ export default {
             code: row.code,
             name: row.name,
             price,
+            ...listingMetadata(row, price !== null && price !== undefined
+              ? (quote?.date || row.quote_date || current?.price?.date || null) : null),
             annual_dividend_per_share: dividend.annual_dps,
             trailing_12_month_distribution_per_share: row.trailing_12_month_distribution_per_share,
             dividend_period: dividend.dividend_period,
@@ -3626,19 +3658,20 @@ export default {
       if (request.method !== 'GET') return json({ error: 'method_not_allowed' }, 405);
       const code = yfinanceV2Code(securityMatch[1]);
       if (!code) return json({ error: 'invalid_security_code' }, 400);
-      const [catalog, irbankCatalog] = await Promise.all([
-        readV2Catalog(env),
-        readV2Json(env, 'market/irbank/v1/catalog.json'),
-      ]);
+      const catalog = await readV2Catalog(env);
       if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
+      const master = listingMasterMap(catalog);
+      const listing = master?.get(code);
       const item = (catalog.items || []).find(row => String(row.code || '').toUpperCase() === code);
+      const irbankCatalog = item || listing ? null : await readV2Json(env, 'market/irbank/v1/catalog.json');
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === code);
-      if (!item) {
-        const name = String(irbankMaster?.name || '').trim();
+      if (!item || (master && listing?.listing_status !== 'active')) {
+        const name = String(listing?.name || irbankMaster?.name || item?.name || '').trim();
         if (!name) return json({ error: 'not_found' }, 404);
         return json({
           code,
           name,
+          ...listingMetadata(listing),
           dividend: {
             annual_dps: null,
             annual_dps_adjusted: null,
@@ -3666,7 +3699,7 @@ export default {
           },
           data_retrieval: {
             yfinance_ticker: null,
-            source: 'IRBANK R2 catalog',
+            source: listing?.listing_source || 'IRBANK R2 catalog',
             currency: null,
             last_attempt_at: null,
             processing_status: 'master_only',
@@ -3752,7 +3785,8 @@ export default {
         || null;
       return json({
         code,
-        name: profile.display_name || profile.short_name || profile.long_name || profile.english_name || code,
+        name: listing?.name || profile.display_name || profile.short_name || profile.long_name || profile.english_name || code,
+        ...listingMetadata(listing, price?.date || null),
         dividend: {
           annual_dps: selectedDps,
           annual_dps_adjusted: selectedDps,

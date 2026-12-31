@@ -271,3 +271,45 @@ test('explicit history-scan opt-out preserves all security fields except the omi
   assert.equal(lean.lists.length, 0);
   assert.ok(lean.reads.length < full.reads.length);
 });
+
+test('authoritative listing master excludes retired and legacy-only search codes while retaining detail states', async () => {
+  const f = marketReadFixture('7203');
+  const catalog = f.documents.get('market/yfinance/v2/catalog/current.json');
+  catalog.listing_metadata_version = 1;
+  catalog.listing_master = [
+    { code: '7203', name: 'Current issuer name', listing_status: 'active', edinet_code: 'E00001',
+      listing_checked_at: '2026-12-30T00:00:00Z', listing_source: 'Shared verified universe' },
+    { code: '130A', name: 'Newly listed but no quote', listing_status: 'active' },
+    { code: '4444', name: 'Removed from source', listing_status: 'inactive' },
+  ];
+  f.documents.set('market/irbank/v1/catalog.json', {
+    securities: [{ code: '7203', name: 'Old issuer name' }, { code: '4444', name: 'Retired' },
+      { code: '5555', name: 'Legacy only' }],
+  });
+  const fetch = async path => {
+    const response = await worker.fetch(new Request('https://example.com' + path), f.env);
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
+  const active = await fetch('/api/v1/security-search?q=7203');
+  assert.equal(active.items[0].name, 'Current issuer name');
+  assert.equal(active.items[0].listing_status, 'active');
+  assert.equal(active.items[0].edinet_code, 'E00001');
+  assert.equal(f.reads.includes('market/irbank/v1/catalog.json'), false);
+  for (const query of ['4444', '5555', 'Old issuer name']) {
+    assert.deepEqual((await fetch('/api/v1/security-search?q=' + encodeURIComponent(query))).items, []);
+  }
+  const newListing = (await fetch('/api/v1/security-search?q=130A')).items[0];
+  assert.equal(newListing.listing_status, 'active');
+  assert.equal(newListing.quote_status, 'unavailable');
+  assert.equal(newListing.price, null);
+  const detail = await fetch('/api/v1/securities/4444');
+  assert.equal(detail.listing_status, 'inactive');
+  assert.equal(detail.market_price, null);
+  assert.equal(detail.dividend_status, 'unknown');
+  const legacy = await fetch('/api/v1/securities/5555');
+  assert.equal(legacy.listing_status, 'unknown');
+  const newDetail = await fetch('/api/v1/securities/130A');
+  assert.equal(newDetail.listing_status, 'active');
+  assert.equal(newDetail.quote_status, 'unavailable');
+});

@@ -227,7 +227,7 @@ fun StockDetailScreen(
             noDividendConfirmed -> 0.0
             currentDps != null -> currentDps
             financialData[holding.code]?.dividendHistoryBasis == "calendar_year_observed_distributions" -> 0.0
-            lookupFinished && lookupError == null -> 0.0
+            lookupFinished && lookupError == null && resolvedSecurity?.listingStatus != "inactive" -> 0.0
             else -> holding.dps
         }
         val calculatedYield = com.kurogane.dividend.model.PortfolioMath.yieldPercent(dps, price)
@@ -924,6 +924,24 @@ fun StockDetailScreen(
                         showWatchlistSnackbar(if (isBookmarked) "Watchlistから解除しました" else "Watchlistに登録しました")
                     }
                 )
+            }
+
+            if (currentHolding.category == com.kurogane.dividend.model.Category.JAPAN && resolvedSecurity != null) item {
+                val security = resolvedSecurity
+                val checkedAt = security?.listingCheckedAt?.take(10)
+                val status = when (security?.listingStatus) {
+                    "inactive" -> "取得元の銘柄一覧からは外れています（上場廃止は未確認）"
+                    "unknown" -> "銘柄の掲載状態は未確認です"
+                    else -> null
+                }
+                status?.let { StatusMessage(if (checkedAt != null) "$it　確認日: $checkedAt" else it) }
+                if (security?.quoteStatus == "unavailable") {
+                    val lastQuoteDate = publishedQuotes[normalizedSecurityCode]?.date?.toString()
+                    StatusMessage("最新の終値は未取得です。表示価格がある場合は保存済みの過去の価格です。" +
+                        (lastQuoteDate?.let { " 最終確認日: $it" } ?: ""))
+                } else {
+                    security?.marketPriceDate?.let { StatusMessage("終値の基準日: $it") }
+                }
             }
 
             // 2. 1株配当金の推移 (最大8期) Bar Chart Card

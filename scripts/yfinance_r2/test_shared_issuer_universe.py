@@ -137,5 +137,30 @@ class SharedIssuerUniverseTests(unittest.TestCase):
                 refresh.fetch_dividend_record({"code": "1234", "edinet_code": "E11111"}, "offline", 2024)
 
 
+class ListingMasterTests(unittest.TestCase):
+    def test_missing_quote_is_active_and_removed_is_inactive_without_changing_denominator(self):
+        import sync_v2
+        from datetime import date
+        from unittest.mock import Mock
+        with patch.object(sync_v2, "read_json", return_value={"securities": [
+            {"code": "4444", "name": "Removed", "status": "active"},
+            {"code": "5555", "name": "Still listed", "status": "active"},
+        ]}):
+            rows = sync_v2.active_universe(Mock(), "bucket",
+                        [{"security_code_display": "5555", "name": "Current name", "edinet_code": "E55555"},
+                         {"security_code_display": "130A", "name": "New listing", "edinet_code": "E11111"}],
+                         date(2026, 12, 30), "2026-12-29T00:00:00Z")
+        catalog = {"items": [{"code": "5555", "name": "Stale name", "price": None}]}
+        sync_v2.attach_listing_master(catalog, rows, None, "Shared universe")
+        by_code = {row["code"]: row for row in catalog["listing_master"]}
+        self.assertEqual(len(catalog["items"]), 1)
+        self.assertEqual(by_code["5555"]["listing_status"], "active")
+        self.assertEqual(by_code["5555"]["quote_status"], "unavailable")
+        self.assertEqual(by_code["5555"]["name"], "Current name")
+        self.assertEqual(by_code["130A"]["listing_status"], "active")
+        self.assertEqual(by_code["4444"]["listing_status"], "inactive")
+        self.assertEqual(by_code["4444"]["listing_checked_at"], "2026-12-29T00:00:00Z")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1529,7 +1529,7 @@ class DividendViewModel @JvmOverloads constructor(
 
     fun cachedCloudflareSearchMatches(query: String): List<CloudflareSearchHit> =
         marketRepository.cachedSearchMatches(query).map { hit ->
-            hit.copy(name = japaneseDisplayName(hit.code, hit.name))
+            hit.copy(name = if (hit.listingStatus == "active") hit.name else japaneseDisplayName(hit.code, hit.name))
         }
 
     suspend fun searchCloudflareSecurities(query: String): List<CloudflareSearchHit> {
@@ -1537,7 +1537,7 @@ class DividendViewModel @JvmOverloads constructor(
         val industries = withContext(Dispatchers.IO) { runCatching { Tse33IndustryMaster.industries(getApplication()) }.getOrDefault(emptyMap()) }
         return hits.map { hit ->
             hit.copy(
-                name = japaneseDisplayName(hit.code, hit.name),
+                name = if (hit.listingStatus == "active") hit.name else japaneseDisplayName(hit.code, hit.name),
                 industry = industries[hit.code.take(4).uppercase(java.util.Locale.ROOT)]
             )
         }
@@ -1662,6 +1662,10 @@ class DividendViewModel @JvmOverloads constructor(
             marketPriceChangePercent = json.doubleOrNull("market_price_change_percent"),
             marketPriceDate = json.stringOrNull("market_price_date"),
             marketPriceCurrency = json.stringOrNull("market_price_currency"),
+            listingStatus = json.stringOrNull("listing_status"),
+            listingCheckedAt = json.stringOrNull("listing_checked_at"),
+            quoteStatus = json.stringOrNull("quote_status"),
+            edinetCode = json.stringOrNull("edinet_code"),
             industry = json.stringOrNull("industry"),
             marketYieldRate = json.doubleOrNull("market_yield_rate"),
             isNoDividendConfirmed = json.optBoolean("is_no_dividend_confirmed"),
@@ -1723,6 +1727,10 @@ class DividendViewModel @JvmOverloads constructor(
             put("market_price_change_percent", security.marketPriceChangePercent ?: JSONObject.NULL)
             put("market_price_date", security.marketPriceDate ?: JSONObject.NULL)
             put("market_price_currency", security.marketPriceCurrency ?: JSONObject.NULL)
+            put("listing_status", security.listingStatus ?: JSONObject.NULL)
+            put("listing_checked_at", security.listingCheckedAt ?: JSONObject.NULL)
+            put("quote_status", security.quoteStatus ?: JSONObject.NULL)
+            put("edinet_code", security.edinetCode ?: JSONObject.NULL)
             put("is_no_dividend_confirmed", security.isNoDividendConfirmed)
             put("has_dividend_status", security.hasDividendStatus)
             put("data_retrieval", retrieval ?: JSONObject.NULL)
@@ -1738,6 +1746,9 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     private fun cacheSecurityQuoteValues(security: CloudflareSecurity) {
+        // Removal from the source universe is not evidence of zero prices or dividends.
+        // Preserve the existing local observation; lifecycle metadata is cached separately.
+        if (security.listingStatus == "inactive") return
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
             val cachedPrices = quoteReader.readCachedPrices()
@@ -1844,7 +1855,7 @@ class DividendViewModel @JvmOverloads constructor(
             }.getOrNull() ?: return cached
             val enriched = withContext(Dispatchers.IO) {
                 fetched.copy(
-                    name = japaneseDisplayName(fetched.code, fetched.name),
+                    name = if (fetched.listingStatus == "active") fetched.name else japaneseDisplayName(fetched.code, fetched.name),
                     industry = runCatching {
                         Tse33IndustryMaster.industries(getApplication())[fetched.code.take(4).uppercase(java.util.Locale.ROOT)]
                     }.getOrNull()
