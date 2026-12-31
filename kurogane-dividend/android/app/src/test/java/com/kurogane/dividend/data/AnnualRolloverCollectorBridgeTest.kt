@@ -33,7 +33,21 @@ class AnnualRolloverCollectorBridgeTest {
             val years = DividendHistory.calculate(listOf(holding), mapOf(code to data),
                 (chartYear - 5)..chartYear, "gross")
             assertEquals(chartYear, years.last().year)
+            assertEquals(chartYear - 1, data.completedCalendarYear?.year)
+            if (year >= 2027) {
+                val retained = years.single { it.year == year - 1 }
+                assertEquals(4000.0, retained.amount ?: Double.NaN, 0.0001)
+                assertEquals(1, retained.covered)
+            }
+            if (stage == "after_midnight_before_publication") {
+                assertEquals("pending", data.completedCalendarYear?.status)
+                val priorActual = years.single { it.year == year }
+                assertNull(priorActual.amount)
+                assertEquals(0, priorActual.covered)
+                assertEquals(1, priorActual.pending)
+            }
             if (stage == "after_publication") {
+                assertEquals("available", data.completedCalendarYear?.status)
                 val priorActual = years.single { it.year == year }
                 assertEquals("Prior actual $year", 4000.0, priorActual.amount ?: Double.NaN, 0.0001)
                 assertEquals(1, priorActual.covered)
