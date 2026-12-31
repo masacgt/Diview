@@ -470,6 +470,19 @@ class CloudflareMarketRepositoryTest {
         assertEquals("Yahoo Finance via yfinance", snapshot.quotes.getValue("1000").sourceLabel)
     }
 
+    @Test fun exactSessionPriceRefreshStopsAfterTheFirstBatchWhenPublicationIsLate() = runBlocking {
+        val prior = "2026-12-29"
+        val requested = java.time.LocalDate.parse("2026-12-30")
+        val urls = mutableListOf<String>()
+        val conn = Connection(200, """{"run_id":"$prior","market_data_date":"$prior","complete":true,"items":[]}""")
+        val result = repository(mutableListOf(conn), urls).fetchTargetedPriceSnapshot(
+            (1000..1010).map(Int::toString), requested, requireExactSession = true)
+        assertEquals(listOf("https://example.com/api/v1/notification-prices"), urls)
+        assertEquals(prior, result.marketDataDate)
+        assertTrue(result.quotes.isEmpty())
+        assertEquals(requested.toString(), JSONObject(conn.output.toString()).getString("market_data_date"))
+    }
+
     @Test fun targetedPriceSnapshotRejectsDifferentGenerationsAcrossBatches() {
         val marketDate = "2026-11-03"
         val generation = "$marketDate-daa434e899b0493a9fdf346067419041"

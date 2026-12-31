@@ -3,6 +3,7 @@ package com.kurogane.dividend.notifications
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.kurogane.dividend.data.CloudflareMarketRepository
 import com.kurogane.dividend.data.LocalImportStore
 import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.normalizeJapaneseSecurityCode
@@ -22,6 +23,7 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
         val kind = inputData.getString("kind")?.let { value -> NotificationKind.entries.firstOrNull { it.name == value } }
             ?: return Result.failure()
         val morning = inputData.getBoolean("morning", true)
+        if (kind == NotificationKind.PRICE) return runPriceCheckpoint(morning)
         if (!NotificationPolicy.withinWindow(ZonedDateTime.now(), morning)) return Result.success()
         return try {
             NotificationDeliveryEngine(applicationContext, canPost = { selectedKind ->
@@ -33,9 +35,64 @@ class DividendNotificationWorker(context: Context, parameters: WorkerParameters)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
     }
+
+    private suspend fun runPriceCheckpoint(morning: Boolean): Result = withContext(Dispatchers.IO) {
+        val store = NotificationStore(applicationContext)
+        val settings = store.settings()
+        val start = ZonedDateTime.now(NotificationPolicy.japanZone)
+        val notifications = DiviewNotifications(applicationContext)
+        fun canContinue(): Boolean = settings.priceEnabled && store.settings() == settings &&
+            PriceNotificationTiming.withinWindow(ZonedDateTime.now(NotificationPolicy.japanZone), morning) &&
+            notifications.canPost(DiviewNotifications.PRICE_CHANNEL)
+
+        var retry = false
+        var retryAfterSeconds = 0L
+        try {
+            if (settings.priceEnabled && PriceNotificationTiming.withinWindow(start, morning)) {
+                notifications.createChannels()
+                if (canContinue()) {
+                    val cache = NotificationPriceCache(applicationContext)
+                    val portfolio = LocalImportStore(applicationContext)
+                    val codes = NotificationPolicy.priceAlertCodes(
+                        portfolio.loadWatchlist().orEmpty(), portfolio.loadHoldings().orEmpty())
+                    val repository = CloudflareMarketRepository()
+                    val refresh = PriceNotificationRefresh(cache::read, { missing, date ->
+                        repository.fetchTargetedPriceSnapshot(missing, date, requireExactSession = true)
+                    }, { snapshot ->
+                        var saved = false
+                        store.ifCurrent(settings) {
+                            if (canContinue()) saved = cache.mergeOnIoThread(snapshot, start.toInstant().toEpochMilli())
+                        }
+                        saved
+                    })
+                    val result = refresh.run(codes, TseTradingCalendar.latestCompletedSessionDate(start),
+                        runAttemptCount <= PriceNotificationTiming.MAX_RETRIES &&
+                            PriceNotificationTiming.mayFetch(start, morning), ::canContinue)
+                    retry = result.retry
+                    retryAfterSeconds = result.retryAfterSeconds
+                    if (canContinue()) {
+                        NotificationDeliveryEngine(applicationContext, loadPrices = { result.quotes },
+                            canPost = { canContinue() }).run(NotificationKind.PRICE, deliverPriceHitsNow = true)
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            retry = true
+        }
+        val now = ZonedDateTime.now(NotificationPolicy.japanZone)
+        if (retry && canContinue() && PriceNotificationTiming.canRetry(now, morning, runAttemptCount, retryAfterSeconds)) {
+            return@withContext Result.retry()
+        }
+        if (inputData.getBoolean(NotificationScheduler.ANCHORED_PRICE_WORK, false) && store.settings().priceEnabled) {
+            NotificationScheduler.anchorNextPriceRun(applicationContext, id, morning, now)
+        }
+        Result.success()
+    }
 }
 
-/** Delivery stays local; discovered events are held until the next 08:30 or 17:30 checkpoint. */
+/** Delivery stays local and respects the time window enforced by its caller. */
 class NotificationDeliveryEngine(
     context: Context,
     private val loadPrices: suspend () -> Map<String, CachedNotificationPrice> = { NotificationPriceCache(context).read() },
@@ -56,7 +113,7 @@ class NotificationDeliveryEngine(
     private val store = NotificationStore(context)
     private val portfolio = LocalImportStore(context)
 
-    suspend fun run(kind: NotificationKind) = withContext(Dispatchers.IO) {
+    suspend fun run(kind: NotificationKind, deliverPriceHitsNow: Boolean = false) = withContext(Dispatchers.IO) {
         deliveryMutex.withLock {
             val settings = store.settings()
             if (!settings.enabled(kind) || !canPost(kind)) return@withLock
@@ -89,10 +146,14 @@ class NotificationDeliveryEngine(
                         val enabledCodes = stocks.filter { it.alertEnabled }
                             .map { normalizeJapaneseSecurityCode(it.code) }.toSet()
                         val cancelled = store.pendingPriceAlerts().filter { pending ->
-                            pending.code !in enabledCodes || pending.code !in plan.eligibleCodes || plan.states[pending.code]?.ready != true
+                            // For a scheduled checkpoint, recreate any alert from this session's quote.
+                            // A durable queue left by the prior app may contain an older price.
+                            deliverPriceHitsNow || pending.code !in enabledCodes ||
+                                pending.code !in plan.eligibleCodes || plan.states[pending.code]?.ready != true
                         }
                         store.removePendingPriceAlerts(cancelled)
-                        val deliverAt = NotificationPolicy.nextDeliveryAt(now()).toInstant().toEpochMilli()
+                        val deliverAt = if (deliverPriceHitsNow) nowMillis
+                            else NotificationPolicy.nextDeliveryAt(now()).toInstant().toEpochMilli()
                         store.queuePendingPriceAlerts(plan.hits.map { hit ->
                             PendingPriceAlert(
                                 code = hit.stock.code,

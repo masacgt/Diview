@@ -32,3 +32,15 @@ test('interim is not annual and a complete pair must reconcile', () => {
   f.annual_dps_current_share_basis = 30;
   assert.equal(annualOnly(f),f);
 });
+
+test('unavailable newer dividend disclosure prevents an older dated supplement', () => {
+  const payload = forecast_status => ({
+    issuer_dividends: {edinet_code:'E03606', records:[], forecast_status, forecast:null},
+    financials:{annual:[]}, dividends:{records:[]},
+  });
+  const genuineGap = applyDividendPolicy(payload('empty'), null, [], null, today);
+  assert.equal(genuineGap.issuer_dividends.forecast.annual_dps_current_share_basis,100);
+  const newerUnreadable = applyDividendPolicy(payload('unavailable'), null, [], null, today);
+  assert.equal(newerUnreadable.issuer_dividends.forecast,null);
+  assert.equal(newerUnreadable.issuer_dividends.forecast_status,'unavailable');
+});

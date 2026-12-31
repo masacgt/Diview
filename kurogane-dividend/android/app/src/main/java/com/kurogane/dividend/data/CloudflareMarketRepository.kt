@@ -652,7 +652,8 @@ class CloudflareMarketRepository(
     suspend fun fetchTargetedPriceSnapshot(
         codes: Collection<String>,
         marketDataDate: LocalDate = TseTradingCalendar.latestCompletedSessionDate(),
-        expectedRunId: String? = null
+        expectedRunId: String? = null,
+        requireExactSession: Boolean = false,
     ): CloudflarePriceCatalogSnapshot = withContext(ioDispatcher) {
         val requestedCodes = codes.map(::normalizeJapaneseSecurityCode)
             .filter { it.matches(Regex("[A-Z0-9]{4,5}")) }
@@ -713,6 +714,10 @@ class CloudflareMarketRepository(
                 throw IOException("Cloudflareの銘柄別価格応答でカタログ世代が一致しません")
             }
             generation = responseGeneration
+            // Do not keep requesting additional batches if today's catalog is not published yet.
+            if (requireExactSession && responseMarketDate != requestedDate) {
+                return@withContext CloudflarePriceCatalogSnapshot(emptyMap(), responseMarketDate, generation)
+            }
 
             val items = response.optJSONArray("items")
                 ?: throw IOException("Cloudflareの銘柄別価格応答にitemsがありません")

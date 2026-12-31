@@ -23,7 +23,8 @@ class ReleaseNotificationPlatformTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val work = WorkManager.getInstance(context)
         try {
-            for (name in listOf(NotificationScheduler.PRICE_MORNING, NotificationScheduler.PRICE_EVENING)) {
+            val legacyNames = listOf(NotificationScheduler.LEGACY_PRICE_MORNING, NotificationScheduler.LEGACY_PRICE_EVENING)
+            for (name in legacyNames) {
                 val legacyRequest = PeriodicWorkRequestBuilder<DividendNotificationWorker>(24, TimeUnit.HOURS)
                     .setInitialDelay(24, TimeUnit.HOURS)
                     .setConstraints(
@@ -36,10 +37,20 @@ class ReleaseNotificationPlatformTest {
                 work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.REPLACE, legacyRequest)
                     .result.get(15, TimeUnit.SECONDS)
             }
-            repeat(2) { NotificationScheduler.sync(context, NotificationSettings(priceEnabled = true)) }
+            val activeNames = listOf(NotificationScheduler.PRICE_MORNING, NotificationScheduler.PRICE_EVENING)
+            val enabled = NotificationSettings(priceEnabled = true)
+            NotificationScheduler.sync(context, enabled)
+            val idsBeforeSecondSync = activeNames.associateWith { name ->
+                work.getWorkInfosForUniqueWork(name).get(15, TimeUnit.SECONDS).single { !it.state.isFinished }.id
+            }
+            NotificationScheduler.sync(context, enabled)
+            for (name in legacyNames) {
+                assertTrue(work.getWorkInfosForUniqueWork(name).get(15, TimeUnit.SECONDS).all { it.state.isFinished })
+            }
             for (name in listOf(NotificationScheduler.PRICE_MORNING, NotificationScheduler.PRICE_EVENING)) {
                 val unfinished = work.getWorkInfosForUniqueWork(name).get(15, TimeUnit.SECONDS).filterNot { it.state.isFinished }
                 assertEquals(1, unfinished.size)
+                assertEquals(idsBeforeSecondSync[name], unfinished.single().id)
                 assertEquals(NetworkType.NOT_REQUIRED, unfinished.single().constraints.requiredNetworkType)
             }
             NotificationScheduler.sync(context, NotificationSettings())

@@ -68,15 +68,16 @@ class NotificationPriceCache(context: Context) {
 
     /** Price data is consumed hours later by a separate Worker, so wait for durable storage off the main thread. */
     suspend fun mergeAndCommit(snapshot: CloudflarePriceCatalogSnapshot, fetchedAtMillis: Long): Boolean =
-        withContext(Dispatchers.IO) {
-            persist(snapshot, fetchedAtMillis, waitForDisk = true)
-        }
+        withContext(Dispatchers.IO) { mergeOnIoThread(snapshot, fetchedAtMillis) }
+
+    internal fun mergeOnIoThread(snapshot: CloudflarePriceCatalogSnapshot, fetchedAtMillis: Long): Boolean =
+        persist(snapshot, fetchedAtMillis, waitForDisk = true)
 
     private fun persist(
         snapshot: CloudflarePriceCatalogSnapshot,
         fetchedAtMillis: Long,
         waitForDisk: Boolean
-    ): Boolean {
+    ): Boolean = synchronized(writeLock) {
         val merged = mergeQuotes(
             existing = read(),
             fetched = snapshot.quotes,
@@ -102,13 +103,14 @@ class NotificationPriceCache(context: Context) {
             .putString(MARKET_DATE_KEY, snapshot.marketDataDate)
             .putString(GENERATION_KEY, snapshot.generation)
             .putLong(FETCHED_AT_KEY, fetchedAtMillis)
-        return if (waitForDisk) editor.commit() else {
+        if (waitForDisk) editor.commit() else {
             editor.apply()
             true
         }
     }
 
     companion object {
+        private val writeLock = Any()
         private const val PREFERENCES_NAME = "notification_price_cache"
         private const val QUOTES_KEY = "quotes_v1"
         private const val MARKET_DATE_KEY = "market_data_date"
@@ -138,7 +140,8 @@ class NotificationPriceCache(context: Context) {
                 val date = quote.quoteDate?.takeIf(::validDate) ?: return@forEach
                 if (!PortfolioMath.validCode(code) || !PortfolioMath.validMoney(quote.price) || quote.price <= 0.0) return@forEach
                 val previous = get(code)
-                if (previous == null || date >= previous.quoteDate) {
+                if (previous == null || date > previous.quoteDate ||
+                    (date == previous.quoteDate && fetchedAtMillis >= previous.fetchedAtMillis)) {
                     put(code, CachedNotificationPrice(
                         price = quote.price,
                         quoteDate = date,
