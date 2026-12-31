@@ -79,8 +79,9 @@ object DvmBackupImporter {
         return magic + nonce + cipher.doFinal(plaintext)
     }
 
-    fun parse(fileName: String, bytes: ByteArray): DvmBackupPreview {
-        val plain = decrypt(bytes)
+    fun parse(fileName: String, bytes: ByteArray): DvmBackupPreview = parsePayload(fileName, decrypt(bytes))
+
+    internal fun parsePayload(fileName: String, plain: ByteArray): DvmBackupPreview {
         val text = plain.toString(StandardCharsets.UTF_8).trim()
         val kind = DvmBackupKind.fromName(fileName) ?: inferKind(text)
         if (kind == DvmBackupKind.DIVIEW_EXTRAS) {

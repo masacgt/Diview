@@ -10,7 +10,9 @@ import org.json.JSONObject
 
 /** Creates the legacy-compatible stock-array payload and encrypts it in the APK's DVMV1 format. */
 object DvmBackupExporter {
-    fun export(holdings: List<Holding>): ByteArray {
+    fun export(holdings: List<Holding>): ByteArray = DvmBackupImporter.encrypt(stockPayload(holdings))
+
+    internal fun stockPayload(holdings: List<Holding>): ByteArray {
         val payload = JSONArray().apply {
             holdings.forEachIndexed { index, holding ->
                 val freeShares = holding.effectiveTaxFreeShares
@@ -44,7 +46,7 @@ object DvmBackupExporter {
                 })
             }
         }
-        return DvmBackupImporter.encrypt(payload.toString().toByteArray(Charsets.UTF_8))
+        return payload.toString().toByteArray(Charsets.UTF_8)
     }
 
     fun exportExtras(
@@ -53,6 +55,16 @@ object DvmBackupExporter {
         dividendHistoryOverrides: Map<String, List<DividendHistoryOverride>>,
         watchlist: List<WatchlistStock> = emptyList(),
         yieldExcludedCodes: Set<String> = emptySet()
+    ): ByteArray = DvmBackupImporter.encrypt(extrasPayload(
+        shareholderBenefits, stockClimateOverrides, dividendHistoryOverrides, watchlist, yieldExcludedCodes
+    ))
+
+    internal fun extrasPayload(
+        shareholderBenefits: Map<String, List<ShareholderBenefit>>,
+        stockClimateOverrides: Map<String, StockClimate>,
+        dividendHistoryOverrides: Map<String, List<DividendHistoryOverride>>,
+        watchlist: List<WatchlistStock>,
+        yieldExcludedCodes: Set<String>
     ): ByteArray {
         val payload = JSONObject().apply {
             put("format", "diview-portable-data-v1")
@@ -110,6 +122,6 @@ object DvmBackupExporter {
                 }
             })
         }
-        return DvmBackupImporter.encrypt(payload.toString().toByteArray(Charsets.UTF_8))
+        return payload.toString().toByteArray(Charsets.UTF_8)
     }
 }
