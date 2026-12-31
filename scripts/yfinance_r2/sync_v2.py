@@ -67,6 +67,7 @@ from sync_v2_r2 import (
     read_json,
     put_json_if_changed,
     list_object_keys,
+    remember_listed_prefix,
 )
 from sync_v2_values import date_value, finite_number, years_before
 
@@ -743,9 +744,7 @@ def load_all_year_records(client: Any, bucket: Any, symbol: str, family: str,
     if include_archive:
         prefixes.append(object_key("archive", "events", safe, family) + "/")
     for prefix in prefixes:
-        listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
-        if listed_prefixes is not None:
-            listed_prefixes.add((bucket, prefix))
+        remember_listed_prefix(bucket, prefix)
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             for item in page.get("Contents", []):
                 document = read_json(client, bucket, item["Key"])

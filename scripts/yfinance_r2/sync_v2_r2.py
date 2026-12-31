@@ -287,13 +287,18 @@ def put_json_if_changed(client: Any, bucket: str, key: str, value: dict[str, Any
     return changed
 
 
+def remember_listed_prefix(bucket: str, prefix: str) -> None:
+    """Associate a paginated lookup with the active per-security cache."""
+    listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
+    if listed_prefixes is not None:
+        listed_prefixes.add((bucket, prefix))
+
+
 def list_object_keys(client: Any, bucket: str, prefixes: tuple[str, ...]) -> set[str]:
     keys: set[str] = set()
     paginator = client.get_paginator("list_objects_v2")
     for prefix in prefixes:
-        listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
-        if listed_prefixes is not None:
-            listed_prefixes.add((bucket, prefix))
+        remember_listed_prefix(bucket, prefix)
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             keys.update(
                 str(item["Key"])

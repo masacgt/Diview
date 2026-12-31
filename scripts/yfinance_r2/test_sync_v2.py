@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pandas as pd
 
@@ -1066,6 +1066,24 @@ class EventPartitionPersistenceTests(TestCase):
         self.assertEqual(len(client.keys), 3)
         self.assertTrue(all("/archive/" not in key for key in client.keys))
         self.assertEqual(client.list_count, 0)
+
+    def test_full_event_lookup_marks_hot_and_archive_prefixes_for_cache(self):
+        hot = sync.object_key("securities", "7203.T", "dividends") + "/"
+        archive = sync.object_key("archive", "events", "7203.T", "dividends") + "/"
+        client = Mock()
+        client.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+        with sync.r2_document_cache_scope():
+            self.assertEqual(
+                sync.load_all_year_records(client, "bucket", "7203.T", "dividends", include_archive=True), [],
+            )
+            self.assertFalse(sync.delete_object_if_present(client, "bucket", hot + "2026.json"))
+            self.assertFalse(sync.delete_object_if_present(client, "bucket", archive + "2015.json"))
+        self.assertEqual(
+            client.get_paginator.return_value.paginate.call_args_list,
+            [call(Bucket="bucket", Prefix=hot), call(Bucket="bucket", Prefix=archive)],
+        )
+        client.get_object.assert_not_called()
+        client.delete_object.assert_not_called()
 
     def test_unchanged_profile_keeps_timestamp_to_avoid_rewriting_r2(self):
         previous = {"display_name": "会社", "field_status": {"display_name": "available"}, "updated_at": "old"}
