@@ -5,6 +5,9 @@ import financialUnitContract from './financial_unit_contract.json' with { type: 
 import jpxReitMarketMaster from './jpx_reit_market_master.json' with { type: 'json' };
 import { withMarketReadCache, sharedMarketJson, sharedMarketDocuments } from './market-read-cache.mjs';
 import { notificationPricesPostResponse } from './notification-prices.mjs';
+import { productionD1Mode, d1IndependentRead, enforceD1RateLimit, auditD1Definition,
+  d1DefinitionItems, d1DefinitionDocument, readD1DefinitionAudit, readD1AnalysisHistory,
+  readD1HealthRows, runD1ScheduledAnalysis } from './production-d1-adapter.mjs';
 
 // Synthetic 4,391-code replay measured at most 307 R2 calls per eight-security Cron batch; production skew and Cloudflare CPU remain unmeasured.
 const ANALYSIS_BATCH_SIZE = 8;
@@ -79,6 +82,7 @@ async function enforceRateLimit(request, env, route, limit, clientId = '', confi
   const activeConfig = config || await backendConfig(env);
   const windowSeconds = Number(activeConfig.rate_limit_window_seconds || 60);
   const key = await requestBucketKey(request, route, clientId);
+  if (productionD1Mode(env)) return enforceD1RateLimit(env, key, windowSeconds, limit, isoNow());
   if (!env.RATE_LIMITER) throw new Error('RATE_LIMITER binding is missing');
   const id = env.RATE_LIMITER.idFromName(key);
   const response = await env.RATE_LIMITER.get(id).fetch('https://rate-limit.internal/counter', {
@@ -230,6 +234,7 @@ async function advanceAnalysisSource(env, sourceTag, previousSourceTag) {
 }
 
 async function auditDefinition(env, key, definition) {
+  if (productionD1Mode(env)) return auditD1Definition(env, key, definition);
   if (!definition || !env.MARKET_DATA) return;
   const canonical = JSON.stringify(definition);
   const hash = await sha256Hex(canonical);
@@ -265,16 +270,17 @@ async function loadAnalysisDefinitions(env) {
     appDefinitionDocument(env, 'stock-analysis-definitions:v1'),
     appDefinitionDocument(env, 'watchlist-analysis-definitions:v1'),
   ]);
+  if (productionD1Mode(env)) return { stockDefs: stockDefs || {}, watchDefs: watchDefs || {} };
   if (stockDefs === null || watchDefs === null) throw new AnalysisDefinitionsUnavailableError();
   return { stockDefs, watchDefs };
 }
 
 async function appDefinitionItems(env, key) {
-  return readDefinitionFromR2(env, key);
+  return productionD1Mode(env) ? d1DefinitionItems(env, key) : readDefinitionFromR2(env, key);
 }
 
 async function appDefinitionDocument(env, key) {
-  return readDefinitionFromR2(env, key);
+  return productionD1Mode(env) ? d1DefinitionDocument(env, key) : readDefinitionFromR2(env, key);
 }
 
 async function latestMarketForSecurity(env, displayCode,
@@ -2150,6 +2156,13 @@ async function updateAnalysisRunSummary(env, runKey, summary, etag) {
 }
 
 async function runScheduledAnalysis(env) {
+  if (productionD1Mode(env)) return runD1ScheduledAnalysis(env, {
+    loadDefinitions: loadAnalysisDefinitions, backendConfig, readCatalog: readV2Catalog,
+    readManifest: readV2Manifest, manifestActiveGeneration,
+    identityReviewCodes, listingMasterMap, normalizeCode: yfinanceV2Code,
+    committedDate: catalog => catalog?.[COMMITTED_CATALOG] ? catalog.market_data_date : null,
+    concurrency: ANALYSIS_CONCURRENCY, loadInput: loadSecurityAnalysisInput, buildSnapshot: buildAnalysisSnapshot,
+  });
   if (!env.MARKET_DATA) throw new Error('MARKET_DATA binding is missing');
   const runStartedMs = Date.now();
   const startedAt = isoNow();
@@ -2813,15 +2826,12 @@ export default {
     if (deviceManagedRoutes.has(url.pathname)) return json({ error: 'device_managed' }, 410);
 
     if (url.pathname === '/api/v1/income-advice-candidates' && request.method === 'GET') {
-      const config = await backendConfig(env);
-      if (!await enforceRateLimit(
-        request,
-        env,
-        `public:${publicRateLimitRoute(url.pathname)}`,
-        config.rate_limit_public,
-        '',
-        config,
-      )) return rateLimitedResponse(config);
+      if (!productionD1Mode(env)) {
+        const config = await backendConfig(env);
+        if (!await enforceRateLimit(
+          request, env, `public:${publicRateLimitRoute(url.pathname)}`, config.rate_limit_public, '', config,
+        )) return rateLimitedResponse(config);
+      }
       try {
         const object = await env.MARKET_DATA?.get(`${YFINANCE_V2_ROOT}/derived/income_advice/current.json`);
         if (!object) return json({ error: 'income_advice_unavailable' }, 503);
@@ -2931,7 +2941,8 @@ export default {
       return json({ error: 'method_not_allowed' }, 405);
     }
 
-    const rateLimitRoute = request.method === 'GET' ? publicRateLimitRoute(url.pathname) : null;
+    const rateLimitRoute = request.method === 'GET' &&
+      !(productionD1Mode(env) && d1IndependentRead(url.pathname)) ? publicRateLimitRoute(url.pathname) : null;
     if (rateLimitRoute && !await enforceRateLimit(request, env, `public:${rateLimitRoute}`, config.rate_limit_public, '', config)) {
       return rateLimitedResponse(config);
     }
@@ -2948,7 +2959,12 @@ export default {
     }
 
     if (url.pathname === '/api/v1/health' && request.method === 'GET') {
-      const [currentRunPointer, migratedRunPointer, v2Catalog] = await Promise.all([
+      let latestRun, quoteRun, v2Catalog, d1Available;
+      if (productionD1Mode(env)) {
+        ({ latestRun, quoteRun, d1Available } = await readD1HealthRows(env));
+        v2Catalog = await readV2Catalog(env);
+      } else {
+      const [currentRunPointer, migratedRunPointer, catalog] = await Promise.all([
         readV2Json(env, `${ANALYSIS_RUN_PREFIX}current.json`),
         readV2Json(env, `${SCHEDULED_RUN_PREFIX}legacy-d1/current.json`),
         readV2Catalog(env),
@@ -2960,14 +2976,17 @@ export default {
         ? migratedRunPointer
         : currentRunPointer;
       const runDocument = runPointer?.run_key ? await readV2Json(env, runPointer.run_key) : null;
-      const latestRun = runDocument ? {
+      latestRun = runDocument ? {
         started_at: runDocument.started_at,
         finished_at: runDocument.finished_at,
         status: runDocument.status,
         processed: runDocument.processed,
         failed: runDocument.failed,
       } : null;
-      const quoteRun = null;
+      quoteRun = null;
+      v2Catalog = catalog;
+      d1Available = !!env.DB;
+      }
       const marketRefreshObject = await env.MARKET_DATA?.get('market/yfinance/live_quotes_state.json');
       const marketRefresh = marketRefreshObject ? await marketRefreshObject.json() : {};
       const marketCompletionObject = await env.MARKET_DATA?.get('market/yfinance/live_quotes_completion.json');
@@ -2997,7 +3016,7 @@ export default {
         throw error;
       }
       const { stockDefs, watchDefs } = analysisDefinitions;
-      return json({ ok: true, checked_at: isoNow(), d1: !!env.DB, market: {
+      return json({ ok: true, checked_at: isoNow(), d1: d1Available, market: {
         available: !!marketObject || v2CatalogAvailable,
         uploaded: marketUploadedAt,
         snapshot_uploaded: legacySnapshotUploadedAt,
@@ -4053,6 +4072,7 @@ export default {
     }
 
     if (url.pathname === '/api/v1/definition-audit') {
+      if (productionD1Mode(env)) return json(await readD1DefinitionAudit(env));
       if (!env.MARKET_DATA) return json({ error: 'market_data_unavailable' }, 503);
       const objects = [];
       let cursor;
@@ -4075,6 +4095,7 @@ export default {
       const code = normalizeCode(requested);
       if (!env.MARKET_DATA) return json({ error: 'market_data_unavailable' }, 503);
       if ((await currentIdentityReviewCodes(env)).has(yfinanceV2Code(code))) return identityReviewResponse(code);
+      if (productionD1Mode(env)) return json(await readD1AnalysisHistory(env, code));
       const objects = [];
       let cursor;
       do {
@@ -4107,16 +4128,23 @@ export default {
       readV2Json(env, `${YFINANCE_V2_ROOT}/universe/current.json`)]);
       if (!catalog) return json({ error: 'security_catalog_unavailable' }, 503);
       if (identityReviewCodes(catalog).has(displayCode)) return identityReviewResponse(displayCode);
+      if (productionD1Mode(env) && listingMasterMap(catalog)?.get(displayCode)?.listing_status === 'inactive') {
+        return json({ error: 'security_listing_inactive', code: displayCode, listing_status: 'inactive' }, 409);
+      }
       const catalogItem = catalog.items?.find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const irbankMaster = (irbankCatalog?.securities || []).find(row => irbankR2Code(String(row?.code || '')) === displayCode);
       const universeMember = (universe?.securities || []).find(row => yfinanceV2Code(row?.code || row?.security_code_display || row?.symbol) === displayCode);
       const activeUniverseMember = universeMember?.status === 'active';
-      if (!currentProfile && !catalogItem && !irbankMaster && !activeUniverseMember) return json({ error: 'not_found' }, 404);
+      const priorD1Security = productionD1Mode(env) ? await env.DB.prepare(
+        'SELECT security_code, security_code_display, name, metrics_json FROM securities WHERE security_code = ? OR security_code_display = ? LIMIT 1'
+      ).bind(normalizeCode(requested), requested).first() : null;
+      if (!currentProfile && !catalogItem && !irbankMaster && !activeUniverseMember && !priorD1Security) return json({ error: 'not_found' }, 404);
       const security = {
+        ...priorD1Security,
         security_code: displayCode.length === 4 ? `${displayCode}0` : displayCode,
         security_code_display: displayCode,
         name: currentProfile?.display_name || currentProfile?.short_name || currentProfile?.long_name
-          || irbankMaster?.name || catalogItem?.name || universeMember?.name || universeMember?.display_name || displayCode,
+          || irbankMaster?.name || catalogItem?.name || universeMember?.name || universeMember?.display_name || priorD1Security?.name || displayCode,
       };
       const targetYield = url.searchParams.get('target_yield');
       try {
@@ -4207,6 +4235,13 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
+    if (productionD1Mode(env)) {
+      if (controller?.cron !== '17 * * * *') return { maintenance: 'ignored_unscheduled_cron' };
+      ctx.waitUntil(retryFeedbackEmails(env));
+      ctx.waitUntil(env.DB.prepare("DELETE FROM support_feedback WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-90 days')").run());
+      ctx.waitUntil(runScheduledAnalysis(env));
+      return { maintenance: 'scheduled' };
+    }
     if (controller?.cron === '*/5 * * * *') {
       return compactAnalysisRetentionIfDue(env);
     }
