@@ -4,6 +4,10 @@ import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.DividendHistory
 import com.kurogane.dividend.model.Holding
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import java.net.HttpURLConnection
+import java.io.ByteArrayInputStream
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -23,7 +27,21 @@ class AnnualRolloverCollectorBridgeTest {
             val year = snapshot.getInt("year")
             val stage = snapshot.getString("stage")
             val code = snapshot.getString("code")
-            val data = FinancialData.parse(JSONObject(snapshot.getString("response")), code)
+            val raw = snapshot.getString("response").toByteArray(Charsets.UTF_8)
+            var requests = 0
+            val repo = CloudflareMarketRepository("https://example.com", Dispatchers.Unconfined) { url ->
+                assertEquals("/api/v1/financial-data/$code", url.path)
+                requests++
+                object : HttpURLConnection(url) {
+                    override fun getResponseCode() = 200
+                    override fun getInputStream() = ByteArrayInputStream(raw)
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                }
+            }
+            val data = FinancialData.parse(runBlocking { repo.financialDocument(code) }!!, code)
+            assertEquals(1, requests)
             val holding = Holding("id", code, "Fixture", "", "", Category.JAPAN,
                 3000.0, currency = "¥", shares = 100, acqPrice = 3000.0, dps = 55.0,
                 yieldRate = 0.0, yoc = 0.0, nextPayoutTiming = "", nextPayoutAmount = "",
