@@ -998,9 +998,20 @@ class DividendViewModel @JvmOverloads constructor(
         return dividendEventStore.upcomingDividendEventForSymbol(normalized)
     }
 
+    private fun dividendHistoryInCooldown(now: Long): Boolean =
+        now < marketPreferences.getLong("dividend_history_retry_after_at", 0L)
+
+    private fun recordDividendHistoryRetryAfter(error: Throwable?) {
+        val seconds = (error as? com.kurogane.dividend.data.MarketHttpException)?.retryAfterSeconds
+        val deadline = dividendHistoryRetryAfterAt(System.currentTimeMillis(), seconds) ?: return
+        val stored = marketPreferences.getLong("dividend_history_retry_after_at", 0L)
+        if (deadline > stored) marketPreferences.edit().putLong("dividend_history_retry_after_at", deadline).apply()
+    }
+
     private suspend fun refreshDividendMonths(symbols: Collection<String>) = dividendMonthRefreshMutex.withLock {
         val today = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString()
         val now = System.currentTimeMillis()
+        if (dividendHistoryInCooldown(now)) return@withLock
         val dueSymbols = symbols.map { it.trim().uppercase(java.util.Locale.ROOT) }
             .distinct()
             .filter { symbol ->
@@ -1009,15 +1020,17 @@ class DividendViewModel @JvmOverloads constructor(
                         ?: marketPreferences.getString("dividend_months_fetched_jst_$symbol", null))
             }
         if (dueSymbols.isEmpty()) return@withLock
-        val attemptEditor = marketPreferences.edit()
-        dueSymbols.forEach { symbol ->
-            attemptEditor.putLong("dividend_fetch_attempt_at_$symbol", now)
-                .putString("dividend_fetch_attempt_jst_$symbol", today)
-        }
-        attemptEditor.apply()
         for (batch in dueSymbols.chunked(50)) {
+            if (dividendHistoryInCooldown(System.currentTimeMillis())) break
+            val attemptEditor = marketPreferences.edit()
+            batch.forEach { symbol ->
+                attemptEditor.putLong("dividend_fetch_attempt_at_$symbol", now)
+                    .putString("dividend_fetch_attempt_jst_$symbol", today)
+            }
+            attemptEditor.apply()
             val result = runCatchingCancellable { marketRepository.fetchDividendMonths(batch) }
             if (result.isFailure) {
+                recordDividendHistoryRetryAfter(result.exceptionOrNull())
                 batch.forEach { recordFetchOutcome("dividend_fetch_attempt_at_$it", true) }
                 android.util.Log.w("CloudflareMarket", "配当月の取得に失敗しました", result.exceptionOrNull())
                 continue
@@ -1077,6 +1090,7 @@ class DividendViewModel @JvmOverloads constructor(
 
             val today = LocalDate.now(ZoneId.of("Asia/Tokyo")).toString()
             val now = System.currentTimeMillis()
+            if (dividendHistoryInCooldown(now)) return@withLock false
             val recentAttemptKey = "dividend_fetch_attempt_at_$normalized"
             val recentAttemptDateKey = "dividend_fetch_attempt_jst_$normalized"
             val recentMonthDate = marketPreferences.getString("dividend_months_fetched_jst_$normalized", null)
@@ -1110,6 +1124,7 @@ class DividendViewModel @JvmOverloads constructor(
                 marketRepository.fetchDividendMonths(listOf(normalized), eventYears = dueYears.takeIf { it.isNotEmpty() })
             }
             if (result.isFailure) {
+                recordDividendHistoryRetryAfter(result.exceptionOrNull())
                 android.util.Log.w("CloudflareMarket", "銘柄詳細の配当履歴取得に失敗しました", result.exceptionOrNull())
                 return@withLock false
             }
@@ -1139,12 +1154,17 @@ class DividendViewModel @JvmOverloads constructor(
                 } else if (status != null) {
                     // Legacy V2 Workers ignore event_years. Keep their single-year query
                     // compatible, but never assume omitted coverage or erase cached history.
-                    val yearlyResults = supervisorScope {
-                        dueYears.map { year ->
-                            async { year to runCatchingCancellable {
+                    val yearlyResults = buildList {
+                        // Sequential compatibility requests stop on a rate-limit
+                        // response instead of issuing the remaining years at once.
+                        for (year in dueYears) {
+                            if (dividendHistoryInCooldown(System.currentTimeMillis())) break
+                            val result = runCatchingCancellable {
                                 marketRepository.fetchDividendMonths(listOf(normalized), eventYear = year)
-                            } }
-                        }.awaitAll()
+                            }
+                            recordDividendHistoryRetryAfter(result.exceptionOrNull())
+                            add(year to result)
+                        }
                     }
                     val validResults = yearlyResults.mapNotNull { (year, result) ->
                         val row = result.getOrNull() ?: return@mapNotNull null

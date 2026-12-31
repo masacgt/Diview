@@ -45,4 +45,11 @@ class DividendHistoryPreservationTest {
         assertEquals(900_000L, dividendHistoryRetryDelayMillis(2026, 2027))
         assertEquals(30_000L, dividendHistoryRetryDelayMillis(2027, 2027))
     }
+    @Test fun dividendRetryAfterCanExtendCurrentOrHistoricalCooldownSafely() {
+        val now = 1_800_000_000_000L
+        assertNull(dividendHistoryRetryAfterAt(now, null))
+        assertNull(dividendHistoryRetryAfterAt(now, 0))
+        assertEquals(now + 120_000, dividendHistoryRetryAfterAt(now, 120))
+        assertEquals(now + 7L * 24 * 60 * 60 * 1000, dividendHistoryRetryAfterAt(now, Long.MAX_VALUE))
+    }
 }

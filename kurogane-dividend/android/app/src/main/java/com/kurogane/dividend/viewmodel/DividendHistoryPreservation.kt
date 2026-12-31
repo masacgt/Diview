@@ -33,3 +33,9 @@ internal fun mergeFetchedDividendEvents(
  * refreshes on explicit asset refresh or a newly available upstream result. */
 internal fun dividendHistoryRetryDelayMillis(year: Int, currentYear: Int): Long =
     if (year == currentYear) 30_000L else 15 * 60_000L
+
+/** Match existing price refresh safety bounds while honoring server cooldown. */
+internal fun dividendHistoryRetryAfterAt(now: Long, retryAfterSeconds: Long?): Long? =
+    retryAfterSeconds?.takeIf { it > 0L }?.let { seconds ->
+        now + (seconds.coerceAtMost(7L * 24 * 60 * 60) * 1000).coerceAtMost(Long.MAX_VALUE - now)
+    }
