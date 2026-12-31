@@ -147,8 +147,19 @@ class NotificationDeliveryTest {
             currentTime = ZonedDateTime.parse("2026-10-05T17:30:00+09:00[Asia/Tokyo]")
             delivery.run(NotificationKind.PRICE)
 
-            val postedNotification = notifications.activeNotifications
+            assertEquals("Delivery must be recorded before waiting for Android",
+                "2026-10-05", store.priceStates().getValue("7203").notifiedDate)
+            assertTrue("The delivered alert must not remain queued", store.pendingPriceAlerts().isEmpty())
+
+            // notify() enqueues a Binder request; the OS may not expose it as active immediately.
+            val deadline = android.os.SystemClock.elapsedRealtime() + 5_000
+            var postedNotification = notifications.activeNotifications
                 .firstOrNull { it.id == DiviewNotifications.PRICE_ID }
+            while (postedNotification == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                android.os.SystemClock.sleep(50)
+                postedNotification = notifications.activeNotifications
+                    .firstOrNull { it.id == DiviewNotifications.PRICE_ID }
+            }
             assertNotNull("A real Android price alert should be active", postedNotification)
             val notification = postedNotification!!.notification
             assertTrue(notification.extras.getCharSequence(android.app.Notification.EXTRA_TITLE)

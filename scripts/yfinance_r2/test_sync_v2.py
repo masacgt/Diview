@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import date, datetime
 import io
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest import TestCase
@@ -2157,3 +2158,157 @@ class OfflineFinancialSyncTests(TestCase):
             catalog["items"][0]["income_advice"],
             {"code": "162A", "source_catalog_generation": catalog["generation"]},
         )
+
+
+class DailySyncRecoveryTests(TestCase):
+    DAY = date(2026, 12, 30)
+    FAILED_CODE = "1020"
+
+    def prepare(self, directory, failure, *, extra_catalog_fields=None):
+        day = self.DAY.isoformat()
+        # Nineteen current closes of twenty meet the existing 95% gate.
+        codes = [str(code) for code in range(1001, 1021)]
+        previous_day = "2026-12-29"
+        previous_generation = previous_day
+        previous_catalog = {
+            "generation": previous_generation, "market_data_date": previous_day,
+            "items": [
+                {"code": code, "name": code, "status": "ok", "price": 110, "quote_date": previous_day}
+                for code in codes
+            ],
+        }
+        store = OfflineFinancialSyncTests.Store({
+            sync.IRBANK_UNIVERSE_R2_KEY: {
+                "source": "fixture", "fetched_at": "2026-12-30T03:00:00+00:00", "security_code_sha256": "fixture",
+            },
+            sync.object_key("manifest.json"): {"active_generation": previous_generation},
+            sync.object_key("catalog", "generations", previous_generation + ".json"): previous_catalog,
+            sync.object_key("catalog", "current.json"): previous_catalog,
+        })
+        calls = []
+
+        def collect(client, bucket, code, symbol, session_date, **kwargs):
+            calls.append(code)
+            failure(code, kwargs["attempt_count"])
+            row = {"code": code, "name": code, "status": "ok", "price": 120, "quote_date": day,
+                   **(extra_catalog_fields or {}).get(code, {})}
+            store.write(client, bucket, sync.object_key("securities", symbol, "sync.json"), {
+                "status": "ok", "last_success_session_date": day,
+            })
+            return {"status": "ok", "catalog_item": row}
+
+        limiter = Mock(requests_per_second=8, request_count=0, http_429_count=0)
+        limiter.__enter__ = Mock(return_value=limiter)
+        limiter.__exit__ = Mock(return_value=False)
+        path = directory / "metrics.json"
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {
+            "YFINANCE_SYNC_METRICS_PATH": str(path), "YFINANCE_UNIVERSE_SNAPSHOT_PATH": "",
+        }))
+        stack.enter_context(patch.object(sync.collector, "configure_yfinance", create=True))
+        stack.enter_context(patch.object(sync.collector, "get_client", return_value=store))
+        stack.enter_context(patch.object(sync.collector, "required_env", return_value="b"))
+        stack.enter_context(patch.object(sync.collector, "put_json", side_effect=store.write))
+        stack.enter_context(patch.object(sync, "validate_snapshot", side_effect=lambda _: [
+            {"security_code_display": code} for code in codes
+        ]))
+        stack.enter_context(patch.object(sync, "latest_completed_xtks_session", return_value=self.DAY))
+        stack.enter_context(patch.object(sync, "is_last_market_session", return_value=False))
+        stack.enter_context(patch.object(sync, "GlobalHttpRateLimiter", return_value=limiter))
+        stack.enter_context(patch.object(sync, "read_json", side_effect=store.read))
+        stack.enter_context(patch.object(sync, "put_json_if_changed", side_effect=store.write))
+        stack.enter_context(patch.object(sync, "collect_symbol", side_effect=collect))
+        return store, calls, path, previous_catalog
+
+    def test_retry_only_failed_security_and_stop_after_cap_without_hiding_failure(self):
+        def failure(code, _):
+            if code == self.FAILED_CODE:
+                raise TypeError("argument of type 'NoneType' is not iterable")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, _ = self.prepare(Path(temporary), failure)
+            for attempt in range(1, sync.MAX_DAILY_ATTEMPTS + 2):
+                result = sync.run(publish=True, max_workers=1, dry_run=False)
+                self.assertEqual(result, 1, "operational failure must remain a failing run")
+                report = json.loads(metrics.read_text(encoding="utf-8"))
+                self.assertEqual(report["publication_status"], "published")
+                self.assertEqual(report["publication"]["operational_failure_count"], 1)
+                failure_row = report["top_level_failures"][0]
+                self.assertEqual(failure_row["code"], self.FAILED_CODE)
+                self.assertEqual(failure_row["reason"], "TypeError: argument of type 'NoneType' is not iterable")
+                self.assertFalse(failure_row["confirmed_yahoo_no_data"])
+                self.assertEqual(failure_row["retry_same_session"], attempt < sync.MAX_DAILY_ATTEMPTS)
+                self.assertRegex(failure_row["origin"], r"^test_sync_v2\.py:\d+:failure$")
+                schedule = store.documents[sync.object_key("schedules", "current.json")]
+                self.assertEqual(schedule["retry_pending"], attempt < sync.MAX_DAILY_ATTEMPTS)
+                catalog = store.documents[sync.object_key("catalog", "current.json")]
+                self.assertEqual(catalog["items"][0]["price"], 120)
+                self.assertEqual(catalog["items"][0]["quote_date"], self.DAY.isoformat())
+                self.assertIsNone(catalog["items"][-1]["price"], "do not relabel a prior close as current")
+                self.assertEqual(calls.count("1001"), 1)
+                self.assertEqual(calls.count(self.FAILED_CODE), min(attempt, sync.MAX_DAILY_ATTEMPTS))
+
+    def test_retry_success_replaces_only_failed_item_and_clears_schedule(self):
+        def failure(code, attempt):
+            if code == self.FAILED_CODE and attempt == 1:
+                raise TimeoutError("fixture")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, _ = self.prepare(Path(temporary), failure)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            schedule = store.documents[sync.object_key("schedules", "current.json")]
+            self.assertFalse(schedule["retry_pending"])
+            self.assertEqual(calls[20:], [self.FAILED_CODE])
+            catalog = store.documents[sync.object_key("catalog", "current.json")]
+            self.assertTrue(all(item["price"] == 120 for item in catalog["items"]))
+            self.assertEqual(json.loads(metrics.read_text(encoding="utf-8"))["top_level_failures"], [])
+
+    def test_no_data_remains_deferred_and_unconfirmed_is_not_success(self):
+        def failure(code, _):
+            if code == self.FAILED_CODE:
+                raise RuntimeError("HTTP Error 404")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, _ = self.prepare(Path(temporary), failure)
+            for _ in range(2):
+                self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+                self.assertFalse(store.documents[sync.object_key("schedules", "current.json")]["retry_pending"])
+                report = json.loads(metrics.read_text(encoding="utf-8"))
+                self.assertEqual(report["publication"]["unavailable_count"], 0)
+                self.assertFalse(report["top_level_failures"][0]["retry_same_session"])
+            self.assertEqual(calls.count(self.FAILED_CODE), 1)
+
+    def test_coverage_rejection_keeps_published_date_and_records_failed_set(self):
+        def failure(code, _):
+            if code in {"1019", self.FAILED_CODE}:
+                raise TimeoutError("fixture")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store, _, metrics, previous = self.prepare(Path(temporary), failure)
+            with self.assertRaisesRegex(RuntimeError, r"less than 95% current closes"):
+                sync.run(publish=True, max_workers=1, dry_run=False)
+            self.assertEqual(store.documents[sync.object_key("manifest.json")]["active_generation"], previous["generation"])
+            self.assertEqual(store.documents[sync.object_key("catalog", "current.json")], previous)
+            self.assertNotIn(sync.object_key("schedules", "current.json"), store.documents)
+            report = json.loads(metrics.read_text(encoding="utf-8"))
+            self.assertEqual(report["publication_status"], "rejected_coverage")
+            self.assertIsNone(report["publication"])
+            self.assertEqual(report["previous_market_data_date"], previous["market_data_date"])
+            self.assertEqual(report["requested_session_date"], self.DAY.isoformat())
+            self.assertEqual([row["code"] for row in report["top_level_failures"]], ["1019", self.FAILED_CODE])
+
+    def test_daily_income_advice_publication_excludes_etf_without_removing_it_from_market_catalog(self):
+        fields = {
+            code: {"security_type": kind, "income_advice": {"code": code}}
+            for code, kind in [("1001", "equity"), ("1002", "etf"), ("1003", "reit")]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            store, _, _, _ = self.prepare(Path(temporary), lambda *_: None, extra_catalog_fields=fields)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            catalog = store.documents[sync.object_key("catalog", "current.json")]
+            advice = store.documents[sync.object_key("derived", "income_advice", "current.json")]
+            self.assertEqual([row["code"] for row in catalog["items"][:3]], ["1001", "1002", "1003"])
+            self.assertEqual([row["code"] for row in advice["items"]], ["1001", "1003"])
+            self.assertEqual(advice["generation"], catalog["generation"])
