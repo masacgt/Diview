@@ -431,9 +431,12 @@ test('security API labels legacy company-information dates as sync-date fallback
   assert.equal(data.data_retrieval.company_info.fetch_date_basis, 'last_successful_sync_fallback');
 });
 
-test('financial API aggregates only published v2 yfinance calendar-year events', async () => {
+test('financial API aggregates only published v2 yfinance calendar-year events', async t => {
+  // Midnight in Japan while UTC is still in the preceding year. The API uses
+  // JST for completed dividend years, so use that same explicit fixture year.
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-31T15:00:00Z') });
   const code = '1306';
-  const year = new Date().getUTCFullYear();
+  const year = 2027;
   const base = `market/yfinance/v2/securities/${code}.T`;
   const env = dividendEnvironment(new Map([
     [`${base}/profile.json`, { display_name: 'ETF' }],

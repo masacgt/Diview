@@ -1,16 +1,16 @@
 package com.kurogane.dividend.model
 
+import com.kurogane.dividend.time.JapanMarketDate
 import com.kurogane.dividend.data.CloudflareDividendEvent
 import com.kurogane.dividend.data.CloudflareUpcomingDividendEvent
 import com.kurogane.dividend.data.FinancialData
 import com.kurogane.dividend.model.PortfolioMath.refreshPayout
 import java.time.LocalDate
-import java.time.ZoneId
 
 /** The forecast used by both the Stock Detail top card and portfolio calculations. */
 object AnnualDividendResolver {
     /** Only annual disclosures or the comparable previous result, never an interim event. */
-    fun publishedAnnual(financial: FinancialData?, today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo"))): Double? =
+    fun publishedAnnual(financial: FinancialData?, today: LocalDate = JapanMarketDate.today()): Double? =
         issuerForecast(financial, today) ?: financial?.annualReference?.takeIf { it.isFinite() && it >= 0.0 }
 
     /** A J-REIT calendar history is only used as a whole-series fallback. */
@@ -118,7 +118,7 @@ object AnnualDividendResolver {
 
     fun eventForecast(
         events: List<CloudflareDividendEvent>, upcoming: CloudflareUpcomingDividendEvent?,
-        today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo"))
+        today: LocalDate = JapanMarketDate.today()
     ): Double? {
         if (upcoming == null || !upcoming.exDividendDate.isAfter(today)) return null
         if (upcoming.exDividendDate.year != today.year) return null
@@ -139,7 +139,7 @@ object AnnualDividendResolver {
     fun forecast(
         category: Category, financial: FinancialData?, events: List<CloudflareDividendEvent>,
         upcoming: CloudflareUpcomingDividendEvent?,
-        today: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo")),
+        today: LocalDate = JapanMarketDate.today(),
         isJreit: Boolean = false,
         hasPublishedDividend: Boolean = false
     ): Double? {

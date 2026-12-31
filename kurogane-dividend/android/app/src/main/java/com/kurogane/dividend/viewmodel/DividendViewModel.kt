@@ -162,7 +162,10 @@ class DividendViewModel @JvmOverloads constructor(
     private val elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime
 ) : AndroidViewModel(application) {
 
-    private val displayPreferences = application.getSharedPreferences("display_preferences", Context.MODE_PRIVATE)
+    private val displaySettings = DisplaySettings(
+        application.getSharedPreferences("display_preferences", Context.MODE_PRIVATE),
+        onSaveFailure = { _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed) }
+    )
     private val marketPreferences = application.getSharedPreferences("cloudflare_market_cache", Context.MODE_PRIVATE)
     private val securityCategoryMutex = Mutex()
     private val securityCategoryAttempts = mutableMapOf<String, Long>()
@@ -174,7 +177,8 @@ class DividendViewModel @JvmOverloads constructor(
     }.stateIn(viewModelScope, SharingStarted.Eagerly,
         _securityCategoryCache.value.entries.mapValues { it.value.category })
     private val marketQuoteCacheLock = Any()
-    private val quoteReader = MarketQuoteReader(marketPreferences)
+    private val marketQuoteCache = MarketQuoteCache(marketPreferences)
+    private val priceRefreshJournal = MarketPriceRefreshJournal(marketPreferences)
     private val _publishedJapaneseQuotes = MutableStateFlow<Map<String, com.kurogane.dividend.model.PublishedJapaneseQuote>>(emptyMap())
     internal val publishedJapaneseQuotes = _publishedJapaneseQuotes.asStateFlow()
     private val marketCatalogRefreshGate = MarketCatalogRefreshGate()
@@ -187,8 +191,7 @@ class DividendViewModel @JvmOverloads constructor(
     val incomeAdviceCatalog: StateFlow<CloudflareIncomeAdviceCatalog?> = _incomeAdviceCatalog.asStateFlow()
     private val _incomeAdviceFetchFailed = MutableStateFlow(marketPreferences.contains("income_advice_fetch_error"))
     val incomeAdviceFetchFailed: StateFlow<Boolean> = _incomeAdviceFetchFailed.asStateFlow()
-    private val _watchlistSortSelection = MutableStateFlow(loadWatchlistSortSelection())
-    val watchlistSortSelection: StateFlow<WatchlistSortSelection?> = _watchlistSortSelection.asStateFlow()
+    val watchlistSortSelection: StateFlow<WatchlistSortSelection?> = displaySettings.watchlistSortSelection
     private val dividendMonthRefreshMutex = Mutex()
     private val assetDataRefreshMutex = Mutex()
 
@@ -366,154 +369,48 @@ class DividendViewModel @JvmOverloads constructor(
     var watchlistScrollIndex = 0
     var watchlistScrollOffset = 0
 
-    private val _isPrivacyActive = MutableStateFlow(displayPreferences.getBoolean("mask_at_startup", false))
-    val isPrivacyActive: StateFlow<Boolean> = _isPrivacyActive.asStateFlow()
+    val isPrivacyActive: StateFlow<Boolean> = displaySettings.isPrivacyActive
+    val themeMode: StateFlow<String> = displaySettings.themeMode
+    val isOledBlack: StateFlow<Boolean> = displaySettings.isOledBlack
+    val selectedAccent: StateFlow<String> = displaySettings.selectedAccent
+    val taxRateMode: StateFlow<String> = displaySettings.taxRateMode
+    val maskAtStartup: StateFlow<Boolean> = displaySettings.maskAtStartup
+    val calculationBasis = displaySettings.calculationBasis
+    val roadmapTargetYield = displaySettings.roadmapTargetYield
+    val growthSimulatorMonthlyContribution = displaySettings.growthSimulatorMonthlyContribution
+    val growthSimulatorDividendYield = displaySettings.growthSimulatorDividendYield
+    val compositionThreshold = displaySettings.compositionThreshold
+    val compositionOtherEnabled = displaySettings.compositionOtherEnabled
+    val compositionChartMode = displaySettings.compositionChartMode
+    val roadmapShareTab = displaySettings.roadmapShareTab
+    val roadmapShareMasked = displaySettings.roadmapShareMasked
+    val usTaxDeduction = displaySettings.usTaxDeduction
+    val biometricEnabled = displaySettings.biometricEnabled
 
-    private val _themeMode = MutableStateFlow(displayPreferences.getString("theme_mode", "system") ?: "system")
-    val themeMode: StateFlow<String> = _themeMode.asStateFlow()
+    fun saveWatchlistSortSelection(criteria: String, direction: String): Boolean = displaySettings.saveWatchlistSortSelection(criteria, direction)
 
-    private val _isOledBlack = MutableStateFlow(displayPreferences.getBoolean("oled_black", false))
-    val isOledBlack: StateFlow<Boolean> = _isOledBlack.asStateFlow()
+    fun setCalculationBasis(basis: String) = displaySettings.setCalculationBasis(basis)
 
-    private val _selectedAccent = MutableStateFlow(displayPreferences.getString("selected_accent", "emerald") ?: "emerald")
-    val selectedAccent: StateFlow<String> = _selectedAccent.asStateFlow()
+    fun setRoadmapTargetYield(value: Double) = displaySettings.setRoadmapTargetYield(value)
 
-    private val _taxRateMode = MutableStateFlow(displayPreferences.getString("tax_rate_mode", "gross") ?: "gross")
-    val taxRateMode: StateFlow<String> = _taxRateMode.asStateFlow()
-    private val _maskAtStartup = MutableStateFlow(displayPreferences.getBoolean("mask_at_startup", false))
-    val maskAtStartup: StateFlow<Boolean> = _maskAtStartup.asStateFlow()
+    fun setGrowthSimulatorMonthlyContribution(value: Long) = displaySettings.setGrowthSimulatorMonthlyContribution(value)
 
-    private val _calculationBasis = MutableStateFlow(displayPreferences.getString("calculation_basis", "eval") ?: "eval")
-    val calculationBasis = _calculationBasis.asStateFlow()
-    private val _roadmapTargetYield = MutableStateFlow(displayPreferences.getFloat("roadmap_target_yield", 4f).toDouble())
-    val roadmapTargetYield = _roadmapTargetYield.asStateFlow()
-    private val _growthSimulatorMonthlyContribution = MutableStateFlow(
-        displayPreferences.getLong("growth_simulator_monthly_contribution", 30_000L).coerceIn(0L, 1_000_000L)
-    )
-    val growthSimulatorMonthlyContribution = _growthSimulatorMonthlyContribution.asStateFlow()
-    private val _growthSimulatorDividendYield = MutableStateFlow(
-        displayPreferences.getInt("growth_simulator_dividend_yield_tenths", 40).coerceIn(0, 300) / 10.0
-    )
-    val growthSimulatorDividendYield = _growthSimulatorDividendYield.asStateFlow()
-    private val _compositionThreshold = MutableStateFlow(displayPreferences.getInt("composition_threshold", 5).coerceIn(1, 10))
-    val compositionThreshold = _compositionThreshold.asStateFlow()
-    private val _compositionOtherEnabled = MutableStateFlow(displayPreferences.getBoolean("composition_other_enabled", true))
-    val compositionOtherEnabled = _compositionOtherEnabled.asStateFlow()
-    private val _compositionChartMode = MutableStateFlow(
-        displayPreferences.getString("composition_chart_mode", "dividend")
-            ?.takeIf { it == "holding" || it == "dividend" }
-            ?: "dividend"
-    )
-    val compositionChartMode = _compositionChartMode.asStateFlow()
-    private val _roadmapShareTab = MutableStateFlow(displayPreferences.getInt("roadmap_share_tab", 0))
-    val roadmapShareTab = _roadmapShareTab.asStateFlow()
-    private val _roadmapShareMasked = MutableStateFlow(displayPreferences.getBoolean("roadmap_share_masked", _maskAtStartup.value))
-    val roadmapShareMasked = _roadmapShareMasked.asStateFlow()
+    fun setGrowthSimulatorDividendYield(value: Double) = displaySettings.setGrowthSimulatorDividendYield(value)
 
-    private fun saveDisplaySetting(editor: android.content.SharedPreferences.Editor, update: () -> Unit) {
-        if (editor.commit()) update()
-        else _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed)
-    }
+    fun setCompositionThreshold(value: Int) = displaySettings.setCompositionThreshold(value)
 
-    private fun loadWatchlistSortSelection(): WatchlistSortSelection? {
-        val criteria = displayPreferences.getString("watchlist_sort_criteria", null)
-            ?.takeIf { it in WATCHLIST_SORT_CRITERIA }
-            ?: return null
-        val direction = displayPreferences.getString("watchlist_sort_direction", null)
-            ?.takeIf { it in WATCHLIST_SORT_DIRECTIONS }
-            ?: return null
-        return WatchlistSortSelection(criteria, direction)
-    }
+    fun updateCompositionThreshold(value: Int) = displaySettings.updateCompositionThreshold(value)
 
-    fun saveWatchlistSortSelection(criteria: String, direction: String): Boolean {
-        if (criteria !in WATCHLIST_SORT_CRITERIA || direction !in WATCHLIST_SORT_DIRECTIONS) return false
-        val selection = WatchlistSortSelection(criteria, direction)
-        if (_watchlistSortSelection.value == selection) return true
-        val saved = displayPreferences.edit()
-            .putString("watchlist_sort_criteria", criteria)
-            .putString("watchlist_sort_direction", direction)
-            .commit()
-        if (!saved) {
-            _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed)
-            return false
-        }
-        _watchlistSortSelection.value = selection
-        return true
-    }
+    fun persistCompositionThreshold() = displaySettings.persistCompositionThreshold()
 
-    fun setCalculationBasis(basis: String) {
-        if (basis !in setOf("eval", "cost")) return
-        saveDisplaySetting(displayPreferences.edit().putString("calculation_basis", basis)) { _calculationBasis.value = basis }
-    }
+    fun setCompositionOtherEnabled(enabled: Boolean) = displaySettings.setCompositionOtherEnabled(enabled)
 
-    fun setRoadmapTargetYield(value: Double) {
-        if (value !in setOf(3.5, 4.0, 4.5)) return
-        saveDisplaySetting(displayPreferences.edit().putFloat("roadmap_target_yield", value.toFloat())) { _roadmapTargetYield.value = value }
-    }
+    fun setCompositionChartMode(mode: String): Boolean = displaySettings.setCompositionChartMode(mode)
 
-    fun setGrowthSimulatorMonthlyContribution(value: Long) {
-        val bounded = value.coerceIn(0L, 1_000_000L)
-        saveDisplaySetting(displayPreferences.edit().putLong("growth_simulator_monthly_contribution", bounded)) {
-            _growthSimulatorMonthlyContribution.value = bounded
-        }
-    }
+    fun setRoadmapShareTab(value: Int) = displaySettings.setRoadmapShareTab(value)
 
-    fun setGrowthSimulatorDividendYield(value: Double) {
-        val tenths = kotlin.math.round(value * 10.0).toInt().coerceIn(0, 300)
-        saveDisplaySetting(displayPreferences.edit().putInt("growth_simulator_dividend_yield_tenths", tenths)) {
-            _growthSimulatorDividendYield.value = tenths / 10.0
-        }
-    }
+    fun setRoadmapShareMasked(value: Boolean) = displaySettings.setRoadmapShareMasked(value)
 
-    fun setCompositionThreshold(value: Int) {
-        if (value !in 1..10) return
-        updateCompositionThreshold(value)
-        persistCompositionThreshold()
-    }
-
-    fun updateCompositionThreshold(value: Int) {
-        if (value in 1..10 && _compositionThreshold.value != value) {
-            _compositionThreshold.value = value
-        }
-    }
-
-    fun persistCompositionThreshold() {
-        val value = _compositionThreshold.value
-        if (displayPreferences.getInt("composition_threshold", 5) == value) return
-        if (!displayPreferences.edit().putInt("composition_threshold", value).commit()) {
-            _compositionThreshold.value = displayPreferences.getInt("composition_threshold", 5).coerceIn(1, 10)
-            _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed)
-        }
-    }
-
-    fun setCompositionOtherEnabled(enabled: Boolean) {
-        saveDisplaySetting(displayPreferences.edit().putBoolean("composition_other_enabled", enabled)) { _compositionOtherEnabled.value = enabled }
-    }
-
-    fun setCompositionChartMode(mode: String): Boolean {
-        if (mode !in setOf("holding", "dividend")) return false
-        if (_compositionChartMode.value == mode) return true
-        if (!displayPreferences.edit().putString("composition_chart_mode", mode).commit()) {
-            _saveError.value = getApplication<Application>().getString(R.string.setting_save_failed)
-            return false
-        }
-        _compositionChartMode.value = mode
-        return true
-    }
-
-    fun setRoadmapShareTab(value: Int) {
-        if (value !in 0..1) return
-        saveDisplaySetting(displayPreferences.edit().putInt("roadmap_share_tab", value)) { _roadmapShareTab.value = value }
-    }
-
-    fun setRoadmapShareMasked(value: Boolean) {
-        saveDisplaySetting(displayPreferences.edit().putBoolean("roadmap_share_masked", value)) { _roadmapShareMasked.value = value }
-    }
-
-    private val _usTaxDeduction = MutableStateFlow(displayPreferences.getBoolean("us_tax_deduction", true))
-    val usTaxDeduction = _usTaxDeduction.asStateFlow()
-    private val _biometricEnabled = MutableStateFlow(displayPreferences.getBoolean("biometric_enabled", false))
-    val biometricEnabled = _biometricEnabled.asStateFlow()
     private val _exchangeRate = MutableStateFlow<ExchangeRate?>(null)
     val exchangeRate = _exchangeRate.asStateFlow()
     private val _exchangeRateError = MutableStateFlow<String?>(null)
@@ -564,12 +461,12 @@ class DividendViewModel @JvmOverloads constructor(
 
     private fun runtimeHolding(
         holding: Holding,
-        cachedPrices: Map<String, Double> = quoteReader.readCachedPrices(),
-        cachedDividendsPerShare: Map<String, Double> = quoteReader.readCachedDividendsPerShare(),
-        cachedNoDividendCodes: Set<String> = quoteReader.readCachedNoDividendCodes(),
-        cachedDividendStatusCodes: Set<String> = quoteReader.readCachedDividendStatusCodes(),
-        cachedYieldRates: Map<String, Double> = quoteReader.readCachedYieldRates(),
-        cachedYfinanceYieldRates: Map<String, Double> = quoteReader.readCachedYfinanceYieldRates()
+        cachedPrices: Map<String, Double> = marketQuoteCache.readCachedPrices(),
+        cachedDividendsPerShare: Map<String, Double> = marketQuoteCache.readCachedDividendsPerShare(),
+        cachedNoDividendCodes: Set<String> = marketQuoteCache.readCachedNoDividendCodes(),
+        cachedDividendStatusCodes: Set<String> = marketQuoteCache.readCachedDividendStatusCodes(),
+        cachedYieldRates: Map<String, Double> = marketQuoteCache.readCachedYieldRates(),
+        cachedYfinanceYieldRates: Map<String, Double> = marketQuoteCache.readCachedYfinanceYieldRates()
     ): Holding {
         val code = holding.code.uppercase(java.util.Locale.ROOT)
         val price = cachedPrices[code] ?: holding.price
@@ -588,7 +485,7 @@ class DividendViewModel @JvmOverloads constructor(
         sector = if (holding.category == Category.JAPAN) identities[Tse33IndustryMaster.normalizeCode(holding.code)]?.industry ?: "東証33業種未分類" else holding.sector,
         price = price,
         usdJpyRate = _exchangeRate.value?.usdJpy,
-        usWithholdingEnabled = _usTaxDeduction.value,
+        usWithholdingEnabled = usTaxDeduction.value,
         financialProfile = _financialData.value[holding.code]?.profile,
         dps = dps,
         yieldRate = if (noDividendConfirmed) 0.0 else if (dps > 0.0 && price > 0.0) PortfolioMath.yieldPercent(dps, price) else yfinanceYieldRate ?: irbankYieldRate ?: 0.0,
@@ -620,16 +517,16 @@ class DividendViewModel @JvmOverloads constructor(
 
     private fun refreshRuntimeValues(onlyCode: String? = null) {
         val normalizedOnlyCode = onlyCode?.let(::normalizedSecurityCode)
-        val cachedPrices = if (normalizedOnlyCode == null) quoteReader.readCachedPrices() else emptyMap()
+        val cachedPrices = if (normalizedOnlyCode == null) marketQuoteCache.readCachedPrices() else emptyMap()
         val cachedDividendsPerShare = if (normalizedOnlyCode == null) {
-            quoteReader.readCachedDividendsPerShare()
+            marketQuoteCache.readCachedDividendsPerShare()
         } else {
-            quoteReader.readCachedDividendPerShare(normalizedOnlyCode)?.let { mapOf(normalizedOnlyCode to it) }.orEmpty()
+            marketQuoteCache.readCachedDividendPerShare(normalizedOnlyCode)?.let { mapOf(normalizedOnlyCode to it) }.orEmpty()
         }
-        val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes()
-        val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes()
-        val cachedYieldRates = quoteReader.readCachedYieldRates()
-        val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates()
+        val cachedNoDividendCodes = marketQuoteCache.readCachedNoDividendCodes()
+        val cachedDividendStatusCodes = marketQuoteCache.readCachedDividendStatusCodes()
+        val cachedYieldRates = marketQuoteCache.readCachedYieldRates()
+        val cachedYfinanceYieldRates = marketQuoteCache.readCachedYfinanceYieldRates()
         _holdings.update { list ->
             list.map { holding ->
                 if (normalizedOnlyCode == null || normalizedSecurityCode(holding.code) == normalizedOnlyCode) {
@@ -668,17 +565,11 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     fun setUsTaxDeduction(enabled: Boolean) {
-        _usTaxDeduction.value = enabled
-        displayPreferences.edit().putBoolean("us_tax_deduction", enabled).apply()
+        displaySettings.setUsTaxDeduction(enabled)
         refreshRuntimeValues()
     }
 
-    fun setBiometricEnabled(enabled: Boolean): Boolean {
-        // The activity only calls this after a successful system authentication.
-        if (!displayPreferences.edit().putBoolean("biometric_enabled", enabled).commit()) return false
-        _biometricEnabled.value = enabled
-        return true
-    }
+    fun setBiometricEnabled(enabled: Boolean): Boolean = displaySettings.setBiometricEnabled(enabled)
 
     suspend fun refreshExchangeRate() {
         val now = System.currentTimeMillis()
@@ -1264,7 +1155,7 @@ class DividendViewModel @JvmOverloads constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     val assetManagementSummary: StateFlow<AssetManagementSummary> = combine(
-        _holdings, _taxRateMode, _calculationBasis, _yieldExcludedCodes
+        _holdings, taxRateMode, calculationBasis, _yieldExcludedCodes
     ) { current, taxMode, basis, excludedCodes ->
         val totalAssetsJpy = PortfolioMath.sumJpyAmounts(current.mapNotNull { it.valuationJpy })
         val totalCostJpy = PortfolioMath.sumJpyAmounts(current.mapNotNull { it.costJpy })
@@ -1333,7 +1224,7 @@ class DividendViewModel @JvmOverloads constructor(
         .stateIn(viewModelScope, SharingStarted.Eagerly, AssetManagementUpcomingDividend())
 
     fun assetManagementListItems(sortCriteria: String): Flow<List<AssetManagementListItem>> = combine(
-        _holdings, _taxRateMode, _calculationBasis, _securityCategoryCache
+        _holdings, taxRateMode, calculationBasis, _securityCategoryCache
     ) { current, taxRateMode, calculationBasis, categoryCache ->
             current.map { holding ->
                 val sortValue = when (sortCriteria) {
@@ -1393,8 +1284,8 @@ class DividendViewModel @JvmOverloads constructor(
         val newlyHeld = next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
             .distinctBy { normalizedSecurityCode(it.code) }
         hasRestoredLocalHoldings = true
-        val prices = quoteReader.readCachedPrices()
-        val dividends = quoteReader.readCachedDividendsPerShare()
+        val prices = marketQuoteCache.readCachedPrices()
+        val dividends = marketQuoteCache.readCachedDividendsPerShare()
         _holdings.value = next.map { runtimeHolding(it, prices, dividends) }
         saveRequests.trySend(Unit)
         if (newlyHeld.isNotEmpty()) scheduleAddedHoldingDataFetch(newlyHeld, forceRefresh = forceNewHoldingData)
@@ -1635,8 +1526,8 @@ class DividendViewModel @JvmOverloads constructor(
                     val before = _holdings.value
                     val merged = allocatedHolding(code, allocations, security, before, replaceExisting) ?: return@withContext null
                     val updated = if (before.any { it.id == merged.id }) before.map { if (it.id == merged.id) merged else it } else before + merged
-                    val prices = quoteReader.readCachedPrices()
-                    val dividends = quoteReader.readCachedDividendsPerShare()
+                    val prices = marketQuoteCache.readCachedPrices()
+                    val dividends = marketQuoteCache.readCachedDividendsPerShare()
                     val next = updated.map { runtimeHolding(it, prices, dividends) }
                     withContext(Dispatchers.IO) { localImportStore.saveHoldings(next) }
                     // If a price refresh or another edit happened during IO, merge onto that
@@ -1809,12 +1700,12 @@ class DividendViewModel @JvmOverloads constructor(
         if (security.listingStatus == "inactive" || isIdentityQuarantined(security.identityStatus)) return
         val code = normalizedSecurityCode(security.code)
         val changed = synchronized(marketQuoteCacheLock) {
-            val cachedPrices = quoteReader.readCachedPrices()
-            val cachedDividends = quoteReader.readCachedDividendsPerShare()
-            val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes()
-            val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes()
-            val cachedYieldRates = quoteReader.readCachedYieldRates()
-            val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates()
+            val cachedPrices = marketQuoteCache.readCachedPrices()
+            val cachedDividends = marketQuoteCache.readCachedDividendsPerShare()
+            val cachedNoDividendCodes = marketQuoteCache.readCachedNoDividendCodes()
+            val cachedDividendStatusCodes = marketQuoteCache.readCachedDividendStatusCodes()
+            val cachedYieldRates = marketQuoteCache.readCachedYieldRates()
+            val cachedYfinanceYieldRates = marketQuoteCache.readCachedYfinanceYieldRates()
             val prices = cachedPrices.toMutableMap()
             val dividends = cachedDividends.toMutableMap()
             val noDividendCodes = cachedNoDividendCodes.toMutableSet()
@@ -1843,14 +1734,10 @@ class DividendViewModel @JvmOverloads constructor(
                 noDividendCodes != cachedNoDividendCodes || dividendStatusCodes != cachedDividendStatusCodes ||
                 yieldRates != cachedYieldRates || yfinanceYieldRates != cachedYfinanceYieldRates
             if (didChange) {
-                marketPreferences.edit()
-                    .putString("prices", JSONObject().apply { prices.forEach { (key, value) -> put(key, value) } }.toString())
-                    .putString("dividend_per_share", JSONObject().apply { dividends.forEach { (key, value) -> put(key, value) } }.toString())
-                    .putString("confirmed_no_dividend_codes", JSONArray().apply { noDividendCodes.sorted().forEach { put(it) } }.toString())
-                    .putString("known_dividend_status_codes", JSONArray().apply { dividendStatusCodes.sorted().forEach { put(it) } }.toString())
-                    .putString("market_yield_rates", JSONObject().apply { yieldRates.forEach { (key, value) -> put(key, value) } }.toString())
-                    .putString("yfinance_yield_rates", JSONObject().apply { yfinanceYieldRates.forEach { (key, value) -> put(key, value) } }.toString())
-                    .apply()
+                marketQuoteCache.stageDividendValues(
+                    marketQuoteCache.stagePrices(marketPreferences.edit(), prices),
+                    dividends, noDividendCodes, dividendStatusCodes, yieldRates, yfinanceYieldRates
+                ).apply()
                 applyPrices(prices, dividends, noDividendCodes, dividendStatusCodes, yieldRates, yfinanceYieldRates)
             }
             didChange
@@ -1877,8 +1764,8 @@ class DividendViewModel @JvmOverloads constructor(
             val missingHoldingPrice = _holdings.value.any {
                 it.category == Category.JAPAN && it.shares > 0 && normalizeJapaneseSecurityCode(it.code) == normalized &&
                     (!it.price.isFinite() || it.price <= 0.0)
-            } && quoteReader.readCachedPrices()[normalized] == null
-            val runChanged = marketPreferences.getString("applied_price_run_id", null) !=
+            } && marketQuoteCache.readCachedPrices()[normalized] == null
+            val runChanged = priceRefreshJournal.lastAppliedRun() !=
                 marketPreferences.getString("security_run_id_$normalized", null)
             val shouldRefresh = if (runChanged && !fetchFailed(attemptKey)) true else if (missingHoldingPrice) MarketFetchPolicy.shouldFetch(now,
                 marketPreferences.getLong(attemptKey, 0L), marketPreferences.getString(attemptDateKey, null), true)
@@ -1895,7 +1782,7 @@ class DividendViewModel @JvmOverloads constructor(
             }
         }
         if (!shouldFetch) return cached
-        val requestedRun = marketPreferences.getString("applied_price_run_id", null)
+        val requestedRun = priceRefreshJournal.lastAppliedRun()
         try {
             val fetched = runCatchingCancellable {
                 cloudflareSecuritySlots.withPermit {
@@ -1908,7 +1795,7 @@ class DividendViewModel @JvmOverloads constructor(
                 val missingPrice = security?.marketPrice?.let { it.isFinite() && it > 0.0 } != true &&
                     _holdings.value.any { it.category == Category.JAPAN && it.shares > 0 &&
                         normalizeJapaneseSecurityCode(it.code) == normalized && (!it.price.isFinite() || it.price <= 0.0) } &&
-                    quoteReader.readCachedPrices()[normalized] == null
+                    marketQuoteCache.readCachedPrices()[normalized] == null
                 recordFetchOutcome(attemptKey, missingPrice)
             }.getOrNull() ?: return cached
             val prior = cached
@@ -1956,7 +1843,7 @@ class DividendViewModel @JvmOverloads constructor(
             "cloudflare_security_quote_change_contract_version_$normalized",
             0
         ) < QUOTE_CHANGE_CONTRACT_VERSION
-        val runChanged = marketPreferences.getString("applied_price_run_id", null) !=
+        val runChanged = priceRefreshJournal.lastAppliedRun() !=
             marketPreferences.getString("security_run_id_$normalized", null)
         val security = if (runChanged || cached?.dataRetrieval?.companyInfo == null || needsIrbankDividendMigration || needsQuoteChangeMigration) {
             fetchCloudflareSecurityIfDue(normalized) ?: cached
@@ -2186,13 +2073,11 @@ class DividendViewModel @JvmOverloads constructor(
         }.also { foregroundPriceRefreshJob = it }
     }
 
-    internal fun nextForegroundPriceCheckAt(): Long = ForegroundPriceRefreshPolicy.nextCheckAt(
-        priceClock(),
-        marketPreferences.getLong("last_price_fetch_attempt_at", marketPreferences.getLong("last_price_fetch_at", 0L)),
-        marketPreferences.getString("last_price_fetch_attempt_jst_date", null)
-            ?: marketPreferences.getString("last_price_fetch_jst_date", null),
-        marketPreferences.getString("last_price_fetch_status", null)
-    )
+    internal fun nextForegroundPriceCheckAt(): Long {
+        val now = priceClock()
+        val attempt = priceRefreshJournal.lastAttempt()
+        return ForegroundPriceRefreshPolicy.nextCheckAt(now, attempt.at, attempt.jstDate, attempt.status)
+    }
 
     private suspend fun refreshMarketPricesIfDue(onStartup: Boolean = false, pricesOnly: Boolean = false) =
         marketCatalogRefreshGate.withLock {
@@ -2209,20 +2094,13 @@ class DividendViewModel @JvmOverloads constructor(
     private suspend fun refreshMarketPricesWhileLocked(onStartup: Boolean, pricesOnly: Boolean, foreground: Boolean = false) {
         val generation = dataGeneration.get()
         val now = priceClock()
-        val lastFetchAt = marketPreferences.getLong(
-            "last_price_fetch_attempt_at",
-            marketPreferences.getLong("last_price_fetch_at", 0L)
-        )
-        val lastFetchJstDate = marketPreferences.getString("last_price_fetch_attempt_jst_date", null)
-            ?: marketPreferences.getString("last_price_fetch_jst_date", null)
-        val priceFetchFailed = MarketFetchPolicy.isUnsuccessfulStatus(
-            marketPreferences.getString("last_price_fetch_status", null)
-        )
-        val priceRetryAfterAt = marketPreferences.getLong("last_price_fetch_retry_after_at", 0L)
+        val attempt = priceRefreshJournal.lastAttempt()
+        val lastFetchJstDate = attempt.jstDate
+        val priceFetchFailed = MarketFetchPolicy.isUnsuccessfulStatus(attempt.status)
+        val priceRetryAfterAt = priceRefreshJournal.retryAfterAt()
         val regularPriceRefreshDue = if (pricesOnly) MarketFetchPolicy.shouldFetchOnStartup(
-            now, lastFetchAt, lastFetchJstDate, marketPreferences.getString("last_price_fetch_status", null),
-            priceRetryAfterAt
-        ) else MarketFetchPolicy.shouldFetch(now, lastFetchAt, lastFetchJstDate, priceFetchFailed, priceRetryAfterAt)
+            now, attempt.at, lastFetchJstDate, attempt.status, priceRetryAfterAt
+        ) else MarketFetchPolicy.shouldFetch(now, attempt.at, lastFetchJstDate, priceFetchFailed, priceRetryAfterAt)
         if (foreground) {
             // Coalesce startup/resume/clock events while preserving the existing daily gate.
             if (lastFetchJstDate != null && lastFetchJstDate > PriceRefreshPolicy.japanDate(now)) return
@@ -2232,8 +2110,7 @@ class DividendViewModel @JvmOverloads constructor(
         val needsIrbankYieldRefresh = !foreground &&
             marketPreferences.getInt("irbank_yield_contract_version", 0) < IRBANK_YIELD_CONTRACT_VERSION
         val notificationPriceCodes = NotificationPriceTargets.japaneseCodes(_holdings.value, _watchlist.value).toSet()
-        val checkedRun = marketPreferences.getString("checked_price_run_id",
-            marketPreferences.getString("applied_price_run_id", null))
+        val checkedRun = priceRefreshJournal.lastCheckedRun()
         // A same-day publication can supersede the cached run inside the normal cooldown.
         val probe = if (onStartup && !regularPriceRefreshDue && !priceFetchFailed && notificationPriceCodes.isNotEmpty()) {
             runCatchingCancellable {
@@ -2273,13 +2150,7 @@ class DividendViewModel @JvmOverloads constructor(
             .distinct()
         val refreshFullCatalogForContract = needsIrbankYieldRefresh
         val shouldFetchDailyPriceSnapshot = shouldFetchPrices && notificationPriceCodes.isNotEmpty()
-        if (shouldFetchDailyPriceSnapshot) {
-            marketPreferences.edit()
-                .putLong("last_price_fetch_attempt_at", now)
-                .putString("last_price_fetch_attempt_jst_date", PriceRefreshPolicy.japanDate(now))
-                .putString("last_price_fetch_status", "running")
-                .apply()
-        }
+        if (shouldFetchDailyPriceSnapshot) priceRefreshJournal.markRunning(now)
         val targetedPriceSnapshot = if (shouldFetchDailyPriceSnapshot) {
             runCatchingCancellable {
                 val snapshot = if (probe != null && notificationPriceCodes.size == 1) probe
@@ -2345,11 +2216,11 @@ class DividendViewModel @JvmOverloads constructor(
             heldQuotes[code]?.let { it.annualDividendPerShare != null || it.isNoDividendConfirmed } == true
         }
         if (heldQuotes.isNotEmpty()) {
-            val cachedDividendsPerShare = quoteReader.readCachedDividendsPerShare().toMutableMap()
-            val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes().toMutableSet()
-            val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes().toMutableSet()
-            val cachedYieldRates = quoteReader.readCachedYieldRates().toMutableMap()
-            val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates().toMutableMap()
+            val cachedDividendsPerShare = marketQuoteCache.readCachedDividendsPerShare().toMutableMap()
+            val cachedNoDividendCodes = marketQuoteCache.readCachedNoDividendCodes().toMutableSet()
+            val cachedDividendStatusCodes = marketQuoteCache.readCachedDividendStatusCodes().toMutableSet()
+            val cachedYieldRates = marketQuoteCache.readCachedYieldRates().toMutableMap()
+            val cachedYfinanceYieldRates = marketQuoteCache.readCachedYfinanceYieldRates().toMutableMap()
             heldQuotes.forEach { (code, quote) ->
                 cachedDividendsPerShare.updateAnnualDividend(code, quote.annualDividendPerShare,
                     quote.isNoDividendConfirmed, quote.hasDividendStatus)
@@ -2367,24 +2238,11 @@ class DividendViewModel @JvmOverloads constructor(
                     else cachedYieldRates.remove(code)
                 }
             }
-            marketPreferences.edit()
-                .putString("dividend_per_share", JSONObject().apply {
-                    cachedDividendsPerShare.forEach { (code, dps) -> put(code, dps) }
-                }.toString())
-                .putString("confirmed_no_dividend_codes", JSONArray().apply {
-                    cachedNoDividendCodes.sorted().forEach { put(it) }
-                }.toString())
-                .putString("known_dividend_status_codes", JSONArray().apply {
-                    cachedDividendStatusCodes.sorted().forEach { put(it) }
-                }.toString())
-                .putString("market_yield_rates", JSONObject().apply {
-                    cachedYieldRates.forEach { (code, rate) -> put(code, rate) }
-                }.toString())
-                .putString("yfinance_yield_rates", JSONObject().apply {
-                    cachedYfinanceYieldRates.forEach { (code, rate) -> put(code, rate) }
-                }.toString())
-                .apply()
-            applyPrices(quoteReader.readCachedPrices(), cachedDividendsPerShare, cachedNoDividendCodes,
+            marketQuoteCache.stageDividendValues(
+                marketPreferences.edit(), cachedDividendsPerShare, cachedNoDividendCodes,
+                cachedDividendStatusCodes, cachedYieldRates, cachedYfinanceYieldRates
+            ).apply()
+            applyPrices(marketQuoteCache.readCachedPrices(), cachedDividendsPerShare, cachedNoDividendCodes,
                 cachedDividendStatusCodes, cachedYieldRates, cachedYfinanceYieldRates)
             saveRequests.trySend(Unit)
         }
@@ -2406,7 +2264,7 @@ class DividendViewModel @JvmOverloads constructor(
                 ).takeIf { it > 0L }
             }
             if (generation != dataGeneration.get()) {
-                marketPreferences.edit().putString("last_price_fetch_status", "superseded").apply()
+                priceRefreshJournal.markSuperseded()
                 return
             }
             val targetedNotificationSnapshot = notificationSnapshot.copy(
@@ -2424,7 +2282,7 @@ class DividendViewModel @JvmOverloads constructor(
         priceSnapshotResult
             .onSuccess { snapshot ->
                 if (generation != dataGeneration.get()) {
-                    marketPreferences.edit().putString("last_price_fetch_status", "superseded").apply()
+                    priceRefreshJournal.markSuperseded()
                     return@onSuccess
                 }
                 if (!snapshot.isComplete) {
@@ -2437,11 +2295,11 @@ class DividendViewModel @JvmOverloads constructor(
                 val fetchedQuotes = snapshot.quotes
                 val fetchedPrices = fetchedQuotes.filterValues { snapshot.marketDataDate != null && it.quoteDate == snapshot.marketDataDate }
                     .mapValues { (_, quote) -> quote.price }
-                val cachedDividendsPerShare = quoteReader.readCachedDividendsPerShare().toMutableMap()
-                val cachedNoDividendCodes = quoteReader.readCachedNoDividendCodes().toMutableSet()
-                val cachedDividendStatusCodes = quoteReader.readCachedDividendStatusCodes().toMutableSet()
-                val cachedYieldRates = quoteReader.readCachedYieldRates().toMutableMap()
-                val cachedYfinanceYieldRates = quoteReader.readCachedYfinanceYieldRates().toMutableMap()
+                val cachedDividendsPerShare = marketQuoteCache.readCachedDividendsPerShare().toMutableMap()
+                val cachedNoDividendCodes = marketQuoteCache.readCachedNoDividendCodes().toMutableSet()
+                val cachedDividendStatusCodes = marketQuoteCache.readCachedDividendStatusCodes().toMutableSet()
+                val cachedYieldRates = marketQuoteCache.readCachedYieldRates().toMutableMap()
+                val cachedYfinanceYieldRates = marketQuoteCache.readCachedYfinanceYieldRates().toMutableMap()
                 fetchedQuotes.forEach { (code, catalogQuote) ->
                     // The per-security current record may be newer than the catalog.
                     val currentQuote = heldQuotes[code]
@@ -2484,58 +2342,24 @@ class DividendViewModel @JvmOverloads constructor(
                     )
                     if (observation == null) quoteCache.remove(code) else quoteCache[code] = observation
                 }
-                val encodedQuoteCache = JSONObject().apply {
-                    quoteCache.forEach { (code, quote) ->
-                        put(code, JSONObject().put("date", quote.date.toString()).put("close", quote.close)
-                            .put("previous_close", quote.previousClose ?: JSONObject.NULL)
-                            .put("currency", if (quote.previousClose != null) "JPY" else JSONObject.NULL))
-                    }
-                }
-                val mergedPrices = quoteReader.readCachedPrices() + fetchedPrices
-                val json = JSONObject().apply { mergedPrices.forEach { (code, price) -> put(code, price) } }
-                val dividendJson = JSONObject().apply { cachedDividendsPerShare.forEach { (code, dps) -> put(code, dps) } }
-                val noDividendJson = JSONArray().apply { cachedNoDividendCodes.sorted().forEach { put(it) } }
-                val dividendStatusJson = JSONArray().apply { cachedDividendStatusCodes.sorted().forEach { put(it) } }
+                val mergedPrices = marketQuoteCache.readCachedPrices() + fetchedPrices
                 foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(), notificationRetryAfterSeconds)
-                val retryAfterAt = notificationRetryAfterSeconds
-                    ?.coerceIn(1L, MAX_PRICE_RETRY_AFTER_SECONDS)
-                    ?.let { seconds -> priceClock() + seconds * 1_000L } ?: 0L
+                val retryAfterAt = MarketPriceRefreshJournal.retryDeadline(notificationRetryAfterSeconds, priceClock)
                 val completedAt = priceClock()
-                marketPreferences.edit()
-                    .putString("prices", json.toString())
-                    .putString("published_jp_quotes_v1", encodedQuoteCache.toString())
-                    .putString("dividend_per_share", dividendJson.toString())
-                    .putString("confirmed_no_dividend_codes", noDividendJson.toString())
-                    .putString("known_dividend_status_codes", dividendStatusJson.toString())
-                    .putString("market_yield_rates", JSONObject().apply {
-                        cachedYieldRates.forEach { (code, rate) -> put(code, rate) }
-                    }.toString())
-                    .putString("yfinance_yield_rates", JSONObject().apply {
-                        cachedYfinanceYieldRates.forEach { (code, rate) -> put(code, rate) }
-                    }.toString())
-                    .apply {
-                        if (notificationFetchError == null && snapshot.isComplete && snapshot.generation != null &&
-                            snapshot.generation == targetedPriceSnapshot?.getOrNull()?.generation) {
-                            putString("checked_price_run_id", snapshot.generation)
-                            if (notificationPriceCodes.all { it in fetchedPrices }) {
-                                putString("applied_price_run_id", snapshot.generation)
-                            }
-                        }
-                    }
-                    .putLong("last_price_fetch_at", completedAt)
-                    .putLong("last_price_fetch_attempt_at", completedAt)
-                    .putString("last_price_fetch_jst_date", PriceRefreshPolicy.japanDate(completedAt))
-                    .putString("last_price_fetch_attempt_jst_date", PriceRefreshPolicy.japanDate(completedAt))
-                    .putString("last_price_fetch_status", if (notificationFetchError == null) "ok" else "failed")
-                    .putLong("last_price_fetch_retry_after_at", retryAfterAt)
-                    .apply()
-                if (notificationFetchError == null) {
-                    marketPreferences.edit().remove("last_price_fetch_error").remove("last_price_fetch_retry_after_at").apply()
-                } else {
-                    marketPreferences.edit()
-                        .putString("last_price_fetch_error", notificationFetchError!!::class.java.simpleName)
-                        .apply()
+                val priceEdit = marketQuoteCache.stagePrices(marketPreferences.edit(), mergedPrices)
+                marketQuoteCache.stagePublishedJapaneseQuotes(priceEdit, quoteCache)
+                val cacheEdit = marketQuoteCache.stageDividendValues(
+                    priceEdit, cachedDividendsPerShare, cachedNoDividendCodes,
+                    cachedDividendStatusCodes, cachedYieldRates, cachedYfinanceYieldRates
+                )
+                val checkedGeneration = snapshot.generation?.takeIf {
+                    notificationFetchError == null && snapshot.isComplete &&
+                        it == targetedPriceSnapshot?.getOrNull()?.generation
                 }
+                priceRefreshJournal.recordResponse(
+                    cacheEdit, completedAt, retryAfterAt, notificationFetchError, checkedGeneration,
+                    appliedAllTargets = checkedGeneration != null && notificationPriceCodes.all { it in fetchedPrices }
+                )
                 if (refreshFullCatalogForContract) {
                     marketPreferences.edit().putInt("irbank_yield_contract_version", IRBANK_YIELD_CONTRACT_VERSION).apply()
                 }
@@ -2552,17 +2376,9 @@ class DividendViewModel @JvmOverloads constructor(
                     (error as? com.kurogane.dividend.data.MarketHttpException)?.retryAfterSeconds ?: 0L
                 ).takeIf { it > 0L }
                 foregroundPriceRefreshPolicy.recordRetryAfter(elapsedClock(), notificationRetryAfterSeconds)
-                val retryAfterAt = notificationRetryAfterSeconds
-                    ?.coerceIn(1L, MAX_PRICE_RETRY_AFTER_SECONDS)
-                    ?.let { seconds -> priceClock() + seconds * 1_000L } ?: 0L
+                val retryAfterAt = MarketPriceRefreshJournal.retryDeadline(notificationRetryAfterSeconds, priceClock)
                 val completedAt = priceClock()
-                marketPreferences.edit()
-                    .putLong("last_price_fetch_attempt_at", completedAt)
-                    .putString("last_price_fetch_attempt_jst_date", PriceRefreshPolicy.japanDate(completedAt))
-                    .putString("last_price_fetch_status", "failed")
-                    .putString("last_price_fetch_error", error::class.java.simpleName)
-                    .putLong("last_price_fetch_retry_after_at", retryAfterAt)
-                    .apply()
+                priceRefreshJournal.recordFailure(completedAt, retryAfterAt, error)
                 android.util.Log.w("CloudflareMarket", "価格一覧の取得に失敗しました", error)
             }
     }
@@ -2584,8 +2400,8 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     private fun applyCachedPrices() = applyPrices(
-        quoteReader.readCachedPrices(), quoteReader.readCachedDividendsPerShare(), quoteReader.readCachedNoDividendCodes(),
-        quoteReader.readCachedDividendStatusCodes(), quoteReader.readCachedYieldRates(), quoteReader.readCachedYfinanceYieldRates()
+        marketQuoteCache.readCachedPrices(), marketQuoteCache.readCachedDividendsPerShare(), marketQuoteCache.readCachedNoDividendCodes(),
+        marketQuoteCache.readCachedDividendStatusCodes(), marketQuoteCache.readCachedYieldRates(), marketQuoteCache.readCachedYfinanceYieldRates()
     )
 
     private fun applyPrices(
@@ -2648,9 +2464,7 @@ class DividendViewModel @JvmOverloads constructor(
         MonthlyDividend(12, 42000, "4.2万")
     )
 
-    fun togglePrivacy() {
-        _isPrivacyActive.update { !it }
-    }
+    fun togglePrivacy() = displaySettings.togglePrivacy()
 
     fun selectMonth(month: Int) {
         _selectedMonth.update { if (it == month) null else month }
@@ -2767,7 +2581,7 @@ class DividendViewModel @JvmOverloads constructor(
         applyCachedDividendMonths()
     }
 
-    private val holdingAllocator = HoldingAllocator({ _watchlist.value }, quoteReader::readCachedPrices)
+    private val holdingAllocator = HoldingAllocator({ _watchlist.value }, marketQuoteCache::readCachedPrices)
 
     private fun allocatedHolding(code: String, allocations: List<HoldingAllocation>, security: CloudflareSecurity?, holdings: List<Holding>, replaceExisting: Boolean = false): Holding? {
         if (!restoration.isCompleted || holdingsLoadFailed || isIdentityQuarantined(security?.identityStatus) ||
@@ -2777,31 +2591,15 @@ class DividendViewModel @JvmOverloads constructor(
 
     fun addHoldingAllocations(code: String, allocations: List<HoldingAllocation>): Boolean = addAllocations(code, allocations, null)
 
-    fun setThemeMode(mode: String) {
-        _themeMode.value = mode
-        displayPreferences.edit().putString("theme_mode", mode).apply()
-    }
+    fun setThemeMode(mode: String) = displaySettings.setThemeMode(mode)
 
-    fun setIsOledBlack(active: Boolean) {
-        _isOledBlack.value = active
-        displayPreferences.edit().putBoolean("oled_black", active).apply()
-    }
+    fun setIsOledBlack(active: Boolean) = displaySettings.setIsOledBlack(active)
 
-    fun setSelectedAccent(accent: String) {
-        _selectedAccent.value = accent
-        displayPreferences.edit().putString("selected_accent", accent).apply()
-    }
+    fun setSelectedAccent(accent: String) = displaySettings.setSelectedAccent(accent)
 
-    fun setTaxRateMode(mode: String) {
-        if (mode !in setOf("gross", "net")) return
-        _taxRateMode.value = mode
-        displayPreferences.edit().putString("tax_rate_mode", mode).apply()
-    }
+    fun setTaxRateMode(mode: String) = displaySettings.setTaxRateMode(mode)
 
-    fun setMaskAtStartup(mask: Boolean) {
-        _maskAtStartup.value = mask
-        displayPreferences.edit().putBoolean("mask_at_startup", mask).apply()
-    }
+    fun setMaskAtStartup(mask: Boolean) = displaySettings.setMaskAtStartup(mask)
 
     fun setNotificationEnabled(kind: NotificationKind, enabled: Boolean) {
         viewModelScope.launch {
@@ -2846,9 +2644,9 @@ class DividendViewModel @JvmOverloads constructor(
                 localImportStore.saveWatchlist(emptyList())
                 check(marketPreferences.edit().clear().commit()) { "価格キャッシュを初期化できませんでした" }
                 dividendEventStore.clearHistoryCache()
-                check(displayPreferences.edit().clear().putBoolean("popular_r2_holdings_seeded_v1", true).commit()) { "設定を初期化できませんでした" }
+                check(displaySettings.clearPersistedSettingsForReset()) { "設定を初期化できませんでした" }
             }
-            _watchlistSortSelection.value = null
+            displaySettings.resetWatchlistSort()
             _holdings.value = emptyList()
             _watchlist.value = emptyList()
             securityCategoryMutex.withLock {
@@ -2870,23 +2668,7 @@ class DividendViewModel @JvmOverloads constructor(
             hasRestoredLocalHoldings = true
             holdingsLoadFailed = false
             watchlistLoadFailed = false
-            _themeMode.value = "system"
-            _selectedAccent.value = "emerald"
-            _isOledBlack.value = false
-            _isPrivacyActive.value = false
-            _maskAtStartup.value = false
-            _calculationBasis.value = "eval"
-            _roadmapTargetYield.value = 4.0
-            _growthSimulatorMonthlyContribution.value = 30_000L
-            _growthSimulatorDividendYield.value = 4.0
-            _compositionThreshold.value = 5
-            _compositionOtherEnabled.value = true
-            _compositionChartMode.value = "dividend"
-            _roadmapShareTab.value = 0
-            _roadmapShareMasked.value = false
-            _taxRateMode.value = "gross"
-            _usTaxDeduction.value = true
-            _biometricEnabled.value = false
+            displaySettings.restoreDisplayDefaults()
             _financialData.value = emptyMap()
             _publishedJapaneseQuotes.value = emptyMap()
             _exchangeRate.value = null
@@ -2906,7 +2688,7 @@ class DividendViewModel @JvmOverloads constructor(
                 _yieldExcludedCodes.value = runCatching { localImportStore.loadYieldExcludedCodes() }.getOrDefault(emptySet())
                 _dividendHistoryOverrides.value = runCatching { localImportStore.loadDividendHistoryOverrides() }.getOrDefault(emptyMap())
                 _cloudflareSecurityData.value = loadCachedCloudflareSecurityData()
-                _publishedJapaneseQuotes.value = quoteReader.readPublishedJapaneseQuotes()
+                _publishedJapaneseQuotes.value = marketQuoteCache.readPublishedJapaneseQuotes()
                 runCatching { localImportStore.loadHoldings() } to runCatching { localImportStore.loadWatchlist() }
             }
             heldResult.onSuccess { restored ->
@@ -3000,14 +2782,11 @@ class DividendViewModel @JvmOverloads constructor(
     }
 
     private companion object {
-        const val MAX_PRICE_RETRY_AFTER_SECONDS = 7L * 24L * 60L * 60L
         const val IRBANK_DIVIDEND_CACHE_VERSION = 3
         const val QUOTE_CHANGE_CONTRACT_VERSION = 1
         const val FINANCIAL_PAYLOAD_VERSION = 9
         const val FINANCIAL_REVISION_CACHE_MILLIS = 60_000L
         const val STOCK_ANALYSIS_PAYLOAD_VERSION = 3
-        val WATCHLIST_SORT_CRITERIA = setOf("ach", "yield", "price", "code")
-        val WATCHLIST_SORT_DIRECTIONS = setOf("asc", "desc")
         val SAMPLE_HOLDING_IDS = setOf("h-7203", "h-2914", "h-8306", "h-8316", "h-8058", "h-9432", "h-9433", "h-8766", "h-8031", "h-4502", "h-apple", "h-emaxis")
     }
 }

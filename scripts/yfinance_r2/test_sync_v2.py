@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pandas as pd
 
@@ -1066,6 +1066,24 @@ class EventPartitionPersistenceTests(TestCase):
         self.assertEqual(len(client.keys), 3)
         self.assertTrue(all("/archive/" not in key for key in client.keys))
         self.assertEqual(client.list_count, 0)
+
+    def test_full_event_lookup_marks_hot_and_archive_prefixes_for_cache(self):
+        hot = sync.object_key("securities", "7203.T", "dividends") + "/"
+        archive = sync.object_key("archive", "events", "7203.T", "dividends") + "/"
+        client = Mock()
+        client.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+        with sync.r2_document_cache_scope():
+            self.assertEqual(
+                sync.load_all_year_records(client, "bucket", "7203.T", "dividends", include_archive=True), [],
+            )
+            self.assertFalse(sync.delete_object_if_present(client, "bucket", hot + "2026.json"))
+            self.assertFalse(sync.delete_object_if_present(client, "bucket", archive + "2015.json"))
+        self.assertEqual(
+            client.get_paginator.return_value.paginate.call_args_list,
+            [call(Bucket="bucket", Prefix=hot), call(Bucket="bucket", Prefix=archive)],
+        )
+        client.get_object.assert_not_called()
+        client.delete_object.assert_not_called()
 
     def test_unchanged_profile_keeps_timestamp_to_avoid_rewriting_r2(self):
         previous = {"display_name": "会社", "field_status": {"display_name": "available"}, "updated_at": "old"}
@@ -2553,6 +2571,35 @@ class DailySyncRecoveryTests(TestCase):
             self.assertEqual(report["previous_market_data_date"], previous["market_data_date"])
             self.assertEqual(report["requested_session_date"], self.DAY.isoformat())
             self.assertEqual([row["code"] for row in report["top_level_failures"]], ["1019", self.FAILED_CODE])
+
+    def test_generation_and_advice_are_prepared_before_the_manifest_and_mirrors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, _, _ = self.prepare(Path(temporary), lambda *_: None)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            manifest_key = sync.object_key("manifest.json")
+            active = store.documents[manifest_key]["active_generation"]
+            generation_key = sync.object_key("catalog", "generations", active + ".json")
+            mirror_key = sync.object_key("catalog", "current.json")
+            self.assertEqual(store.documents[generation_key], store.documents[mirror_key])
+            self.assertEqual(len(calls), 20)
+            publication_keys = {
+                sync.object_key("universe", "current.json"),
+                generation_key,
+                sync.object_key("derived", "income_advice", "current.json"),
+                manifest_key,
+                sync.object_key("publications", "current.json"),
+                mirror_key,
+                sync.object_key("schedules", "current.json"),
+            }
+            self.assertEqual([key for key in store.writes if key in publication_keys], [
+                sync.object_key("universe", "current.json"),
+                generation_key,
+                sync.object_key("derived", "income_advice", "current.json"),
+                manifest_key,
+                sync.object_key("publications", "current.json"),
+                mirror_key,
+                sync.object_key("schedules", "current.json"),
+            ])
 
     def test_manifest_write_failure_keeps_committed_catalog_readable(self):
         with tempfile.TemporaryDirectory() as temporary:

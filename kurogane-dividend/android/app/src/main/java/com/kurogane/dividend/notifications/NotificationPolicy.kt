@@ -1,5 +1,6 @@
 package com.kurogane.dividend.notifications
 
+import com.kurogane.dividend.time.JapanMarketDate
 import com.kurogane.dividend.data.normalizeJapaneseSecurityCode
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
@@ -86,7 +87,7 @@ data class PendingDividendRightsEvent(
 
 /** Notification decisions use fetched quotes, never the watchlist's cached currentYield. */
 object NotificationPolicy {
-    val japanZone: ZoneId = ZoneId.of("Asia/Tokyo")
+    val japanZone: ZoneId = JapanMarketDate.zone
     val morning: LocalTime = LocalTime.of(8, 30)
     val evening: LocalTime = LocalTime.of(17, 30)
 

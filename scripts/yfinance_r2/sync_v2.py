@@ -7,7 +7,6 @@ import hashlib
 import gzip
 import json
 import math
-from numbers import Real
 import os
 import re
 import sys
@@ -15,7 +14,6 @@ import threading
 import time
 import traceback
 from collections import Counter
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -35,6 +33,43 @@ from exchange_session_calendar import calendar_for_dates, latest_completed_xtks_
 from irbank_universe import IRBANK_UNIVERSE_R2_KEY, validate_snapshot
 from monthly_price_calendar import last_xtks_session_in_december, last_xtks_session_of_month, normalize_december_price_point as normalize_monthly_price_point
 
+
+from sync_v2_corporate_actions import (
+    collect_corporate_actions,
+    persist_corporate_actions,
+    canonical_event_date,
+    normalize_event_rows,
+    preserve_legacy_event_gaps,
+    action_partitions_need_persist,
+    action_events_changed,
+    action_event_fingerprint,
+    pending_action_repair_period,
+    replace_dated_history,
+    has_duplicate_event_dates,
+    merge_legacy_event_overlap,
+    legacy_event_conflicts,
+    legacy_conflict_fingerprint,
+    confirmed_legacy_resolution,
+    has_new_split,
+)
+from sync_v2_publication import build_catalog, validate_publication_quotes
+from sync_v2_r2 import (
+    ActivityTimeline,
+    r2_object_category,
+    R2Metrics,
+    _MeasuredBody,
+    _MeasuredPaginator,
+    MeasuredR2Client,
+    r2_document_cache_scope,
+    read_object,
+    cache_object,
+    delete_object_if_present,
+    read_json,
+    put_json_if_changed,
+    list_object_keys,
+    remember_listed_prefix,
+)
+from sync_v2_values import date_value, finite_number, years_before
 
 UTC = timezone.utc
 JST = ZoneInfo("Asia/Tokyo")
@@ -58,7 +93,6 @@ OFFICIAL_NEXT_FY_DPS = {"8214": (120.0, 90.0), "8058": (126.0, 125.0)}
 _YF_CALL_LOCK = threading.Lock()
 _YF_CALLS: dict[str, int] = {}
 _ACTION_HISTORY_REPAIR_TRIGGERS: Counter[str] = Counter()
-_R2_DOCUMENT_CACHE = threading.local()
 _ATTRIBUTE_ERROR_TRACEBACK_LOCK = threading.Lock()
 _ATTRIBUTE_ERROR_TRACEBACK_KEYS: set[tuple[str, str, str, int, str]] = set()
 _ATTRIBUTE_ERROR_TRACEBACK_LIMIT = 8
@@ -87,212 +121,6 @@ def log_attribute_error_traceback(exc: Exception) -> None:
             file=sys.stderr,
             flush=True,
         )
-
-
-class ActivityTimeline:
-    """Measure wall-clock intervals with Yahoo and R2 requests active, including overlap."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.intervals: list[tuple[str, float, float]] = []
-
-    def record(self, category: str, started: float, ended: float) -> None:
-        if ended <= started:
-            return
-        with self.lock:
-            self.intervals.append((category, started, ended))
-
-    def snapshot(self, window_start: float, window_end: float) -> dict[str, float]:
-        if window_end < window_start:
-            raise ValueError("activity window end precedes start")
-        with self.lock:
-            intervals = tuple(self.intervals)
-        boundaries: dict[float, dict[str, int]] = {}
-        for category, started, ended in intervals:
-            left = max(window_start, started)
-            right = min(window_end, ended)
-            if right <= left:
-                continue
-            boundaries.setdefault(left, {}).setdefault(category, 0)
-            boundaries[left][category] += 1
-            boundaries.setdefault(right, {}).setdefault(category, 0)
-            boundaries[right][category] -= 1
-
-        active: Counter[str] = Counter()
-        totals = Counter()
-        points = sorted(set(boundaries) | {window_start, window_end})
-        for index, point in enumerate(points[:-1]):
-            for category, delta in boundaries.get(point, {}).items():
-                active[category] += delta
-                if active[category] <= 0:
-                    active.pop(category, None)
-            duration = points[index + 1] - point
-            yahoo_active = active.get("yfinance", 0) > 0
-            r2_active = active.get("r2", 0) > 0
-            if yahoo_active:
-                totals["yfinance_active_wall_seconds"] += duration
-            if r2_active:
-                totals["r2_active_wall_seconds"] += duration
-            if yahoo_active and r2_active:
-                totals["overlap_wall_seconds"] += duration
-            elif yahoo_active:
-                totals["yfinance_only_wall_seconds"] += duration
-            elif r2_active:
-                totals["r2_only_wall_seconds"] += duration
-            else:
-                totals["other_wall_seconds"] += duration
-
-        return {
-            "window_wall_seconds": round(window_end - window_start, 3),
-            **{key: round(totals[key], 3) for key in (
-                "yfinance_active_wall_seconds", "r2_active_wall_seconds",
-                "overlap_wall_seconds", "yfinance_only_wall_seconds",
-                "r2_only_wall_seconds", "other_wall_seconds",
-            )},
-        }
-
-
-def r2_object_category(key: str) -> str:
-    """Group object paths without retaining or publishing individual symbols."""
-    parts = key.strip("/").split("/")
-    if parts[:3] == ["market", "yfinance", "securities"]:
-        return "legacy/securities"
-    if "securities" in parts:
-        index = parts.index("securities")
-        tail = parts[index + 2:]
-        if not tail:
-            return "securities/other"
-        if tail[0] in {"profile.json", "current.json", "sync.json"}:
-            return "securities/" + tail[0]
-        return "securities/" + "/".join(tail[:2] if tail[0] == "prices" else tail[:1])
-    if "archive" in parts:
-        index = parts.index("archive")
-        return "archive/" + (parts[index + 1] if len(parts) > index + 1 else "other")
-    if len(parts) >= 4 and parts[:3] == ["market", "yfinance", "v2"]:
-        return parts[3]
-    return "other"
-
-
-class R2Metrics:
-    """Thread-safe timings for R2 operations performed by the sync run."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.calls: dict[str, int] = {}
-        self.seconds: dict[str, float] = {}
-        self.activity = ActivityTimeline()
-        self.categories: dict[str, Counter[str]] = {}
-        self.read_versions: set[tuple[str, str]] = set()
-
-    def record_object(self, operation: str, bucket: str, key: str, success: bool) -> None:
-        if not key:
-            return
-        category = r2_object_category(key)
-        with self.lock:
-            counts = self.categories.setdefault(category, Counter())
-            counts[operation] += 1
-            identity = (bucket, key)
-            if operation == "get_object" and success:
-                if identity in self.read_versions:
-                    counts["repeat_get_without_observed_write"] += 1
-                self.read_versions.add(identity)
-            elif operation in {"put_object", "delete_object"} and success:
-                self.read_versions.discard(identity)
-
-    def record(self, operation: str, elapsed: float, *, started: float | None = None,
-               ended: float | None = None) -> None:
-        with self.lock:
-            self.calls[operation] = self.calls.get(operation, 0) + 1
-            self.seconds[operation] = self.seconds.get(operation, 0.0) + elapsed
-        if started is not None and ended is not None:
-            self.activity.record("r2", started, ended)
-
-    def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            return {
-                "calls": dict(sorted(self.calls.items())),
-                "by_object_type": {key: dict(sorted(value.items())) for key, value in sorted(self.categories.items())},
-                "seconds": {key: round(value, 3) for key, value in sorted(self.seconds.items())},
-            }
-
-
-class _MeasuredBody:
-    def __init__(self, body: Any, metrics: R2Metrics):
-        self.body = body
-        self.metrics = metrics
-
-    def read(self, *args: Any, **kwargs: Any) -> Any:
-        started = time.perf_counter()
-        try:
-            return self.body.read(*args, **kwargs)
-        finally:
-            ended = time.perf_counter()
-            self.metrics.record("get_body", ended - started, started=started, ended=ended)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.body, name)
-
-
-class _MeasuredPaginator:
-    def __init__(self, paginator: Any, metrics: R2Metrics):
-        self.paginator = paginator
-        self.metrics = metrics
-
-    def paginate(self, *args: Any, **kwargs: Any):
-        pages = iter(self.paginator.paginate(*args, **kwargs))
-        while True:
-            started = time.perf_counter()
-            try:
-                page = next(pages)
-            except StopIteration:
-                return
-            except Exception:
-                ended = time.perf_counter()
-                self.metrics.record("list_objects_v2", ended - started, started=started, ended=ended)
-                self.metrics.record_object("list_objects_v2", str(kwargs.get("Bucket", "")), str(kwargs.get("Prefix", "")), False)
-                raise
-            ended = time.perf_counter()
-            self.metrics.record("list_objects_v2", ended - started, started=started, ended=ended)
-            self.metrics.record_object("list_objects_v2", str(kwargs.get("Bucket", "")), str(kwargs.get("Prefix", "")), True)
-            yield page
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.paginator, name)
-
-
-class MeasuredR2Client:
-    """Transparent boto client proxy that records request and body-read time."""
-
-    _MEASURED_METHODS = {"get_object", "put_object", "delete_object", "head_object"}
-
-    def __init__(self, client: Any, metrics: R2Metrics):
-        self.client = client
-        self.metrics = metrics
-
-    def __getattr__(self, name: str) -> Any:
-        if name == "get_paginator":
-            return lambda operation: _MeasuredPaginator(self.client.get_paginator(operation), self.metrics)
-        if name not in self._MEASURED_METHODS:
-            return getattr(self.client, name)
-
-        method = getattr(self.client, name)
-
-        def measured(*args: Any, **kwargs: Any) -> Any:
-            started = time.perf_counter()
-            success = False
-            try:
-                response = method(*args, **kwargs)
-                success = True
-            finally:
-                ended = time.perf_counter()
-                self.metrics.record(name, ended - started, started=started, ended=ended)
-                self.metrics.record_object(name, str(kwargs.get("Bucket", "")), str(kwargs.get("Key", "")), success)
-            if name == "get_object" and isinstance(response, dict) and response.get("Body") is not None:
-                response = dict(response)
-                response["Body"] = _MeasuredBody(response["Body"], self.metrics)
-            return response
-
-        return measured
 
 
 class GlobalHttpRateLimiter:
@@ -538,80 +366,6 @@ def object_key(*parts: str) -> str:
     return "/".join((ROOT, *parts))
 
 
-@contextmanager
-def r2_document_cache_scope():
-    """Reuse a security's R2 documents during one worker task, then release them."""
-    previous = getattr(_R2_DOCUMENT_CACHE, "documents", None)
-    previous_listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
-    _R2_DOCUMENT_CACHE.documents = {}
-    _R2_DOCUMENT_CACHE.listed_prefixes = set()
-    try:
-        yield
-    finally:
-        _R2_DOCUMENT_CACHE.documents = previous
-        _R2_DOCUMENT_CACHE.listed_prefixes = previous_listed_prefixes
-
-
-def read_object(client: Any, bucket: str, key: str) -> bytes | None:
-    cache = getattr(_R2_DOCUMENT_CACHE, "documents", None)
-    cache_key = (bucket, key)
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
-    raw = collector.read_object(client, bucket, key)
-    if cache is not None:
-        cache[cache_key] = raw
-    return raw
-
-
-def cache_object(client: Any, bucket: str, key: str, raw: bytes | None) -> None:
-    cache = getattr(_R2_DOCUMENT_CACHE, "documents", None)
-    if cache is not None:
-        cache[(bucket, key)] = raw
-
-
-def delete_object_if_present(client: Any, bucket: str, key: str) -> bool:
-    cache = getattr(_R2_DOCUMENT_CACHE, "documents", None)
-    cache_key = (bucket, key)
-    if cache is not None and cache_key not in cache:
-        if any(
-            listed_bucket == bucket and key.startswith(prefix)
-            for listed_bucket, prefix in getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", set())
-        ):
-            return False
-    raw = read_object(client, bucket, key)
-    if raw is None:
-        return False
-    client.delete_object(Bucket=bucket, Key=key)
-    if cache is not None:
-        cache[cache_key] = None
-    return True
-
-
-def read_json(client: Any, bucket: str, key: str) -> dict[str, Any] | None:
-    raw = read_object(client, bucket, key)
-    if raw is None:
-        return None
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise ValueError(f"Expected a JSON object at {key}")
-    return value
-
-
-def put_json_if_changed(client: Any, bucket: str, key: str, value: dict[str, Any]) -> bool:
-    previous = read_object(client, bucket, key)
-    changed = collector.put_json_if_changed(client, bucket, key, value, previous)
-    if changed:
-        cache_object(client, bucket, key, collector.json_payload(value))
-    return changed
-
-
-def finite_number(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        return None
-    result = float(value)
-    return result if math.isfinite(result) else None
-
-
 def calculate_daily_valuation(
     close: Any, trailing_eps: Any, book_value: Any,
     reported_per: Any = None, reported_pbr: Any = None,
@@ -702,57 +456,6 @@ def next_fiscal_year_forecast_dps(code: str, reported_value: Any, as_of: date) -
     return reported
 
 
-def date_value(value: Any) -> date | None:
-    if value is None:
-        return None
-    try:
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(float(value), UTC).date()
-        if hasattr(value, "date"):
-            return value.date()
-        text = str(value).strip()
-        for pattern in ("%Y/%m/%d", "%m/%d/%Y"):
-            try:
-                return datetime.strptime(text, pattern).date()
-            except ValueError:
-                pass
-        return date.fromisoformat(text[:10])
-    except (ValueError, TypeError, OSError, OverflowError):
-        return None
-
-
-def canonical_event_date(value: Any) -> str | None:
-    parsed = date_value(value)
-    return parsed.isoformat() if parsed is not None else None
-
-
-def normalize_event_rows(rows: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        copied = dict(row)
-        event_date = canonical_event_date(copied.get(key))
-        if event_date is not None:
-            copied[key] = event_date
-        normalized.append(copied)
-    return normalized
-
-
-def preserve_legacy_event_gaps(
-    rows: list[dict[str, Any]], legacy_rows: list[dict[str, Any]], key: str,
-) -> list[dict[str, Any]]:
-    """Keep legacy events that Yahoo omitted while replacing a refreshed history range."""
-    result = normalize_event_rows(rows, key)
-    seen = {canonical_event_date(row.get(key)) for row in result}
-    for legacy_row in normalize_event_rows(legacy_rows, key):
-        event_date = canonical_event_date(legacy_row.get(key))
-        if event_date is not None and event_date not in seen:
-            result.append(legacy_row)
-            seen.add(event_date)
-    return result
-
-
 def calendar_field_date(calendar: Any, keys: tuple[str, ...]) -> date | None:
     """Read a named date from dictionary or DataFrame yfinance calendar payloads."""
     value: Any = None
@@ -789,13 +492,6 @@ def calendar_ex_dividend_date(calendar: Any) -> date | None:
 def calendar_payment_start_date(calendar: Any) -> date | None:
     """Read Yahoo's announced next dividend payment date when provided."""
     return calendar_field_date(calendar, ("Dividend Date", "dividendDate"))
-
-
-def years_before(day: date, years: int) -> date:
-    try:
-        return day.replace(year=day.year - years)
-    except ValueError:
-        return day.replace(year=day.year - years, day=28)
 
 
 def calendar_year_dividend_metrics(
@@ -1048,9 +744,7 @@ def load_all_year_records(client: Any, bucket: Any, symbol: str, family: str,
     if include_archive:
         prefixes.append(object_key("archive", "events", safe, family) + "/")
     for prefix in prefixes:
-        listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
-        if listed_prefixes is not None:
-            listed_prefixes.add((bucket, prefix))
+        remember_listed_prefix(bucket, prefix)
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             for item in page.get("Contents", []):
                 document = read_json(client, bucket, item["Key"])
@@ -1109,21 +803,6 @@ def preserve_profile_timestamp_if_unchanged(
     if comparable_profile == comparable_previous:
         profile["updated_at"] = previous_updated_at
     return profile
-
-
-def action_partitions_need_persist(
-    fresh_dividends: list[dict[str, Any]] | None,
-    fresh_splits: list[dict[str, Any]] | None,
-    legacy_dividends: list[dict[str, Any]],
-    legacy_splits: list[dict[str, Any]],
-) -> bool:
-    # A no-change daily chart is only a verification signal. Keep existing
-    # historical partitions intact instead of rewriting every year each day.
-    return (
-        fresh_dividends is not None
-        or fresh_splits is not None
-        or bool(legacy_dividends or legacy_splits)
-    )
 
 
 def series_records(
@@ -1263,126 +942,6 @@ def fetch_action_event_candidate(ticker: Any, as_of: date, *, period: str = "1y"
     """Fetch chart action columns for change detection; repaired history remains authoritative."""
     _, frame = fetch_daily_history_with_actions(ticker, as_of, period=period)
     return action_candidate_from_history(frame, as_of)
-
-
-def action_events_changed(
-    candidate: list[dict[str, Any]], previous: list[dict[str, Any]], *,
-    value_field: str, coverage_start: date, coverage_end: date,
-) -> bool:
-    def signature(rows: list[dict[str, Any]]) -> set[tuple[str, float]]:
-        result = set()
-        for row in rows:
-            event_date = str(row.get("date") or "")[:10]
-            value = finite_number(row.get(value_field))
-            if coverage_start.isoformat() <= event_date <= coverage_end.isoformat() and value is not None and value > 0:
-                result.add((event_date, round(value, 12)))
-        return result
-
-    return signature(candidate) != signature(previous)
-
-
-def action_event_fingerprint(dividends: list[dict[str, Any]], splits: list[dict[str, Any]]) -> str:
-    canonical = {
-        "dividends": sorted(
-            (str(row.get("date") or "")[:10], round(finite_number(row.get("amount")) or 0.0, 12))
-            for row in dividends
-        ),
-        "splits": sorted(
-            (str(row.get("date") or "")[:10], round(finite_number(row.get("ratio")) or 0.0, 12))
-            for row in splits
-        ),
-    }
-    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def pending_action_repair_period(field_status: dict[str, Any], action_history: dict[str, Any]) -> str | None:
-    if field_status.get("dividend_history") != "failed" and field_status.get("split_history") != "failed":
-        return None
-    period = action_history.get("repair_attempt_period")
-    return period if period in {"1y", "max"} else None
-
-
-def replace_dated_history(
-    previous: list[dict[str, Any]], fresh: list[dict[str, Any]], key: str,
-    coverage_start: date, coverage_end: date,
-) -> list[dict[str, Any]]:
-    """Replace all stored actions in a successfully fetched range, including removed/corrected events."""
-    start_text = coverage_start.isoformat()
-    end_text = coverage_end.isoformat()
-    normalized_previous = normalize_event_rows(previous, key)
-    normalized_fresh = normalize_event_rows(fresh, key)
-    retained = [
-        row for row in normalized_previous
-        if str(row.get(key) or "")[:10] < start_text or str(row.get(key) or "")[:10] > end_text
-    ]
-    return collector.merge_dated(retained, normalized_fresh, key)
-
-
-def has_duplicate_event_dates(rows: list[dict[str, Any]], key: str = "date") -> bool:
-    """Detect repeated event dates that require rebuilding the partition from Yahoo."""
-    seen: set[str] = set()
-    for row in rows:
-        event_date = str(row.get(key) or "")[:10]
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event_date):
-            continue
-        if event_date in seen:
-            return True
-        seen.add(event_date)
-    return False
-
-
-
-def merge_legacy_event_overlap(
-    stored: list[dict[str, Any]], legacy: list[dict[str, Any]], value_field: str,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Preserve v2 precedence, retain legacy-only dates, flag conflicting values."""
-    by_date = {str(row.get("date") or "")[:10]: row for row in stored if row.get("date")}
-    legacy_only = []
-    conflict = False
-    for row in legacy:
-        day = str(row.get("date") or "")[:10]
-        previous = by_date.get(day)
-        if previous is None:
-            legacy_only.append(row)
-        elif (finite_number(previous.get(value_field)) is None
-              or finite_number(row.get(value_field)) is None
-              or finite_number(previous.get(value_field)) != finite_number(row.get(value_field))):
-            conflict = True
-    return stored + legacy_only, conflict
-
-
-
-def legacy_event_conflicts(stored: list[dict[str, Any]], legacy: list[dict[str, Any]],
-                           family: str, value_field: str) -> list[dict[str, Any]]:
-    by_date = {canonical_event_date(row.get("date")): row for row in stored if canonical_event_date(row.get("date"))}
-    result = []
-    for row in legacy:
-        day = canonical_event_date(row.get("date"))
-        previous = by_date.get(day)
-        if previous is None:
-            continue
-        current = finite_number(previous.get(value_field))
-        old = finite_number(row.get(value_field))
-        if current is None or old is None or current != old:
-            result.append({"family": family, "date": day, "v2": current, "legacy": old})
-    return sorted(result, key=lambda item: (item["family"], item["date"]))
-
-
-def legacy_conflict_fingerprint(conflicts: list[dict[str, Any]]) -> str | None:
-    if not conflicts:
-        return None
-    return hashlib.sha256(json.dumps(conflicts, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
-
-
-def confirmed_legacy_resolution(conflicts: list[dict[str, Any]],
-                                fresh_dividends: list[dict[str, Any]], fresh_splits: list[dict[str, Any]],
-                                start: date, end: date) -> bool:
-    fresh = {
-        "dividends": {canonical_event_date(row.get("date")): finite_number(row.get("amount")) for row in fresh_dividends},
-        "splits": {canonical_event_date(row.get("date")): finite_number(row.get("ratio")) for row in fresh_splits},
-    }
-    return all(start.isoformat() <= item["date"] <= end.isoformat()
-               and fresh[item["family"]].get(item["date"]) is not None for item in conflicts)
 
 
 def monthly_history_rows(ticker: Any, *, initial: bool, as_of: date,
@@ -1546,21 +1105,6 @@ def current_close_with_fallback(fetch_daily: Any, previous_price: dict[str, Any]
         }, "failed", f"{type(exc).__name__}: {exc}"
 
 
-def has_new_split(
-    fresh_splits: list[dict[str, Any]], prior_splits: list[dict[str, Any]],
-) -> bool:
-    """Detect a newly reported event or changed ratio, independent of prior fetch dates."""
-    previous = {
-        str(row.get("date") or "")[:10]: finite_number(row.get("ratio"))
-        for row in prior_splits if row.get("date")
-    }
-    return any(
-        (event_date := str(row.get("date") or "")[:10])
-        and (event_date not in previous or finite_number(row.get("ratio")) != previous[event_date])
-        for row in fresh_splits
-    )
-
-
 def year_end_price_refresh_required(
     *, previous_monthly: bool, refresh_monthly: bool, initialize_monthly: bool,
     retry_monthly: bool, new_split_detected: bool,
@@ -1671,22 +1215,6 @@ def read_monthly_points(client: Any, bucket: str, symbol: str, year: int) -> lis
         if document:
             points.extend(row for row in document.get("points", []) if isinstance(row, dict))
     return points
-
-
-def list_object_keys(client: Any, bucket: str, prefixes: tuple[str, ...]) -> set[str]:
-    keys: set[str] = set()
-    paginator = client.get_paginator("list_objects_v2")
-    for prefix in prefixes:
-        listed_prefixes = getattr(_R2_DOCUMENT_CACHE, "listed_prefixes", None)
-        if listed_prefixes is not None:
-            listed_prefixes.add((bucket, prefix))
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            keys.update(
-                str(item["Key"])
-                for item in page.get("Contents", [])
-                if isinstance(item, dict) and item.get("Key")
-            )
-    return keys
 
 
 def normalize_december_price_point(point: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -2805,266 +2333,26 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
         price_date = date_value(latest.get("date"))
         price_status = "failed"
 
-    old_actions = old.get("actions") if isinstance(old.get("actions"), dict) else {}
-    legacy_dividends = normalize_event_rows(
-        [row for row in old_actions.get("dividends", []) if isinstance(row, dict)], "date",
+    actions = collect_corporate_actions(
+        client, bucket, symbol, ticker, as_of,
+        old=old, prior_sync=prior_sync, prior_current=prior_current,
+        prior_field_status=prior_field_status, prior_action_history=prior_action_history,
+        prior_repair_period=prior_repair_period, forced_repair_expected=forced_repair_expected,
+        skip_action_retry=skip_action_retry, refresh_full_history=refresh_full_history,
+        market_history_frame=market_history_frame, market_history_error=market_history_error,
+        load_all_year_records=load_all_year_records, load_recent_year_records=load_recent_year_records,
+        fetch_repaired_action_history=fetch_repaired_action_history,
+        fetch_daily_history_with_actions=fetch_daily_history_with_actions,
+        action_candidate_from_history=action_candidate_from_history,
+        count_action_history_repair_trigger=count_action_history_repair_trigger, iso_now=iso_now,
+        yfinance_version=yf.__version__,
     )
-    legacy_splits = normalize_event_rows(
-        [row for row in old_actions.get("stock_splits", []) if isinstance(row, dict)], "date",
-    )
-    full_action_history_required = (
-        forced_repair_expected
-        or bool(legacy_dividends or legacy_splits)
-        or not prior_action_history.get("candidate_fingerprint")
-        or not isinstance(
-            (prior_current.get("dividend") or {}).get("calendar_year_metrics"), dict,
-        )
-    )
-    if full_action_history_required:
-        prior_dividends = load_all_year_records(client, bucket, symbol, "dividends", include_archive=True)
-        prior_splits = load_all_year_records(client, bucket, symbol, "splits", include_archive=True)
-    else:
-        prior_dividends = load_recent_year_records(client, bucket, symbol, "dividends", as_of)
-        prior_splits = load_recent_year_records(client, bucket, symbol, "splits", as_of)
-    prior_legacy_resolution = prior_action_history.get("legacy_event_resolution")
-    prior_legacy_resolution = prior_legacy_resolution if isinstance(prior_legacy_resolution, dict) else {}
-    legacy_conflicts = (legacy_event_conflicts(prior_dividends, legacy_dividends, "dividends", "amount")
-                        + legacy_event_conflicts(prior_splits, legacy_splits, "splits", "ratio"))
-    legacy_conflicts.sort(key=lambda item: (item["family"], item["date"]))
-    conflict_fingerprint = legacy_conflict_fingerprint(legacy_conflicts)
-    conflict_verified = bool(conflict_fingerprint and prior_legacy_resolution.get("fingerprint") == conflict_fingerprint
-                             and prior_legacy_resolution.get("status") == "confirmed")
-    stored_duplicate_events = (has_duplicate_event_dates(prior_dividends) or has_duplicate_event_dates(prior_splits)
-                               or bool(legacy_conflicts and not conflict_verified))
-    prior_dividends, _ = merge_legacy_event_overlap(prior_dividends, legacy_dividends, "amount")
-    prior_splits, _ = merge_legacy_event_overlap(prior_splits, legacy_splits, "ratio")
-    if stored_duplicate_events and not full_action_history_required:
-        # Load every hot/archive partition before a full Yahoo rebuild so rows
-        # outside the recent three-year window are retained or repaired too.
-        full_action_history_required = True
-        prior_dividends = load_all_year_records(client, bucket, symbol, "dividends", include_archive=True)
-        prior_splits = load_all_year_records(client, bucket, symbol, "splits", include_archive=True)
-        legacy_conflicts = (legacy_event_conflicts(prior_dividends, legacy_dividends, "dividends", "amount")
-                            + legacy_event_conflicts(prior_splits, legacy_splits, "splits", "ratio"))
-        legacy_conflicts.sort(key=lambda item: (item["family"], item["date"]))
-        conflict_fingerprint = legacy_conflict_fingerprint(legacy_conflicts)
-        conflict_verified = bool(conflict_fingerprint and prior_legacy_resolution.get("fingerprint") == conflict_fingerprint
-                                 and prior_legacy_resolution.get("status") == "confirmed")
-        stored_duplicate_events = (has_duplicate_event_dates(prior_dividends) or has_duplicate_event_dates(prior_splits)
-                                   or bool(legacy_conflicts and not conflict_verified))
-        prior_dividends, _ = merge_legacy_event_overlap(prior_dividends, legacy_dividends, "amount")
-        prior_splits, _ = merge_legacy_event_overlap(prior_splits, legacy_splits, "ratio")
-    if stored_duplicate_events:
-        # Corrupt stored partitions must bypass same-session reuse and refresh
-        # the complete Yahoo history before their derived totals are published.
-        skip_action_retry = False
-        forced_repair_expected = True
-    action_status: dict[str, str] = {}
-    action_retrieval: dict[str, Any] = {
-        "source": "yfinance_history_chart",
-        "yfinance_version": yf.__version__,
-        "period": "max" if refresh_full_history else "1y",
-        "repair": False,
-        "repair_on_change": True,
-        "full_history_refreshed": False,
-        "full_history_coverage_end": prior_action_history.get("full_history_coverage_end"),
-        "candidate_fingerprint": prior_action_history.get("candidate_fingerprint"),
-        "dividend_amount_basis": "yfinance_split_adjusted_assumption",
-        "split_ratio_reapplied_to_dividends": False,
-    }
-    full_history_attempted = (
-        refresh_full_history
-        or prior_sync.get("long_history_retry_pending") is True
-        or prior_repair_period == "max"
-        or stored_duplicate_events
-    )
-    full_history_refreshed = False
-    new_split_detected = False
-    forced_repair = False
-    repair_period = "1y"
-    actions_changed = False
-    fresh_dividends: list[dict[str, Any]] | None = None
-    fresh_splits: list[dict[str, Any]] | None = None
-    if conflict_verified:
-        action_retrieval["legacy_event_resolution"] = dict(prior_legacy_resolution)
-    if stored_duplicate_events:
-        action_retrieval["repair_reason"] = "duplicate_or_conflicting_stored_events"
-    if skip_action_retry:
-        dividends = prior_dividends
-        splits = prior_splits
-        action_status["dividends"] = str(prior_field_status.get("dividend_history") or "empty")
-        action_status["splits"] = str(prior_field_status.get("split_history") or "empty")
-        action_retrieval = dict(prior_action_history)
-        action_retrieval["retry_status"] = "reused_successful_same_session"
-    else:
-        try:
-            forced_repair = (
-                refresh_full_history
-                or prior_sync.get("long_history_retry_pending") is True
-                or bool(prior_repair_period)
-                or stored_duplicate_events
-            )
-            repair_period = "max" if (
-                refresh_full_history
-                or prior_sync.get("long_history_retry_pending") is True
-                or prior_repair_period == "max"
-                or stored_duplicate_events
-            ) else "1y"
-            prior_full_coverage_end = str(prior_action_history.get("full_history_coverage_end") or "")
-            if forced_repair:
-                repair_triggers = []
-                if refresh_full_history:
-                    repair_triggers.append("scheduled_full_history_bucket")
-                if prior_sync.get("long_history_retry_pending") is True:
-                    repair_triggers.append("pending_full_history_retry")
-                if prior_repair_period:
-                    repair_triggers.append(f"pending_action_repair_{prior_repair_period}")
-                if stored_duplicate_events:
-                    repair_triggers.append("duplicate_stored_events")
-                if not repair_triggers:
-                    repair_triggers.append("other_forced_repair")
-                for trigger in set(repair_triggers):
-                    count_action_history_repair_trigger(trigger)
-                fresh_dividends, fresh_splits, action_coverage_start, action_coverage_end = fetch_repaired_action_history(
-                    ticker, as_of, period=repair_period,
-                )
-                new_split_detected = has_new_split(fresh_splits, prior_splits)
-                full_history_refreshed = repair_period == "max"
-            else:
-                if market_history_frame is None:
-                    if market_history_error is not None:
-                        raise market_history_error
-                    _, market_history_frame = fetch_daily_history_with_actions(
-                        ticker, as_of, period="1y",
-                    )
-                candidate_dividends, candidate_splits, candidate_start, candidate_end = action_candidate_from_history(
-                    market_history_frame, as_of,
-                )
-                candidate_fingerprint = action_event_fingerprint(candidate_dividends, candidate_splits)
-                new_split_detected = has_new_split(candidate_splits, prior_splits)
-                previous_candidate_fingerprint = prior_action_history.get("candidate_fingerprint")
-                actions_changed = (
-                    candidate_fingerprint != previous_candidate_fingerprint
-                    if previous_candidate_fingerprint
-                    else (
-                        action_events_changed(candidate_dividends, prior_dividends, value_field="amount",
-                                              coverage_start=candidate_start, coverage_end=candidate_end)
-                        or action_events_changed(candidate_splits, prior_splits, value_field="ratio",
-                                                 coverage_start=candidate_start, coverage_end=candidate_end)
-                    )
-                )
-                if new_split_detected:
-                    # A newly observed split can change the interpretation of older actions and prices.
-                    if not full_action_history_required:
-                        prior_dividends = load_all_year_records(
-                            client, bucket, symbol, "dividends", include_archive=True,
-                        )
-                        prior_splits = load_all_year_records(
-                            client, bucket, symbol, "splits", include_archive=True,
-                        )
-                        prior_dividends, _ = merge_legacy_event_overlap(prior_dividends, legacy_dividends, "amount")
-                        prior_splits, _ = merge_legacy_event_overlap(prior_splits, legacy_splits, "ratio")
-                        full_action_history_required = True
-                    full_history_attempted = True
-                    count_action_history_repair_trigger("new_split_detected")
-                    fresh_dividends, fresh_splits, action_coverage_start, action_coverage_end = fetch_repaired_action_history(
-                        ticker, as_of, period="max",
-                    )
-                    full_history_refreshed = True
-                elif actions_changed:
-                    count_action_history_repair_trigger("recent_action_candidate_changed")
-                    fresh_dividends, fresh_splits, action_coverage_start, action_coverage_end = fetch_repaired_action_history(
-                        ticker, as_of, period="1y",
-                    )
-                else:
-                    fresh_dividends = fresh_splits = None
-                    action_coverage_start, action_coverage_end = candidate_start, candidate_end
-                    dividends, splits = prior_dividends, prior_splits
-                    action_status["dividends"] = "available" if candidate_dividends else "empty"
-                    action_status["splits"] = "available" if candidate_splits else "empty"
-                    action_retrieval.update({
-                        "status": "success",
-                        "period": "1y",
-                        "repair": False,
-                        "change_detected": False,
-                        "candidate_fingerprint": candidate_fingerprint,
-                        "coverage_start": candidate_start.isoformat(),
-                        "coverage_end": candidate_end.isoformat(),
-                        "dividend_event_count": len(candidate_dividends),
-                        "split_event_count": len(candidate_splits),
-                        "stored_repaired_events_reused": True,
-                    })
-            if fresh_dividends is not None and fresh_splits is not None:
-                if legacy_conflicts and not conflict_verified and (not full_history_refreshed or not confirmed_legacy_resolution(
-                    legacy_conflicts, fresh_dividends, fresh_splits, action_coverage_start, action_coverage_end,
-                )):
-                    raise RuntimeError("Yahoo repaired history did not confirm every conflicting legacy event")
-                action_retrieval["repair_attempt_period"] = "max" if full_history_refreshed else "1y"
-                if not forced_repair:
-                    action_retrieval["candidate_fingerprint"] = candidate_fingerprint
-                action_retrieval["source"] = "yfinance_history"
-                action_retrieval["repair"] = True
-                action_retrieval["change_detected"] = not forced_repair
-                dividends = preserve_legacy_event_gaps(
-                    replace_dated_history(
-                        prior_dividends, fresh_dividends, "date", action_coverage_start, action_coverage_end,
-                    ),
-                    legacy_dividends, "date",
-                )
-                splits = preserve_legacy_event_gaps(
-                    replace_dated_history(
-                        prior_splits, fresh_splits, "date", action_coverage_start, action_coverage_end,
-                    ),
-                    legacy_splits, "date",
-                )
-                resolved_conflicts = (legacy_event_conflicts(dividends, legacy_dividends, "dividends", "amount")
-                                      + legacy_event_conflicts(splits, legacy_splits, "splits", "ratio"))
-                resolved_conflicts.sort(key=lambda item: (item["family"], item["date"]))
-                if legacy_conflicts and resolved_conflicts and full_history_refreshed and confirmed_legacy_resolution(
-                    legacy_conflicts, fresh_dividends, fresh_splits, action_coverage_start, action_coverage_end,
-                ):
-                    action_retrieval["legacy_event_resolution"] = {
-                        "status": "confirmed", "fingerprint": legacy_conflict_fingerprint(resolved_conflicts),
-                        "verified_at": iso_now(), "verified_session_date": as_of.isoformat(),
-                        "source": "Yahoo Finance via yfinance history repair=True", "conflict_count": len(resolved_conflicts),
-                    }
-                elif conflict_verified and legacy_conflict_fingerprint(resolved_conflicts) == conflict_fingerprint:
-                    action_retrieval["legacy_event_resolution"] = dict(prior_legacy_resolution)
-                else:
-                    action_retrieval.pop("legacy_event_resolution", None)
-                action_status["dividends"] = "available" if fresh_dividends else "empty"
-                action_status["splits"] = "available" if fresh_splits else "empty"
-                action_retrieval.update({
-                    "status": "success",
-                    "period": "max" if full_history_refreshed else "1y",
-                    "full_history_refreshed": full_history_refreshed,
-                    "full_history_attempted": full_history_attempted,
-                    "full_history_coverage_end": (
-                        action_coverage_end.isoformat() if full_history_refreshed
-                        else prior_full_coverage_end or None
-                    ),
-                    "coverage_start": action_coverage_start.isoformat(),
-                    "coverage_end": action_coverage_end.isoformat(),
-                    "dividend_event_count": len(fresh_dividends),
-                    "split_event_count": len(fresh_splits),
-                    "stored_repaired_events_reused": False,
-                })
-        except Exception as exc:
-            full_history_refreshed = False
-            dividends = prior_dividends
-            splits = prior_splits
-            action_status["dividends"] = "failed"
-            action_status["splits"] = "failed"
-            action_retrieval.update({
-                "status": "failed",
-                "repair_attempt_period": repair_period if forced_repair or actions_changed or new_split_detected else None,
-                "failure_reason": f"{type(exc).__name__}: {exc}"[:500],
-            })
-            print(f"Dividend history unavailable for {symbol}: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
-    action_years: dict[str, set[str]] = {
-        "dividends": {str(row.get("date") or "")[:4] for row in prior_dividends + dividends if row.get("date")},
-        "splits": {str(row.get("date") or "")[:4] for row in prior_splits + splits if row.get("date")},
-    }
+    dividends, splits = actions.dividends, actions.splits
+    prior_dividends = actions.prior_dividends
+    action_status, action_retrieval = actions.status, actions.retrieval
+    full_action_history_required = actions.full_history_required
+    full_history_attempted, full_history_refreshed = actions.full_history_attempted, actions.full_history_refreshed
+    new_split_detected, market_history_frame = actions.new_split_detected, actions.market_history_frame
 
     previous_monthly = prior_sync.get("monthly_history_schema_version") == 2
     # Annual increments and January recovery are independent of the existing
@@ -3467,42 +2755,11 @@ def collect_symbol(client: Any, bucket: str, code: str, symbol: str, as_of: date
     )
 
     now = now_utc()
-    cutoff10 = years_before(as_of, 10).isoformat()
-    for family, rows, event_key in (("dividends", dividends, "date"), ("splits", splits, "date")):
-        by_year: dict[str, list[dict[str, Any]]] = {}
-        archive_by_year: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            event_date = str(row.get(event_key) or "")[:10]
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", event_date):
-                continue
-            target = by_year if event_date >= cutoff10 else archive_by_year
-            target.setdefault(event_date[:4], []).append(row)
-        persist_action_partitions = action_retrieval.get("status") != "failed" and action_partitions_need_persist(
-            fresh_dividends, fresh_splits, legacy_dividends, legacy_splits,
-        )
-        years = (action_years[family] | set(by_year) | set(archive_by_year)) if persist_action_partitions else set()
-        for year in sorted(years):
-            hot_key = object_key("securities", safe, family, f"{year}.json")
-            archive_key = object_key("archive", "events", safe, family, f"{year}.json")
-            if archive_by_year.get(year):
-                put_json_if_changed(client, bucket, archive_key, {
-                    "schema_version": 1, "symbol": symbol, "year": int(year),
-                    "records": archive_by_year[year], "action_history": action_retrieval,
-                    "updated_at": iso_now(), "source": "Yahoo Finance via yfinance",
-                })
-                saved = read_json(client, bucket, archive_key)
-                if not saved or saved.get("records") != archive_by_year[year]:
-                    raise RuntimeError(f"Event archive read-back failed: {archive_key}")
-            else:
-                delete_object_if_present(client, bucket, archive_key)
-            if year in by_year:
-                put_json_if_changed(client, bucket, hot_key, {
-                    "schema_version": 1, "symbol": symbol, "year": int(year),
-                    "records": by_year[year], "action_history": action_retrieval,
-                    "updated_at": iso_now(), "source": "Yahoo Finance via yfinance",
-                })
-            else:
-                delete_object_if_present(client, bucket, hot_key)
+    persist_corporate_actions(
+        client, bucket, symbol, safe, as_of, actions,
+        object_key=object_key, put_json_if_changed=put_json_if_changed, read_json=read_json,
+        delete_object_if_present=delete_object_if_present, iso_now=iso_now,
+    )
 
     if update_monthly_now or legacy_monthly_migration_pending or reference_rows:
         save_monthly_prices(client, bucket, symbol, monthly, as_of=as_of,
@@ -4084,104 +3341,11 @@ def publish_catalog(client: Any, bucket: str, universe: list[dict[str, str]], se
                     previous_catalog: dict[str, Any] | None,
                     processed_items: dict[str, dict[str, Any]] | None = None,
                     failures: dict[str, str] | None = None) -> dict[str, Any]:
-    generation = f"{session_date.isoformat()}-{uuid4().hex}"
-    old_items = {str(row.get("code")): row for row in (previous_catalog or {}).get("items", []) if isinstance(row, dict)}
-    processed_items = processed_items or {}
-    failures = failures or {}
-    items: list[dict[str, Any]] = []
-    for security in universe:
-        code = security["security_code_display"]
-        if security.get("identity_status") == "review_required" or security.get("identity_pending"):
-            continue
-        old_item = old_items.get(code)
-        item = processed_items.get(code)
-        if item is None and old_item and old_item.get("dividend_period") == "trailing_12_months":
-            symbol = market_symbol(code)
-            safe = safe_symbol(symbol)
-            profile = read_json(client, bucket, object_key("securities", safe, "profile.json"))
-            current = read_json(client, bucket, object_key("securities", safe, "current.json"))
-            sync = read_json(client, bucket, object_key("securities", safe, "sync.json")) or {}
-            item = catalog_item_from_documents(
-                code, security, profile or {}, current or {}, sync,
-                previous_name=old_item.get("name"),
-            )
-            if item is None:
-                # Preserve quote metadata while making the unknown DPS basis explicit.
-                item = {
-                    **old_item,
-                    "annual_dividend_per_share": None,
-                    "dividend_period": "unknown",
-                    "yield_rate": None,
-                    "yield_basis": None,
-                    "dividend_status": "unknown",
-                }
-        if item is None:
-            item = old_item
-        if item is None:
-            symbol = market_symbol(code)
-            safe = safe_symbol(symbol)
-            profile = read_json(client, bucket, object_key("securities", safe, "profile.json"))
-            current = read_json(client, bucket, object_key("securities", safe, "current.json"))
-            sync = read_json(client, bucket, object_key("securities", safe, "sync.json")) or {}
-            item = catalog_item_from_documents(
-                code, security, profile or {}, current or {}, sync,
-                previous_name=old_items.get(code, {}).get("name"),
-            )
-        if item is None:
-            continue
-        item = {**item}
-        if isinstance(item.get("income_advice"), dict):
-            item["income_advice"] = {
-                **item["income_advice"], "source_catalog_generation": generation,
-            }
-        if code in failures:
-            item["status"] = "failed"
-            item["failure_reason"] = failures[code][:500]
-        items.append(item)
-    items.sort(key=lambda item: item["code"])
-    if len(items) != len({item["code"] for item in items}):
-        raise RuntimeError("v2 search catalog contains duplicate security codes")
-    return {
-        "schema_version": 1,
-        "generation": generation,
-        "generated_at": iso_now(),
-        "market_data_date": session_date.isoformat(),
-        "ranking": "security_code",
-        "items": items,
-    }
-
-
-def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
-                                previous: dict[str, Any] | None, universe_size: int,
-                                identity_review_codes: set[str] | None = None) -> None:
-    """Never advance the public catalog on widespread quote loss."""
-    day = session_date.isoformat()
-    items = catalog["items"]
-    fresh = {row["code"] for row in items if row.get("quote_date") == day
-             and (finite_number(row.get("price")) or 0) > 0}
-    prior = {row["code"] for row in (previous or {}).get("items", [])
-             if (finite_number(row.get("price")) or 0) > 0}
-    # The issuer universe includes codes with no Yahoo chart. Protect both the
-    # established catalog and the universe so a shrinking catalog cannot pass.
-    expected = max(len(items), len(prior)) if prior else max(len(items), universe_size)
-    print(f"Closing prices for {day}: fresh={len(fresh)}, catalog={expected}, universe={universe_size}", flush=True)
-    if not fresh or len(fresh) * 100 < expected * 95:
-        raise RuntimeError(f"Refusing catalog publication: less than 95% current closes for {day}")
-    if len(fresh) * 100 < universe_size * 90:
-        raise RuntimeError(f"Refusing catalog publication: less than 90% universe coverage for {day}")
-    lost = prior - fresh - (identity_review_codes or set())
-    if (previous or {}).get("market_data_date") == day and any(
-        row["code"] in lost and row.get("quote_date") == day
-        for row in previous["items"]
-    ):
-        raise RuntimeError(f"Refusing same-session loss of published closes for {day}")
-    for row in items:
-        if row["code"] not in fresh:
-            # Keep identity and dividends searchable without publishing a stale quote.
-            row.update(price=None, quote_date=None, yield_rate=None, yield_source=None,
-                       status="failed", failure_reason=row.get("failure_reason") or f"No close for {day}")
-            row.pop("income_advice", None)
-            row.pop("previous_close", None)
+    return build_catalog(
+        client, bucket, universe, session_date, previous_catalog, processed_items, failures,
+        market_symbol=market_symbol, safe_symbol=safe_symbol, read_json=read_json, object_key=object_key,
+        catalog_item_from_documents=catalog_item_from_documents, iso_now=iso_now, uuid4=uuid4,
+    )
 
 
 def write_sync_metrics_artifact(path: str | Path, report: dict[str, Any]) -> None:

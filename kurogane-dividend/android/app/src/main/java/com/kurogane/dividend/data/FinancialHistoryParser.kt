@@ -1,18 +1,18 @@
 package com.kurogane.dividend.data
 
+import com.kurogane.dividend.time.JapanMarketDate
 import com.kurogane.dividend.model.MetricHistoryPoint
 import com.kurogane.dividend.model.StockAnalysisContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.YearMonth
-import java.time.ZoneId
 
 /** Retains history from the very same response/cache document as the current metrics. */
 internal object FinancialHistoryParser {
     private val unusableStates = setOf("failed", "empty", "unsupported", "not_fetched", "stale")
 
-    fun parse(root: JSONObject, asOf: LocalDate = LocalDate.now(ZoneId.of("Asia/Tokyo"))): StockAnalysisContext {
+    fun parse(root: JSONObject, asOf: LocalDate = JapanMarketDate.today()): StockAnalysisContext {
         val result = mutableMapOf<String, MutableList<MetricHistoryPoint>>()
         val annual = rows(root.optJSONObject("financials")?.optJSONArray("annual"))
         val valuation = rows(root.optJSONObject("valuation")?.optJSONArray("history"))

@@ -1,9 +1,9 @@
 package com.kurogane.dividend.data
 
+import com.kurogane.dividend.time.JapanMarketDate
 import android.content.Context
 import org.json.JSONObject
 import java.time.LocalDate
-import java.time.ZoneId
 import java.util.Locale
 
 /** Official JPX tick-table eligibility used only to choose the displayed precision. */
@@ -77,7 +77,7 @@ object JPXTickSizeMaster {
     fun hasTenthYenTick(
         code: String,
         price: Double,
-        date: LocalDate = LocalDate.now(JAPAN_ZONE)
+        date: LocalDate = JapanMarketDate.today()
     ): Boolean {
         if (!price.isFinite() || price <= 0.0 || price > 1_000.0) return false
         val normalized = normalizeCode(code) ?: return false
@@ -127,5 +127,4 @@ object JPXTickSizeMaster {
         val codes: Set<String>
     )
 
-    private val JAPAN_ZONE: ZoneId = ZoneId.of("Asia/Tokyo")
 }

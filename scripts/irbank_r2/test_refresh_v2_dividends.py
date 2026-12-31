@@ -747,6 +747,68 @@ class IrbankDividendIndexShardTests(unittest.TestCase):
         self.assertIn(DEFAULT_R2_KEY, client.objects)
         bump.assert_called_once_with(client, "bucket")
 
+    def test_manual_and_batch_publication_match_storage_operations_and_bytes(self):
+        class RecordingR2(FakeR2Client):
+            def __init__(self, objects):
+                super().__init__(objects)
+                self.operations = []
+
+            def put_object(self, *, Bucket, Key, Body, **kwargs):
+                self.operations.append(("put", Key))
+                return super().put_object(Bucket=Bucket, Key=Key, Body=Body, **kwargs)
+
+            def get_object(self, *, Bucket, Key):
+                self.operations.append(("get", Key))
+                return super().get_object(Bucket=Bucket, Key=Key)
+
+        code = "7203"
+        catalog = [{"code": code, "edinet_code": "E00001"}]
+        item = {"code": code, "edinet_code": "E00001", "actual_status": "empty", "forecast_status": "not_requested"}
+        old_manifest = {"schema_version": 1, "slot": "a", "prefixes": ["72"]}
+
+        for key in (DEFAULT_R2_KEY, "test/issuer-dividends.json"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out.json"
+                manual = RecordingR2({DIVIDEND_SHARD_MANIFEST_KEY: old_manifest})
+                manual_stdout = StringIO()
+                with patch.dict(os.environ, {"IRBANK_API_KEY": "test"}), \
+                     patch.object(sys, "argv", ["refresh", "--publish", "--bucket", "bucket", "--key", key,
+                                                "--output", str(output)]), \
+                     patch("refresh_v2_dividends.load_catalog", return_value=catalog), \
+                     patch("refresh_v2_dividends.request_json", return_value={"remaining": 100}) as usage, \
+                     patch("refresh_v2_dividends.fetch_dividend_record", return_value=(code, item)) as fetch_actual, \
+                     patch("refresh_v2_dividends.make_r2_client", return_value=manual), \
+                     patch("refresh_v2_dividends.bump_financial_revision",
+                           side_effect=lambda *_: manual.operations.append(("revision", None))), \
+                     redirect_stdout(manual_stdout):
+                    self.assertEqual(full_refresh_main(), 0)
+                usage.assert_called_once()
+                fetch_actual.assert_called_once()
+
+                batch = RecordingR2({DIVIDEND_SHARD_MANIFEST_KEY: old_manifest})
+                with patch("refresh_v2_dividends.bump_financial_revision",
+                           side_effect=lambda *_: batch.operations.append(("revision", None))):
+                    digest, etag = publish_index(batch, "bucket", key, json.loads(output.read_bytes()))
+                self.assertEqual(manual.operations, [("get", key)] + batch.operations)
+                self.assertEqual(manual.objects, batch.objects)
+                self.assertEqual(batch.objects[key], output.read_bytes())
+
+                report = json.loads(manual_stdout.getvalue().splitlines()[-1])
+                self.assertEqual(report["read_back_sha256"], digest)
+                self.assertEqual(report["etag"], etag)
+                if key == DEFAULT_R2_KEY:
+                    shard = f"{DIVIDEND_SHARD_ROOT}/b/72.json"
+                    self.assertEqual(batch.operations, [
+                        ("get", DIVIDEND_SHARD_MANIFEST_KEY), ("put", shard), ("get", shard),
+                        ("put", key), ("get", key), ("put", DIVIDEND_SHARD_MANIFEST_KEY),
+                        ("get", DIVIDEND_SHARD_MANIFEST_KEY), ("revision", None),
+                    ])
+                    self.assertEqual(report["shard_count"], 1)
+                else:
+                    self.assertEqual(batch.operations, [("put", key), ("get", key)])
+                    self.assertEqual(batch.objects[DIVIDEND_SHARD_MANIFEST_KEY], old_manifest)
+                    self.assertIsNone(report["shard_count"])
+
     def test_full_refresh_updates_revision_if_index_readback_fails_after_write(self):
         class ReadbackFailure(FakeR2Client):
             def get_object(self, *, Bucket, Key):
