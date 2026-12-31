@@ -108,3 +108,12 @@ class CalendarYearCompletionTests(TestCase):
         self.assertEqual(result["completed_calendar_year"]["status"],"available")
         missing_split=self.result(2026,splits=[],current=coverage(first,last,dividend_event_count=1,split_event_count=1))
         self.assertEqual(missing_split["completed_calendar_year"]["status"],"pending")
+
+    def test_long_history_before_calendar_support_does_not_fail_quote_collection(self):
+        first,last=year_sessions(2026)
+        old=record(1970,5)
+        result=self.result(2026,previous={"annual_records":[old,record(2025,10)]},
+            events=[{"date":"1970-06-30","amount":5},{"date":"2026-06-30","amount":20}],
+            current=coverage(date(1970,1,1),last,full_history_refreshed=True))
+        self.assertEqual(result["annual_records"][0],old)
+        self.assertEqual(result["completed_calendar_year"]["status"],"available")

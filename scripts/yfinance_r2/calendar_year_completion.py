@@ -57,7 +57,12 @@ def retained_event_count_matches(history: dict[str, Any], interval: tuple[date, 
 def covered(year: int, intervals: list[tuple[date, date]]) -> bool:
     if not intervals:
         return False
-    first, last = year_sessions(year)
+    try:
+        first, last = year_sessions(year)
+    except (ValueError, OverflowError, IndexError):
+        # The XTKS calendar has a finite historical/future supported range.
+        # Do not turn an otherwise valid long history into a failed price job.
+        return False
     # Combine only genuinely overlapping successful ranges. A gap is not evidence.
     merged: list[list[date]] = []
     for start, end in sorted(intervals):
