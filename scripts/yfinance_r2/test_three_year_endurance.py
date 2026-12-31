@@ -443,6 +443,12 @@ class ThreeYearEnduranceTests(TestCase):
                             listing = next(row for row in fixture.r2.committed()["listing_master"] if row["code"] == "1003")
                             self.assertEqual(listing["listing_status"], "inactive")
                             self.assertEqual(listing["quote_status"], "unavailable")
+                        elif day == date(2028, 3, 1):
+                            leap_point = next(point for point in sync.read_monthly_points(fixture.r2, "fixture", "1001.T", 2028)
+                                              if point["month"] == "2028-02")
+                            self.assertEqual(leap_point["date"], "2028-02-29")
+                            self.assertEqual(leap_point["close"], price_for(REPRESENTATIVE, date(2028, 2, 29)))
+                            self.assertEqual(leap_point["verification_status"], "verified")
                         elif day == date(2028, 4, 3):
                             self.assertTrue(rows["1003"]["collection_eligible"])
                             self.assertIn("1003", fixture.r2.document(MANIFEST)["identity_review_codes"])
@@ -492,7 +498,7 @@ class ThreeYearEnduranceTests(TestCase):
             self.assertGreater(len(fixture.real_collect_days), 35)
             self.assertEqual(fixture.r2.committed()["market_data_date"], END.isoformat())
             self.assertEqual(fixture.r2.document(sync.object_key("securities", "1003.T", "sync.json"))["last_success_session_date"], "2027-06-15")
-            for year, expected in ((2027, date(2027, 12, 30)), (2028, date(2028, 12, 29)), (2029, date(2029, 12, 28))):
+            for year, expected in ((2026, date(2026, 12, 30)), (2027, date(2027, 12, 30)), (2028, date(2028, 12, 29)), (2029, date(2029, 12, 28))):
                 points = sync.read_monthly_points(fixture.r2, "fixture", "1001.T", year)
                 final = next(point for point in points if point["month"] == f"{year}-12")
                 self.assertEqual(final["date"], expected.isoformat())
