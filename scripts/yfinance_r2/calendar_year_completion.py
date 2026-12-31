@@ -54,15 +54,23 @@ def retained_event_count_matches(history: dict[str, Any], interval: tuple[date, 
     return True
 
 
+@lru_cache(maxsize=128)
+def supported_year_sessions(year: int) -> tuple[date, date] | None:
+    try:
+        return year_sessions(year)
+    except (ValueError, OverflowError, IndexError):
+        # Cache the unsupported result, avoiding repeated calendar exceptions
+        # across the thousands of securities in the daily collector.
+        return None
+
+
 def covered(year: int, intervals: list[tuple[date, date]]) -> bool:
     if not intervals:
         return False
-    try:
-        first, last = year_sessions(year)
-    except (ValueError, OverflowError, IndexError):
-        # The XTKS calendar has a finite historical/future supported range.
-        # Do not turn an otherwise valid long history into a failed price job.
+    bounds = supported_year_sessions(year)
+    if bounds is None:
         return False
+    first, last = bounds
     # Combine only genuinely overlapping successful ranges. A gap is not evidence.
     merged: list[list[date]] = []
     for start, end in sorted(intervals):
