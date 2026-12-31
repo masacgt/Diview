@@ -21,6 +21,20 @@ internal class MarketHttpTransport(
 
     fun postJson(path: String, body: JSONObject): JSONObject {
         validateBaseUrl()
+        val payload = body.toString()
+        // Only this POST is a read-only market lookup. Never coalesce writes
+        // such as feedback. Preserve the exact session, generation pin and
+        // code order, share only overlapping requests, and parse per caller.
+        val response = if (path == "/api/v1/notification-prices") {
+            val key = "POST|${baseUrl.trimEnd('/')}$path|$payload"
+            requests.read(key) { postJsonBody(path, payload) }
+        } else {
+            postJsonBody(path, payload)
+        }
+        return JSONObject(response)
+    }
+
+    private fun postJsonBody(path: String, payload: String): String {
         val connection = connectionFactory(URL(baseUrl.trimEnd('/') + path))
         try {
             connection.requestMethod = "POST"
@@ -28,7 +42,7 @@ internal class MarketHttpTransport(
             connection.connectTimeout = 8_000
             connection.readTimeout = 12_000
             connection.setRequestProperty("Accept", "application/json")
-            val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            val bytes = payload.toByteArray(Charsets.UTF_8)
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.setFixedLengthStreamingMode(bytes.size)
             connection.doOutput = true
@@ -40,7 +54,7 @@ internal class MarketHttpTransport(
                 throw MarketHttpException(status, retryAfterSeconds)
             }
             val response = connection.inputStream.use { it.readBoundedBytes(8 * 1024 * 1024).toString(Charsets.UTF_8) }
-            return JSONObject(response)
+            return response
         } finally {
             connection.disconnect()
         }

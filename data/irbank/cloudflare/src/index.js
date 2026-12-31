@@ -1293,7 +1293,9 @@ async function readV2FinancialPayload(env, code, listing = null) {
   const asOf = tokyoDate(Date.now() / 1000);
   const actionDoc = shareActions;
   const splits = await listV2Documents(env, base + "/splits/");
-  const rawBasis = actionDoc?.events?.length ? await readV2Json(env, base + "/dividend_basis/current.json") : null;
+  // Both calculations must see the same observed dividend basis. A second
+  // read would spend another Class B operation and could mix publications.
+  const rawBasis = actionDoc?.events?.length ? normalizedBasis : null;
   return applyDividendPolicy(payload, actionDoc, splits.flatMap(d => d.records || []), rawBasis, asOf);
 
 }
@@ -2382,7 +2384,12 @@ export default {
       }
     }
 
-    const config = await backendConfig(env);
+    // These existing production reads intentionally bypass the D1 limiter.
+    // They do not use backend configuration (except health). Avoid a KV
+    // lookup and its D1 fallback on every such request.
+    const configUnused = productionD1Mode(env) && request.method === 'GET'
+      && d1IndependentRead(url.pathname) && url.pathname !== '/api/v1/health';
+    const config = configUnused ? null : await backendConfig(env);
 
     if (url.pathname === '/api/v1/notification-prices' && request.method === 'POST') {
       const route = publicRateLimitRoute(url.pathname);
@@ -2926,17 +2933,16 @@ export default {
         }
       }
       const blocked = identityReviewCodes(v2Catalog);
-      const items = [...itemsByCode.values()]
-        .filter(row => !blocked.has(row.code) && !issuerNeedsReview(irbankDividendIndex, row.code, row))
-        .filter(row => normalizeSearchText(row.code).includes(needle)
-          || normalizeSearchText(row.name).includes(needle))
-        .sort((a, b) => {
-          const aCode = normalizeSearchText(a.code);
-          const bCode = normalizeSearchText(b.code);
-          const rank = value => value === needle ? 0 : value.startsWith(needle) ? 1 : 2;
-          return rank(aCode) - rank(bCode) || String(a.name || '').localeCompare(String(b.name || ''), 'ja');
-        })
-        .slice(0, 30);
+      const matches = [];
+      for (const row of itemsByCode.values()) {
+        if (blocked.has(row.code) || issuerNeedsReview(irbankDividendIndex, row.code, row)) continue;
+        const code = normalizeSearchText(row.code);
+        if (!code.includes(needle) && !normalizeSearchText(row.name).includes(needle)) continue;
+        matches.push({ row, rank: code === needle ? 0 : code.startsWith(needle) ? 1 : 2 });
+      }
+      const items = matches.sort((a, b) => a.rank - b.rank
+          || String(a.row.name || '').localeCompare(String(b.row.name || ''), 'ja'))
+        .slice(0, 30).map(match => match.row);
       const resultItems = await Promise.all(items.map(async row => {
           const issuer = irbankDividendForCode(irbankDividendIndex, row.code, row);
           const symbol = yfinanceV2Symbol(row.code);
@@ -3368,6 +3374,7 @@ export default {
       const targetYield = url.searchParams.get('target_yield');
       try {
         return json(await buildAnalysisSnapshot(env, security, targetYield === null ? null : Number(targetYield), {
+          config,
           marketContext: { catalogItem, activeUniverseMember, listing: listingMasterMap(catalog)?.get(displayCode),
             committedMarketDate: catalog?.[COMMITTED_CATALOG] ? catalog.market_data_date : null },
         }));

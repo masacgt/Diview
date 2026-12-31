@@ -49,3 +49,38 @@ previous committed generation before running a separately approved operation.
 The workflow sources remain the executable definition. This inventory deliberately
 does not remove manual maintenance or historical audit jobs; it prevents confusion
 between those jobs and the normal recurring pipeline.
+
+## Routine Actions resource budget
+
+The ordinary Yahoo calendar gate, Yahoo collection job and weekly rights-date
+job check out only the source needed by that job. The Yahoo collector additionally
+requires the shared financial unit contract from the Worker tree. CI and manual
+migration jobs retain their existing checkouts. Baseline
+`82939db2` tree inventory (logical Git blob bytes, not network transfer or
+billed storage):
+
+| Job | Tracked files | Logical bytes |
+|---|---:|---:|
+| Previous full checkout | 14,114 | 882,734,159 |
+| Calendar gate | 3 | 6,020 |
+| Yahoo market collection | 51 | 888,252 |
+| Weekly rights calculation | 3 | 27,539 |
+
+Sparse path smoke tests used temporary directories populated only with the
+listed files. The calendar gate preserved the previous four decisions
+(published/no retry, published/retry pending, older publication, no publication).
+Collector and rights-date CLIs both initialized with --help. Actual Actions
+download duration and billed runner minutes are not inferred from logical bytes;
+the runner still needs checkout metadata, dependencies and provider collection.
+
+The four Yahoo schedule times are recovery checkpoints, not four unconditional
+market downloads: the existing completed-session/retry gate skips collection
+if the latest expected session was published without pending retry. IRBANK's
+master reuses same-day or weekend snapshots and the batch suppresses regular
+same-day duplicate runs. The master and batch separately check remaining quota
+before requests; a fresh external consumer can use the shared API budget in
+between, so those checks are not redundant. The daily cap (200), per-minute
+pacing, retry limits, trading calendar and all publication/coverage safeguards
+are unchanged. Do not lower data collection coverage or disable recovery just
+to reduce CI runtime. Use offline tests rather than manually dispatching
+provider or migration workflows for routine verification.

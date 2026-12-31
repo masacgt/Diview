@@ -4,7 +4,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 
-/** Shares only overlapping HTTP reads. A completed response never suppresses a refresh. */
+/** Shares only overlapping read-only HTTP requests. A completed response never suppresses a refresh. */
 internal class MarketRequestSharing {
     private val pending = ConcurrentHashMap<String, CompletableFuture<String>>()
 

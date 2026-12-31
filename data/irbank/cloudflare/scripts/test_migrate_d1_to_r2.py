@@ -27,16 +27,52 @@ CLI_FILE_ARGS = [
 ]
 
 
-def without_hash_values(value):
-    if isinstance(value, dict):
-        return {
-            key: without_hash_values(item)
-            for key, item in value.items()
-            if "hash" not in key.lower() and "digest" not in key.lower()
-        }
-    if isinstance(value, list):
-        return [without_hash_values(item) for item in value]
-    return value
+# Privacy scans must inspect all keys and data, not incidental substrings of
+# documented opaque digests or the migration runner's own UTC clock fields.
+PUBLIC_ROOT_DIGESTS = {
+    "rolling_hash", "source_sha256", "r2_readback_sha256", "write_set_sha256",
+    "report_sha256", "r2_catalog_sha256", "r2_irbank_catalog_sha256",
+    "r2_irbank_manifest_sha256", "r2_irbank_source_universe_sha256",
+    "r2_issuer_index_sha256", "r2_universe_sha256",
+}
+
+
+def privacy_scan_payload(document):
+    def is_digest(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    def is_utc_clock(value):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00", value
+        ):
+            return False
+        try:
+            return datetime.fromisoformat(value).utcoffset() == timedelta(0)
+        except ValueError:
+            return False
+
+    safe = dict(document)
+    for field in PUBLIC_ROOT_DIGESTS:
+        if is_digest(safe.get(field)):
+            safe[field] = "<validated digest>"
+    for field in ("started_at", "finished_at", "updated_at"):
+        if is_utc_clock(safe.get(field)):
+            safe[field] = "<validated timestamp>"
+    audit = safe.get("market_source_audit")
+    if isinstance(audit, dict) and is_digest(audit.get("r2_source_sha256")):
+        safe["market_source_audit"] = {**audit, "r2_source_sha256": "<validated digest>"}
+    hashes = safe.get("market_source_object_hashes")
+    if isinstance(hashes, dict) and all(is_digest(k) and is_digest(v) for k, v in hashes.items()):
+        safe["market_source_object_hashes"] = "<validated digest map>"
+    return safe
+
+
+class CollisionDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        # The incident was a code-shaped substring in a microsecond clock value.
+        instant = cls(2026, 12, 31, 12, 0, 0, 797203, tzinfo=timezone.utc)
+        return instant.replace(tzinfo=None) if tz is None else instant.astimezone(tz)
 
 
 def valid_irbank_source_snapshot(codes):
@@ -1673,7 +1709,7 @@ class MigrationScriptTest(unittest.TestCase):
             checkpoint = json.loads(Path(args.checkpoint_out).read_text(encoding="utf-8"))
             self.assertEqual(checkpoint["cursor"], 1)
             self.assertEqual(checkpoint["cursor_kind"], "rowid-v1")
-            self.assertNotIn("7203", json.dumps(checkpoint))
+            self.assertNotIn("7203", json.dumps(privacy_scan_payload(checkpoint)))
             self.assertFalse(first["complete"])
 
             second = migration.Migrator(args, FakeReader({"stock_analysis_state": rows}), r2, "namespace").run()
@@ -1681,8 +1717,10 @@ class MigrationScriptTest(unittest.TestCase):
             self.assertEqual(second["cumulative"]["rows_read"], 2)
             artifacts = Path(args.checkpoint_out).read_text(encoding="utf-8") + Path(args.report).read_text(encoding="utf-8")
             self.assertNotIn("DO_NOT_LOG", artifacts)
-            self.assertNotIn("7203", artifacts)
-            self.assertNotIn("8306", artifacts)
+            scanned = json.dumps([privacy_scan_payload(json.loads(Path(path).read_text(encoding="utf-8")))
+                                  for path in (args.checkpoint_out, args.report)])
+            self.assertNotIn("7203", scanned)
+            self.assertNotIn("8306", scanned)
             self.assertIn("source_sha256", second)
 
     def test_legacy_market_archive_dry_run_preserves_cursor_and_sanitizes_artifacts(self):
@@ -1713,8 +1751,8 @@ class MigrationScriptTest(unittest.TestCase):
             report_text = Path(args.report).read_text(encoding="utf-8")
             self.assertEqual(json.loads(checkpoint_text)["cursor"], 2)
             public_text = json.dumps({
-                "checkpoint": without_hash_values(json.loads(checkpoint_text)),
-                "report": without_hash_values(json.loads(report_text)),
+                "checkpoint": privacy_scan_payload(json.loads(checkpoint_text)),
+                "report": privacy_scan_payload(json.loads(report_text)),
             }, sort_keys=True)
             self.assertNotIn("7203", public_text)
             self.assertNotIn("8306", public_text)
@@ -1748,8 +1786,8 @@ class MigrationScriptTest(unittest.TestCase):
             checkpoint_text = Path(args.checkpoint_out).read_text(encoding="utf-8")
             report_text = Path(args.report).read_text(encoding="utf-8")
             public_text = json.dumps({
-                "checkpoint": without_hash_values(json.loads(checkpoint_text)),
-                "report": without_hash_values(json.loads(report_text)),
+                "checkpoint": privacy_scan_payload(json.loads(checkpoint_text)),
+                "report": privacy_scan_payload(json.loads(report_text)),
             }, sort_keys=True)
             self.assertNotIn("7203", public_text)
             self.assertNotIn('"run_key"', checkpoint_text)
@@ -2441,7 +2479,8 @@ class MigrationScriptTest(unittest.TestCase):
             report_text = Path(args.report).read_text(encoding="utf-8")
             checkpoint_text = Path(args.checkpoint_out).read_text(encoding="utf-8")
             self.assertNotIn("DO_NOT_LOG", report_text + checkpoint_text)
-            self.assertNotIn("8306", report_text + checkpoint_text)
+            self.assertNotIn("8306", json.dumps([privacy_scan_payload(json.loads(report_text)),
+                                                  privacy_scan_payload(json.loads(checkpoint_text))]))
             self.assertNotIn(overview_key, report_text + checkpoint_text)
 
     def test_market_audit_counts_metrics_differences_without_emitting_values(self):
@@ -2600,8 +2639,10 @@ class MigrationScriptTest(unittest.TestCase):
                 "source_values_differ|annual|2025": 1,
             })
             artifacts = Path(args.report).read_text(encoding="utf-8") + Path(args.checkpoint_out).read_text(encoding="utf-8")
-            self.assertNotIn("9999", artifacts)
-            self.assertNotIn("7203", artifacts)
+            scanned = json.dumps([privacy_scan_payload(json.loads(Path(path).read_text(encoding="utf-8")))
+                                  for path in (args.report, args.checkpoint_out)])
+            self.assertNotIn("9999", scanned)
+            self.assertNotIn("7203", scanned)
             self.assertIn("sales", artifacts)
 
     def test_market_source_audit_keeps_aggregates_across_checkpoint_pages(self):
@@ -2820,6 +2861,27 @@ class MigrationScriptTest(unittest.TestCase):
             self.assertNotIn("7203", str(error.exception))
             self.assertNotIn(key, str(error.exception))
 
+    def test_privacy_scan_does_not_hide_code_or_raw_key_in_non_clock_payload(self):
+        raw_key = "market/irbank/v1/securities/7203/dividends.json"
+        base = {
+            "finished_at": "2026-12-31T12:00:00.797203+00:00",
+            "report_sha256": "7203" + "a" * 60,
+            "market_source_object_hashes": {"7203" + "b" * 60: "c" * 64},
+        }
+        self.assertNotIn("7203", json.dumps(privacy_scan_payload(base)))
+        for leak in (
+            {"sample": {"7203": 1}},
+            {"sample": {"code": 7203}},
+            {"unexpected_hash": raw_key},
+            {"report_sha256": raw_key},
+            {"finished_at": raw_key},
+            {"market_source_object_hashes": {raw_key: "c" * 64}},
+            {"market_source_audit": {"sample": {"finished_at": "7203"}}},
+        ):
+            with self.subTest(leak=leak):
+                self.assertIn("7203", json.dumps(privacy_scan_payload({**base, **leak})))
+
+    @patch.object(migration, "datetime", CollisionDateTime)
     def test_market_source_audit_flags_issuer_period_granularity(self):
         with tempfile.TemporaryDirectory() as temp:
             key = "market/irbank/v1/securities/7203/dividends.json"
@@ -2842,9 +2904,11 @@ class MigrationScriptTest(unittest.TestCase):
             audit = report["market_source_audit"]
             self.assertEqual(audit["status_counts"], {"period_granularity_gap": 1})
             self.assertNotIn("sample", audit)
-            serialized = json.dumps(without_hash_values(report))
+            self.assertIn("7203", report["finished_at"])
+            serialized = json.dumps(privacy_scan_payload(report))
             self.assertNotIn("7203", serialized)
             self.assertNotIn(key, serialized)
+            self.assertNotIn(key, json.dumps(report))
 
     def test_market_source_audit_reports_dividend_fields_missing_from_r2(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2874,7 +2938,7 @@ class MigrationScriptTest(unittest.TestCase):
             for artifact_path in (args.report, args.checkpoint_out):
                 artifact = Path(artifact_path).read_text(encoding="utf-8")
                 parsed_artifact = json.loads(artifact)
-                sanitized_artifact = json.dumps(without_hash_values(parsed_artifact))
+                sanitized_artifact = json.dumps(privacy_scan_payload(parsed_artifact))
                 self.assertNotIn("7203", sanitized_artifact)
                 self.assertNotIn(key, artifact)
                 self.assertNotIn('"sample"', artifact)
@@ -2897,7 +2961,7 @@ class MigrationScriptTest(unittest.TestCase):
                 self.assertEqual(audit["rows_checked"], 1)
                 self.assertEqual(audit["status_counts"], {"security_reference_missing": 1})
                 self.assertNotIn("sample", audit)
-                self.assertNotIn("77770", json.dumps(report))
+                self.assertNotIn("77770", json.dumps(privacy_scan_payload(report)))
                 self.assertIn("LEFT JOIN securities", reader.queries[0][0])
 
     def test_resuming_legacy_market_source_audit_checkpoint_strips_row_samples(self):
