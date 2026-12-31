@@ -97,6 +97,12 @@ object NotificationPolicy {
         return Duration.between(japanNow, next)
     }
 
+    /** Re-anchor a delayed periodic delivery to its own next JST checkpoint. */
+    internal fun nextCheckpoint(now: ZonedDateTime, isMorning: Boolean): ZonedDateTime {
+        val japanNow = now.withZoneSameInstant(japanZone)
+        return japanNow.plus(nextDelay(japanNow, if (isMorning) morning else evening))
+    }
+
     /** The next notification checkpoint, strictly after the moment an event was detected. */
     fun nextDeliveryAt(now: ZonedDateTime): ZonedDateTime {
         val japanNow = now.withZoneSameInstant(japanZone)

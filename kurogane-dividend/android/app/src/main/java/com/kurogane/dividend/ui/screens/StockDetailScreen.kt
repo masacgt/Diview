@@ -3,6 +3,9 @@ package com.kurogane.dividend.ui.screens
 import com.kurogane.dividend.ui.components.AdaptiveRow
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.kurogane.dividend.data.financialText
 import com.kurogane.dividend.data.financialSignedText
 import com.kurogane.dividend.data.financialYears
@@ -68,6 +71,7 @@ import java.util.Locale
 import java.time.ZoneId
 import java.time.LocalDate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 private data class StockDetailDividendPeriod(
     val year: Int,
@@ -147,7 +151,8 @@ fun StockDetailScreen(
     onBack: () -> Unit = {},
     onOpenAddHolding: (String) -> Unit = {},
     onHoldingRemoved: (Holding) -> Unit = { onBack() },
-    sharedSnackbarHostState: SnackbarHostState? = null
+    sharedSnackbarHostState: SnackbarHostState? = null,
+    calendarNow: () -> LocalDate = { LocalDate.now(ZoneId.of("Asia/Tokyo")) }
 ) {
     val context = LocalContext.current
     val resources = context.resources
@@ -321,11 +326,17 @@ fun StockDetailScreen(
     val dps = currentHolding.dps
     val financial = financialData[currentHolding.code]
     val fiscalMonth = financial?.period?.substringAfterLast('/')?.toIntOrNull()?.takeIf { it in 1..12 }
-    var currentCalendarDate by remember { mutableStateOf(java.time.LocalDate.now(ZoneId.of("Asia/Tokyo"))) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(60_000)
-            currentCalendarDate = java.time.LocalDate.now(ZoneId.of("Asia/Tokyo"))
+    var currentCalendarDate by remember { mutableStateOf(calendarNow()) }
+    val currentCalendarProvider by rememberUpdatedState(calendarNow)
+    val detailLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(detailLifecycle) {
+        detailLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // Resume immediately re-evaluates the JST day after long inactivity;
+            // stable same-day state does not restart data effects or issue requests.
+            while (isActive) {
+                currentCalendarDate = currentCalendarProvider()
+                kotlinx.coroutines.delay(60_000)
+            }
         }
     }
     val currentCalendarYear = currentCalendarDate.year
@@ -486,14 +497,17 @@ fun StockDetailScreen(
     var financialLoading by remember(currentHolding.code) { mutableStateOf(currentHolding.category == com.kurogane.dividend.model.Category.JAPAN) }
     var financialFailure by remember(currentHolding.code) { mutableStateOf<String?>(null) }
     var financialRetry by remember(currentHolding.code) { mutableIntStateOf(0) }
-    LaunchedEffect(currentHolding.code, financialRetry) {
+    var handledFinancialRetry by remember(currentHolding.code) { mutableIntStateOf(0) }
+    LaunchedEffect(currentHolding.code, financialRetry, currentCalendarDate) {
         if (currentHolding.category != com.kurogane.dividend.model.Category.JAPAN) return@LaunchedEffect
+        val explicitlyRetried = financialRetry != handledFinancialRetry
+        handledFinancialRetry = financialRetry
         financialLoading = true
         financialError = false
         financialFailure = null
         try {
             val result = com.kurogane.dividend.data.runCatchingCancellable {
-                viewModel.fetchFinancialData(currentHolding.code, force = financialRetry > 0)
+                viewModel.fetchFinancialData(currentHolding.code, force = explicitlyRetried)
             }
             financialError = result.isFailure
             financialFailure = result.exceptionOrNull()?.let { networkErrorMessage(resources, it) }
@@ -501,7 +515,7 @@ fun StockDetailScreen(
     }
     val dividendChartLoading = financialLoading && financial == null && dividendPeriods.none { it.annualDividend != null }
     val backendAnalysisValues = stockAnalysisData[currentHolding.code.uppercase(Locale.ROOT).removeSuffix(".T")]?.values
-    LaunchedEffect(currentHolding.code) { viewModel.fetchStockAnalysis(currentHolding.code) }
+    LaunchedEffect(currentHolding.code, currentCalendarDate) { viewModel.fetchStockAnalysis(currentHolding.code) }
     val mergedAnalysisValues = remember(backendAnalysisValues, financial) {
         buildMap {
             backendAnalysisValues.orEmpty().forEach { (key, value) ->

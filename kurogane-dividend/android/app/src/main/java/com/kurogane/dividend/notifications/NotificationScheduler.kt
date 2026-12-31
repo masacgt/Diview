@@ -21,10 +21,17 @@ object NotificationScheduler {
     const val PRICE_MORNING = "diview.notifications.price.morning.v2"
     const val PRICE_EVENING = "diview.notifications.price.evening.v2"
     internal const val ANCHORED_PRICE_WORK = "anchoredPriceWork"
-    const val DIVIDEND_MORNING = "diview.notifications.dividend.morning"
-    const val DIVIDEND_EVENING = "diview.notifications.dividend.evening"
-    const val DIVIDEND_CHANGE_MORNING = "diview.notifications.dividend-change.morning"
-    const val DIVIDEND_CHANGE_EVENING = "diview.notifications.dividend-change.evening"
+    // Retire unanchored delivery jobs on an update, but retain existing price and
+    // data-refresh work names. KEEP thereafter prevents a settings sync from drifting the schedule.
+    internal const val LEGACY_DIVIDEND_MORNING = "diview.notifications.dividend.morning"
+    internal const val LEGACY_DIVIDEND_EVENING = "diview.notifications.dividend.evening"
+    internal const val LEGACY_DIVIDEND_CHANGE_MORNING = "diview.notifications.dividend-change.morning"
+    internal const val LEGACY_DIVIDEND_CHANGE_EVENING = "diview.notifications.dividend-change.evening"
+    internal const val ANCHORED_DELIVERY_WORK = "anchoredDeliveryWork"
+    const val DIVIDEND_MORNING = "diview.notifications.dividend.morning.v2"
+    const val DIVIDEND_EVENING = "diview.notifications.dividend.evening.v2"
+    const val DIVIDEND_CHANGE_MORNING = "diview.notifications.dividend-change.morning.v2"
+    const val DIVIDEND_CHANGE_EVENING = "diview.notifications.dividend-change.evening.v2"
     const val DIVIDEND_CHANGE_REFRESH = "diview.notifications.dividend-change.refresh"
     const val DIVIDEND_CHANGE_REFRESH_MORNING = "diview.notifications.dividend-change.refresh.morning"
     const val DIVIDEND_CHANGE_REFRESH_EVENING = "diview.notifications.dividend-change.refresh.evening"
@@ -37,6 +44,10 @@ object NotificationScheduler {
         // UPDATE alone preserves the old 17:30 periodic schedule. Retire the old job names.
         work.cancelUniqueWork(LEGACY_PRICE_MORNING)
         work.cancelUniqueWork(LEGACY_PRICE_EVENING)
+        listOf(LEGACY_DIVIDEND_MORNING, LEGACY_DIVIDEND_EVENING,
+            LEGACY_DIVIDEND_CHANGE_MORNING, LEGACY_DIVIDEND_CHANGE_EVENING).forEach {
+            work.cancelUniqueWork(it)
+        }
         schedulePrice(work, PRICE_MORNING, true, settings.priceEnabled)
         schedulePrice(work, PRICE_EVENING, false, settings.priceEnabled)
         schedule(work, DIVIDEND_MORNING, NotificationKind.DIVIDEND, true, settings.dividendEnabled)
@@ -112,13 +123,20 @@ object NotificationScheduler {
 
     private fun schedule(work: WorkManager, name: String, kind: NotificationKind, morning: Boolean, enabled: Boolean) {
         if (!enabled) { work.cancelUniqueWork(name); return }
-        val delay = NotificationPolicy.nextDelay(ZonedDateTime.now(), if (morning) NotificationPolicy.morning else NotificationPolicy.evening)
-        val request = PeriodicWorkRequestBuilder<DividendNotificationWorker>(24, TimeUnit.HOURS)
-            .setInitialDelay(delay.toMillis(), TimeUnit.MILLISECONDS)
+        work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, deliveryRequest(kind, morning, ZonedDateTime.now()))
+    }
+
+    internal fun deliveryRequest(kind: NotificationKind, morning: Boolean, now: ZonedDateTime, id: UUID? = null) =
+        PeriodicWorkRequestBuilder<DividendNotificationWorker>(24, TimeUnit.HOURS)
+            .apply { if (id != null) setId(id) }
+            .setNextScheduleTimeOverride(NotificationPolicy.nextCheckpoint(now, morning).toInstant().toEpochMilli())
             .setConstraints(Constraints.Builder().build())
-            .setInputData(workDataOf("kind" to kind.name, "morning" to morning))
+            .setInputData(workDataOf("kind" to kind.name, "morning" to morning, ANCHORED_DELIVERY_WORK to true))
             .addTag("diview.notifications")
             .build()
-        work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.KEEP, request)
+
+    internal fun anchorNextDeliveryRun(context: Context, id: UUID, kind: NotificationKind, morning: Boolean, now: ZonedDateTime) {
+        // Update the same work spec only; a cancelled or disabled job is never re-enqueued.
+        WorkManager.getInstance(context).updateWork(deliveryRequest(kind, morning, now, id)).get(10, TimeUnit.SECONDS)
     }
 }
