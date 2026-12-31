@@ -4,6 +4,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.os.Bundle
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import com.kurogane.dividend.notifications.DiviewNotifications
 import com.kurogane.dividend.notifications.NotificationStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -89,6 +97,49 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private var autoPromptRequested = false
     private var navigationController: androidx.navigation.NavHostController? = null
     private var savedNavigation: Bundle? = null
+
+    private var foregroundPriceTimer: Job? = null
+    private var clockReceiverRegistered = false
+    private val clockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (clockReceiverRegistered) restartForegroundPriceTimer()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ContextCompat.registerReceiver(this, clockReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        clockReceiverRegistered = true
+        viewModel.setForegroundPriceActive(true)
+        restartForegroundPriceTimer()
+    }
+
+    override fun onPause() {
+        viewModel.setForegroundPriceActive(false)
+        foregroundPriceTimer?.cancel()
+        foregroundPriceTimer = null
+        if (clockReceiverRegistered) {
+            clockReceiverRegistered = false
+            unregisterReceiver(clockReceiver)
+        }
+        super.onPause()
+    }
+
+    private fun restartForegroundPriceTimer() {
+        foregroundPriceTimer?.cancel()
+        foregroundPriceTimer = lifecycleScope.launch {
+            while (isActive) {
+                viewModel.refreshForegroundPrices().join()
+                // No alarm, worker or background polling: wake only at midnight JST or
+                // the existing successful cache's 12-hour eligibility boundary.
+                delay((viewModel.nextForegroundPriceCheckAt() - System.currentTimeMillis()).coerceAtLeast(1_000L))
+            }
+        }
+    }
 
     override fun onStop() {
         if (viewModel.biometricEnabled.value && !isChangingConfigurations) {

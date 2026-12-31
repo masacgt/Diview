@@ -50,6 +50,9 @@ class AssetDataRefreshTest {
     @Volatile private var omit7203FromMultiCodeSnapshot = false
     @Volatile private var failSecondNotificationPriceBatch = false
     @Volatile private var failFinancialCode: String? = null
+    @Volatile private var priceRunSuffix: String = ""
+    private var startupProbeEntered: java.util.concurrent.CountDownLatch? = null
+    private var releaseStartupProbe: java.util.concurrent.CountDownLatch? = null
 
     // Version 9 is the current-share-basis payload introduced with the dividend-history fix.
     // Review both migration cases intentionally when the persisted contract changes.
@@ -58,7 +61,9 @@ class AssetDataRefreshTest {
 
     private fun model(
         refreshOnStart: Boolean = false,
-        notificationWatchlistCodes: List<String>? = null
+        notificationWatchlistCodes: List<String>? = null,
+        priceClock: () -> Long = System::currentTimeMillis,
+        elapsedClock: () -> Long = android.os.SystemClock::elapsedRealtime
     ): DividendViewModel {
         seedReviewPortfolio(app)
         notificationWatchlistCodes?.let { codes ->
@@ -71,6 +76,11 @@ class AssetDataRefreshTest {
                 override fun getResponseCode(): Int {
                     requests.add(url.path)
                     requestUrls.add(url.toString())
+                    if (url.path == "/api/v1/notification-prices" && requests.count { it == url.path } == 1 &&
+                        startupProbeEntered != null) {
+                        startupProbeEntered?.countDown()
+                        check(releaseStartupProbe?.await(15, java.util.concurrent.TimeUnit.SECONDS) == true)
+                    }
                     if (offline) throw IOException("test offline")
                     if (failFinancialCode?.let { url.path == "/api/v1/financial-data/$it" } == true) {
                         throw IOException("test financial response unavailable")
@@ -119,7 +129,7 @@ class AssetDataRefreshTest {
                             val items = returnedCodes.joinToString(",") { code ->
                                 """{"code":"$code","price":3000,"quote_date":"$asOf","previous_close":3021,"currency":"JPY","change":35,"change_percent":1.36,"attribution":{"source_label":"Yahoo Finance via yfinance"}}"""
                             }
-                            """{"items":[$items],"market_data_date":"$marketDate","run_id":"$marketDate","complete":true}"""
+                            """{"items":[$items],"market_data_date":"$marketDate","run_id":"$marketDate$priceRunSuffix","complete":true}"""
                         }
                         url.path == "/api/v1/live-quotes" && liveQuoteFixture -> {
                             val encodedCodes = url.query.orEmpty().substringAfter("codes=", "").substringBefore('&')
@@ -146,7 +156,8 @@ class AssetDataRefreshTest {
         })
         lateinit var vm: DividendViewModel
         compose.runOnIdle {
-            vm = DividendViewModel(app, refreshOnStart, repository, notificationScheduler = { _, _ -> })
+            vm = DividendViewModel(app, refreshOnStart, repository, notificationScheduler = { _, _ -> },
+                priceClock = priceClock, elapsedClock = elapsedClock)
             models.put("vm", vm)
         }
         runBlocking { vm.awaitRestoration() }
@@ -295,6 +306,155 @@ class AssetDataRefreshTest {
             .putInt("financial_contract_version_7203", toyotaFinancialVersion)
             .putInt("financial_contract_version_2914", currentFinancialPayloadVersion)
             .commit()
+    }
+
+    @Test fun foregroundResumeCoalescesStartupAndRechecksOnlyNewPublication() {
+        val actual = System.currentTimeMillis()
+        seedStartupRefreshFixture(actual, PriceRefreshPolicy.japanDate(actual))
+        val now = java.util.concurrent.atomic.AtomicLong(actual)
+        val elapsed = java.util.concurrent.atomic.AtomicLong(1_000)
+        prefs.edit()
+            .putInt("financial_contract_version_8306", currentFinancialPayloadVersion)
+            .putLong("last_price_fetch_attempt_at", actual)
+            .putString("last_price_fetch_attempt_jst_date", PriceRefreshPolicy.japanDate(actual))
+            .putString("last_price_fetch_status", "ok")
+            .putInt("annual_dps_contract_version", 3)
+            .putInt("irbank_yield_contract_version", 1).commit()
+        val vm = model(refreshOnStart = true, notificationWatchlistCodes = listOf("8306"),
+            priceClock = now::get, elapsedClock = elapsed::get)
+        fun foreground() {
+            lateinit var first: kotlinx.coroutines.Job
+            lateinit var second: kotlinx.coroutines.Job
+            compose.runOnIdle {
+                vm.setForegroundPriceActive(true)
+                first = vm.refreshForegroundPrices()
+                second = vm.refreshForegroundPrices()
+            }
+            runBlocking { first.join(); second.join() }
+        }
+        foreground()
+        assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
+        foreground()
+        assertEquals(1, requests.size)
+        elapsed.addAndGet(ForegroundPriceRefreshPolicy.PROBE_INTERVAL_MILLIS)
+        foreground()
+        assertEquals(listOf("/api/v1/notification-prices", "/api/v1/notification-prices"), requests.toList())
+
+        // A new generation is pinned for the targeted batch; no large catalog request.
+        prefs.edit().putInt("irbank_yield_contract_version", 0).commit()
+        priceRunSuffix = "-" + "b".repeat(32)
+        elapsed.addAndGet(ForegroundPriceRefreshPolicy.PROBE_INTERVAL_MILLIS)
+        foreground()
+        assertEquals(4, requests.count { it == "/api/v1/notification-prices" })
+        assertEquals(notificationQuoteDate + priceRunSuffix, prefs.getString("checked_price_run_id", null))
+        assertFalse(requests.contains("/api/v1/search-catalog"))
+        assertEquals(0, prefs.getInt("irbank_yield_contract_version", -1))
+        assertEquals(3000.0, vm.watchlist.value.first { it.code == "8306" }.price, 0.0)
+        val count = requests.size
+        foreground()
+        assertEquals(count, requests.size)
+        elapsed.addAndGet(ForegroundPriceRefreshPolicy.PROBE_INTERVAL_MILLIS)
+        lateinit var paused: kotlinx.coroutines.Job
+        compose.runOnIdle {
+            vm.setForegroundPriceActive(false)
+            paused = vm.refreshForegroundPrices()
+        }
+        runBlocking { paused.join() }
+        assertEquals(count, requests.size)
+        foreground()
+        assertEquals(count + 1, requests.size)
+        assertEquals("/api/v1/notification-prices", requests.last())
+    }
+
+    @Test fun foregroundQueuedDuringStartupDoesNotBeginCommunicationAfterPause() {
+        val actual = System.currentTimeMillis()
+        seedStartupRefreshFixture(actual, PriceRefreshPolicy.japanDate(actual))
+        fun time(value: String) = java.time.ZonedDateTime.parse(value + "+09:00[Asia/Tokyo]").toInstant().toEpochMilli()
+        val last = time("2026-12-31T10:00:00")
+        val midnight = time("2027-01-01T00:00:00")
+        val now = java.util.concurrent.atomic.AtomicLong(time("2026-12-31T20:00:00"))
+        val elapsed = java.util.concurrent.atomic.AtomicLong(1_000)
+        prefs.edit()
+            .putLong("last_price_fetch_attempt_at", last)
+            .putString("last_price_fetch_attempt_jst_date", "2026-12-31")
+            .putString("last_price_fetch_status", "ok")
+            .putInt("annual_dps_contract_version", 3)
+            .putInt("irbank_yield_contract_version", 1)
+            .commit()
+        startupProbeEntered = java.util.concurrent.CountDownLatch(1)
+        releaseStartupProbe = java.util.concurrent.CountDownLatch(1)
+        val vm = model(refreshOnStart = true, priceClock = now::get, elapsedClock = elapsed::get)
+        try {
+            assertTrue(startupProbeEntered!!.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            lateinit var queued: kotlinx.coroutines.Job
+            compose.runOnIdle {
+                vm.setForegroundPriceActive(true)
+                queued = vm.refreshForegroundPrices()
+                assertTrue(queued.isActive)
+                vm.setForegroundPriceActive(false)
+            }
+            // The date changed and regular work became due while the startup probe
+            // was in flight; a paused queued callback must not fetch now.
+            elapsed.addAndGet(midnight - now.getAndSet(midnight))
+            releaseStartupProbe!!.countDown()
+            runBlocking { queued.join() }
+            assertEquals(listOf("/api/v1/notification-prices"), requests.toList())
+            assertEquals(last, prefs.getLong("last_price_fetch_attempt_at", 0))
+            lateinit var resumed: kotlinx.coroutines.Job
+            compose.runOnIdle {
+                vm.setForegroundPriceActive(true)
+                resumed = vm.refreshForegroundPrices()
+            }
+            runBlocking { resumed.join() }
+            assertEquals(2, requests.count { it == "/api/v1/notification-prices" })
+            assertEquals(midnight, prefs.getLong("last_price_fetch_attempt_at", 0))
+        } finally {
+            releaseStartupProbe!!.countDown()
+        }
+    }
+
+    @Test fun foregroundDateTransitionHonorsTwelveHoursAndDoesNotPollFailures() {
+        val actual = System.currentTimeMillis()
+        seedStartupRefreshFixture(actual, PriceRefreshPolicy.japanDate(actual))
+        fun time(value: String) = java.time.ZonedDateTime.parse(value + "+09:00[Asia/Tokyo]").toInstant().toEpochMilli()
+        val last = time("2026-12-31T20:00:00")
+        val now = java.util.concurrent.atomic.AtomicLong(last)
+        val elapsed = java.util.concurrent.atomic.AtomicLong(1_000)
+        prefs.edit()
+            .putLong("last_price_fetch_attempt_at", last)
+            .putString("last_price_fetch_attempt_jst_date", "2026-12-31")
+            .putString("last_price_fetch_status", "ok")
+            .putInt("annual_dps_contract_version", 3)
+            .putInt("irbank_yield_contract_version", 1).commit()
+        val vm = model(refreshOnStart = true, priceClock = now::get, elapsedClock = elapsed::get)
+        fun foreground(value: Long) {
+            elapsed.addAndGet(value - now.getAndSet(value))
+            lateinit var job: kotlinx.coroutines.Job
+            compose.runOnIdle {
+                vm.setForegroundPriceActive(true)
+                job = vm.refreshForegroundPrices()
+            }
+            runBlocking { job.join() }
+        }
+        foreground(last)
+        val midnight = time("2027-01-01T00:00:00")
+        val eligible = time("2027-01-01T08:00:00")
+        assertEquals(midnight, vm.nextForegroundPriceCheckAt())
+        foreground(midnight)
+        assertEquals(2, requests.count { it == "/api/v1/notification-prices" })
+        assertEquals(last, prefs.getLong("last_price_fetch_attempt_at", 0))
+        assertEquals(eligible, vm.nextForegroundPriceCheckAt())
+        offline = true
+        foreground(eligible)
+        assertEquals("failed", prefs.getString("last_price_fetch_status", null))
+        val failedCount = requests.size
+        foreground(eligible + 29_999)
+        assertEquals(failedCount, requests.size)
+        assertEquals(time("2027-01-02T00:00:00"), vm.nextForegroundPriceCheckAt())
+        offline = false
+        foreground(eligible + 30_000)
+        assertEquals("ok", prefs.getString("last_price_fetch_status", null))
+        assertEquals(eligible + 30_000, prefs.getLong("last_price_fetch_attempt_at", 0))
     }
 
     @Test fun startupSkipsTheSameDayEvenAfterTwelveHours() {
