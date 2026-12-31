@@ -604,6 +604,48 @@ class AssetDataRefreshTest {
 
     }
 
+    @Test fun monthlyChartSwitchesBothWaysWithoutChangingHoldings() {
+        val vm = model()
+        val holdings = vm.holdings.value
+        compose.setContent {
+            KuroganeDividendTheme {
+                com.kurogane.dividend.ui.screens.MonthlyDividendEstimateCard(
+                    vm, holdings, "gross", null, false, null, true
+                )
+            }
+        }
+        val receipt = compose.onNodeWithText(app.getString(R.string.annual_dividend_month_mode_receipt))
+        val rights = compose.onNodeWithText(app.getString(R.string.annual_dividend_month_mode_ex_dividend))
+        receipt.assertIsSelected()
+        rights.performClick().assertIsSelected()
+        receipt.performClick().assertIsSelected()
+        assertEquals(holdings, vm.holdings.value)
+    }
+
+    @Test fun detailBookmarkCanBeAddedAndRemoved() {
+        val vm = model(notificationWatchlistCodes = emptyList())
+        compose.setContent { KuroganeDividendTheme { StockDetailScreen("7203", vm) } }
+        compose.onNodeWithContentDescription("ウォッチリストに登録").performClick()
+        compose.onNodeWithContentDescription("ウォッチリスト登録済み").performClick()
+        compose.onNodeWithContentDescription("ウォッチリストに登録").assertExists()
+        assertTrue(vm.watchlist.value.isEmpty())
+    }
+
+    @Test fun watchlistDeleteAndUndoRestoresTheSameStock() {
+        val vm = model(notificationWatchlistCodes = listOf("7203"))
+        val original = vm.watchlist.value.single()
+        compose.setContent { KuroganeDividendTheme { com.kurogane.dividend.ui.screens.WatchlistScreen(vm) } }
+        val card = hasTestTag("watchlist_card_7203")
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(card)
+        compose.onNode(card).performTouchInput { swipeLeft() }
+        compose.onNode(hasText("削除") and hasAnyAncestor(card)).performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("元に戻す").fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(vm.watchlist.value.isEmpty())
+        compose.onNodeWithText("元に戻す").performClick()
+        compose.waitUntil(5_000) { vm.watchlist.value.isNotEmpty() }
+        assertEquals(original, vm.watchlist.value.single())
+    }
+
     @Test fun detailBuyUpSimulatorChangesPreviewOnly() {
         val vm = model()
         fill(vm)
@@ -644,6 +686,22 @@ class AssetDataRefreshTest {
         compose.onAllNodesWithText("0.00%（無配）").assertCountEquals(0)
     }
 
+    private fun assertDecemberForecast(vm: DividendViewModel, code: String) {
+        val today = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo"))
+        val decemberEnd = today.withMonth(12).withDayOfMonth(31)
+        val held = vm.holdings.value.first { it.code == code }
+        val events = vm.dividendEventsFor(code)
+        val upcoming = vm.upcomingDividendEventFor(code)
+        assertEquals(decemberEnd, upcoming?.exDividendDate)
+        // Keep the 60-yen forecast assertion even when running on the ex-dividend date.
+        assertEquals(60.0, requireNotNull(com.kurogane.dividend.model.AnnualDividendResolver.eventForecast(
+            events, upcoming, decemberEnd.minusDays(1)
+        )), 0.0)
+        val isExDate = today == decemberEnd
+        assertEquals(if (isExDate) 0.0 else 60.0, held.dps, 0.0)
+        assertEquals(isExDate, held.isNoDividendConfirmed)
+    }
+
     @Test fun eventForecastRefreshesEvenWhenHoldingAlreadyHasDividendMonths() {
         quoteNoDividend = true
         val vm = model()
@@ -657,9 +715,7 @@ class AssetDataRefreshTest {
         editor.commit()
         fill(vm)
         for (code in listOf("7203", "2914")) {
-            val held = vm.holdings.value.first { it.code == code }
-            assertEquals(60.0, held.dps, 0.0)
-            assertFalse(held.isNoDividendConfirmed)
+            assertDecemberForecast(vm, code)
         }
     }
 
@@ -668,7 +724,7 @@ class AssetDataRefreshTest {
         eventForecast = true
         val vm = model()
         fill(vm)
-        assertEquals(60.0, vm.holdings.value.first { it.code == "7203" }.dps, 0.0)
+        assertDecemberForecast(vm, "7203")
         compose.setContent { KuroganeDividendTheme { StockDetailScreen("7203", vm) } }
         val year = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Tokyo")).year
         val label = "${year}期"

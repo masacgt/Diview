@@ -196,9 +196,11 @@ class ReleaseReadinessTest {
         val defaultSortLabel = "登録順"
         revealWatchlistListItem(hasText(defaultSortLabel))
         compose.onNodeWithText(defaultSortLabel).performClick()
-        compose.onNodeWithText(app.getString(R.string.watchlist_label_4)).performScrollTo().performClick()
-        compose.onNodeWithText(app.getString(R.string.watchlist_label_14)).performScrollTo().performClick()
-        compose.onNodeWithText(app.getString(R.string.apply)).performScrollTo().performClick()
+        for (label in listOf(R.string.watchlist_label_4, R.string.watchlist_label_14, R.string.apply)) {
+            val control = compose.onNodeWithText(app.getString(label))
+            if (!control.isDisplayed()) control.performScrollTo()
+            control.performClick()
+        }
 
         val codeAscendingLabel = app.getString(
             R.string.watchlist_1_s_2_s,
