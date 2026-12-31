@@ -142,6 +142,111 @@ class BackupCompatibilityRegressionTest {
         assertEquals("original", store.readHoldings()!!.getJSONObject(0).getString("id"))
     }
 
+    @Test fun committedPrimaryRemainsSuccessfulWhenSnapshotCannotBeUpdatedAndRetryRepairsOnlyBackup() {
+        var warnings = 0
+        val store = LocalImportStore(application) { warnings++ }
+        val before = holding()
+        val watched = watchlist()
+        store.saveHoldings(listOf(before))
+        store.saveWatchlist(listOf(watched))
+        val originalSnapshot = snapshot.readBytes()
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        val watchlistCiphertext = requireNotNull(prefs.getString("watchlist", null))
+
+        // Simulate a failure after the primary commit, during backup preparation.
+        // The previous portable snapshot and the unreadable user record must survive.
+        assertTrue(prefs.edit().putString("watchlist", "unreadable-test-ciphertext").commit())
+        val edited = before.copy(shares = 175)
+        store.saveHoldings(listOf(edited))
+        assertEquals(1, warnings)
+        assertTrue(store.hasPendingAutoBackup())
+        assertTrue(originalSnapshot.contentEquals(snapshot.readBytes()))
+        assertEquals("unreadable-test-ciphertext", prefs.getString("watchlist", null))
+
+        val recreated = LocalImportStore(application)
+        assertEquals(listOf(edited), recreated.loadHoldings())
+        assertTrue(recreated.hasPendingAutoBackup())
+        assertFalse(recreated.retryPendingAutoBackup())
+        assertTrue(originalSnapshot.contentEquals(snapshot.readBytes()))
+        assertEquals(listOf(edited), recreated.loadHoldings())
+
+        // File/keystore recovery happens outside the retry operation. Restore only the
+        // synthetic peer ciphertext and retry the backup, not the additive primary edit.
+        assertTrue(prefs.edit().putString("watchlist", watchlistCiphertext).commit())
+        assertTrue(recreated.retryPendingAutoBackup())
+        assertFalse(recreated.hasPendingAutoBackup())
+        assertEquals(listOf(edited), recreated.loadHoldings())
+        assertEquals(listOf(watched), recreated.loadWatchlist())
+        assertEquals(175, AutoBackupSnapshot(snapshot).readHoldings()!!.getJSONObject(0).getInt("shares"))
+        assertTrue(recreated.retryPendingAutoBackup())
+    }
+
+    @Test fun missingKeystoreAliasReadDoesNotCreateReplacementOrChangeCiphertext() {
+        val alias = "diview.fixture.missing-key.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        try {
+            val store = LocalImportStore(application, alias) {}
+            val fixture = JSONObject().put("message", "synthetic")
+            store.saveFeedbackDraft(fixture)
+            val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+            val original = requireNotNull(prefs.getString("feedback_draft", null))
+            assertTrue(keys.containsAlias(alias))
+            // Only this uniquely named fixture key is removed, never the app's real alias.
+            keys.deleteEntry(alias)
+            assertThrows(IllegalStateException::class.java) {
+                LocalImportStore(application, alias) {}.loadFeedbackDraft()
+            }
+            assertFalse(keys.containsAlias(alias))
+            assertEquals(original, prefs.getString("feedback_draft", null))
+            assertThrows(IllegalStateException::class.java) {
+                LocalImportStore(application, alias) {}.saveDriveImportUris(listOf("content://fixture"))
+            }
+            assertFalse(keys.containsAlias(alias))
+            assertFalse(prefs.contains("drive_import_uris"))
+            assertEquals(original, prefs.getString("feedback_draft", null))
+            // Explicit reset of the test fixture enables a fresh legitimate save.
+            assertTrue(prefs.edit().clear().commit())
+            LocalImportStore(application, alias) {}.saveFeedbackDraft(fixture)
+            assertEquals("synthetic", LocalImportStore(application, alias) {}.loadFeedbackDraft()!!.getString("message"))
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
+    @Test fun missingKeyCannotBeRecreatedByRestoringAbsentPeerFromPortableSnapshot() {
+        val alias = "diview.fixture.transfer-key.${java.util.UUID.randomUUID()}"
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        try {
+            val store = LocalImportStore(application, alias) {}
+            val held = holding()
+            val watched = watchlist()
+            store.saveHoldings(listOf(held))
+            store.saveWatchlist(listOf(watched))
+            val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+            val original = requireNotNull(prefs.getString("holdings", null))
+            val snapshotBytes = snapshot.readBytes()
+            assertTrue(prefs.edit().remove("watchlist").commit())
+            keys.deleteEntry(alias)
+            val damaged = LocalImportStore(application, alias) {}
+            assertThrows(IllegalStateException::class.java) { damaged.loadHoldings() }
+            assertThrows(IllegalStateException::class.java) { damaged.loadWatchlist() }
+            assertFalse(keys.containsAlias(alias))
+            assertFalse(prefs.contains("watchlist"))
+            assertEquals(original, prefs.getString("holdings", null))
+            assertTrue(snapshotBytes.contentEquals(snapshot.readBytes()))
+
+            // Normal Android device transfer excludes the entire encrypted prefs XML.
+            // Simulate that transfer, retaining the portable snapshot and no prior key.
+            assertTrue(prefs.edit().clear().commit())
+            val transferred = LocalImportStore(application, alias) {}
+            assertEquals(listOf(held), transferred.loadHoldings())
+            assertEquals(listOf(watched), transferred.loadWatchlist())
+            assertTrue(keys.containsAlias(alias))
+        } finally {
+            keys.deleteEntry(alias)
+        }
+    }
+
     @Test fun savingImmediatelyAfterTransferRetainsAllFourLegacyPayloads() {
         val original = LocalImportStore(application)
         original.saveHoldings(listOf(holding()))

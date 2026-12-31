@@ -82,6 +82,33 @@ class PortfolioPersistenceTest {
         assertNotNull(vm.saveError.value)
     }
 
+    @Test fun additiveRegistrationSucceedsExactlyOnceWhenPortableSnapshotIsBlocked() = runBlocking {
+        val vm = model()
+        val old = vm.holdings.value.first { it.code == "7203" }
+        val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
+        val savedWatchlist = requireNotNull(prefs.getString("watchlist", null))
+        val store = LocalImportStore(application)
+        val snapshot = java.io.File(application.filesDir, "diview_auto_backup.json")
+        val before = snapshot.readBytes()
+        assertTrue(prefs.edit().putString("watchlist", "synthetic-unreadable").commit())
+
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            assertTrue(vm.registerResolvedAllocations("7203", listOf(HoldingAllocation(13, 1000.0, "特定口座")), null))
+        }
+        assertEquals(old.shares + 13, vm.holdings.value.single { it.code == "7203" }.shares)
+        assertEquals(old.shares + 13, store.loadHoldings()!!.single { it.code == "7203" }.shares)
+        assertTrue(store.hasPendingAutoBackup())
+        assertTrue(before.contentEquals(snapshot.readBytes()))
+        assertEquals(application.getString(R.string.auto_backup_pending_warning), vm.saveError.value)
+
+        assertTrue(prefs.edit().putString("watchlist", savedWatchlist).commit())
+        assertTrue(store.retryPendingAutoBackup())
+        assertFalse(store.hasPendingAutoBackup())
+        val restored = model().holdings.value.single { it.code == "7203" }
+        assertEquals(old.id, restored.id)
+        assertEquals(old.shares + 13, restored.shares)
+    }
+
     @Test fun runtimeYieldUsesTheCachedPrice() {
         application.getSharedPreferences("cloudflare_market_cache", Context.MODE_PRIVATE).edit()
             .putString("prices", """{"7203":3000.0}""").commit()

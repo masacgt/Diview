@@ -294,7 +294,9 @@ class DividendViewModel @JvmOverloads constructor(
         }
     }
 
-    private val localImportStore = LocalImportStore(application)
+    private val localImportStore = LocalImportStore(application) {
+        if (_saveError.value == null) _saveError.value = application.getString(R.string.auto_backup_pending_warning)
+    }
     private val _shareholderBenefits = MutableStateFlow<Map<String, List<ShareholderBenefit>>>(emptyMap())
     val shareholderBenefits: StateFlow<Map<String, List<ShareholderBenefit>>> = _shareholderBenefits.asStateFlow()
     private var shareholderBenefitsSaveJob: Job? = null
