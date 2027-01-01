@@ -598,6 +598,9 @@ internal fun CompositionAnalysisSection(holdings: List<com.kurogane.dividend.mod
                         }
                     }
 
+                    if (chartMode == "yield" && yieldBasis == "cost" && holdings.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
+                        Text("取得利回りの取得円額未登録の米国株分は現在の為替換算（参考）", color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                    }
                     Spacer(modifier = Modifier.height(16.dp))
 
                     // 2-Column Fully Expanded Grid List (Custom non-scrolling grid layout)
@@ -1119,145 +1122,155 @@ internal fun CompositionAnalysisSection(holdings: List<com.kurogane.dividend.mod
         // D. AI Portfolio Health Diagnosis Card
         Spacer(modifier = Modifier.height(16.dp))
 
-        val portfolioDiagnosis = remember(holdings) { PortfolioDiagnosisGenerator.generate(holdings) }
-        val score = portfolioDiagnosis.score
-        val grade = portfolioDiagnosis.grade
-        val power = portfolioDiagnosis.dividendGrowthLabel
-        val risk = portfolioDiagnosis.dividendRiskLabel
-        val cardColor = when (grade) {
-            "S" -> StatusSuccess
-            "A" -> PrimaryEmerald
-            "B" -> SkyBlue
-            "C" -> AccentAmber
-            "D" -> ErrorRed
-            else -> OnSurfaceVariant
-        }
+        PortfolioDiagnosisCard(holdings)
+    }
+}
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = SurfaceContainerLow),
-            border = BorderStroke(1.dp, BorderBlue)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                AdaptiveRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Verified,
-                            contentDescription = null,
-                            tint = cardColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    stringResource(R.string.annual_dividend_text_24),
-                                    style = MaterialTheme.typography.titleSmall.copy(
-                                        color = OnSurface,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = AppTextSize.body
-                                    )
-                                )
-                                PortfolioDiagnosisInfo()
-                            }
+@Composable
+internal fun PortfolioDiagnosisCard(holdings: List<Holding>) {
+    val portfolioDiagnosis = remember(holdings) { PortfolioDiagnosisGenerator.generate(holdings) }
+    val score = portfolioDiagnosis.score
+    val grade = portfolioDiagnosis.grade
+    val power = portfolioDiagnosis.dividendGrowthLabel
+    val risk = portfolioDiagnosis.dividendRiskLabel
+    val cardColor = when (grade) {
+        "S" -> StatusSuccess
+        "A" -> PrimaryEmerald
+        "B" -> SkyBlue
+        "C" -> AccentAmber
+        "D" -> ErrorRed
+        else -> OnSurfaceVariant
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceContainerLow),
+        border = BorderStroke(1.dp, BorderBlue)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            AdaptiveRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Verified,
+                        contentDescription = null,
+                        tint = cardColor,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                stringResource(R.string.annual_dividend_text_25),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = OnSurfaceVariant,
-                                    fontSize = AppTextSize.dense
+                                stringResource(R.string.annual_dividend_text_24),
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    color = OnSurface,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = AppTextSize.body
                                 )
                             )
+                            PortfolioDiagnosisInfo()
                         }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = cardColor.copy(alpha = 0.15f),
-                        border = BorderStroke(1.dp, cardColor.copy(alpha = 0.3f))
-                    ) {
                         Text(
-                            text = if (score == null) "健全度: 判定不可" else "健全度: $grade ($score/100)",
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            color = cardColor,
-                            fontSize = AppTextSize.dense,
-                            fontWeight = FontWeight.Bold
+                            stringResource(R.string.annual_dividend_text_25),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = OnSurfaceVariant,
+                                fontSize = AppTextSize.dense
+                            )
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Text(
-                    text = portfolioDiagnosis.narrative,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        color = OnSurfaceVariant,
-                        fontSize = AppTextSize.dense,
-                        lineHeight = 16.sp
-                    )
-                )
-
-                if (portfolioDiagnosis.missingLabels.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = cardColor.copy(alpha = 0.15f),
+                    border = BorderStroke(1.dp, cardColor.copy(alpha = 0.3f))
+                ) {
                     Text(
-                        text = stringResource(R.string.annual_dividend_text_26 , portfolioDiagnosis.missingLabels.joinToString("、")),
-                        color = AccentAmber,
+                        text = if (score == null) "健全度: 判定保留" else "健全度: $grade ($score/100)",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        color = cardColor,
+                        fontSize = AppTextSize.dense,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            val valuationCoverage = portfolioDiagnosis.valuationCoverage
+            val dividendCoverage = portfolioDiagnosis.dividendCoverage
+            Text("評価額 ${valuationCoverage.covered}/${valuationCoverage.expected}件・年間配当 ${dividendCoverage.covered}/${dividendCoverage.expected}件",
+                color = if (valuationCoverage.complete && dividendCoverage.complete) OnSurfaceVariant else AccentAmber,
+                fontSize = AppTextSize.dense)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = portfolioDiagnosis.narrative,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    color = OnSurfaceVariant,
+                    fontSize = AppTextSize.dense,
+                    lineHeight = 16.sp
+                )
+            )
+
+            if (portfolioDiagnosis.missingLabels.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.annual_dividend_text_26 , portfolioDiagnosis.missingLabels.joinToString("、")),
+                    color = AccentAmber,
+                    fontSize = AppTextSize.dense
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            AdaptiveRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BackgroundDark)
+                        .border(1.dp, BorderBlue, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        stringResource(R.string.annual_dividend_text_27),
+                        color = OnSurfaceVariant,
                         fontSize = AppTextSize.dense
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        power,
+                        color = cardColor,
+                        fontSize = AppTextSize.dense,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                AdaptiveRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BackgroundDark)
+                        .border(1.dp, BorderBlue, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(BackgroundDark)
-                            .border(1.dp, BorderBlue, RoundedCornerShape(10.dp))
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            stringResource(R.string.annual_dividend_text_27),
-                            color = OnSurfaceVariant,
-                            fontSize = AppTextSize.dense
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            power,
-                            color = cardColor,
-                            fontSize = AppTextSize.dense,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(BackgroundDark)
-                            .border(1.dp, BorderBlue, RoundedCornerShape(10.dp))
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            stringResource(R.string.annual_dividend_text_28),
-                            color = OnSurfaceVariant,
-                            fontSize = AppTextSize.dense
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            risk,
-                            color = cardColor,
-                            fontSize = AppTextSize.dense,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Text(
+                        stringResource(R.string.annual_dividend_text_28),
+                        color = OnSurfaceVariant,
+                        fontSize = AppTextSize.dense
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        risk,
+                        color = cardColor,
+                        fontSize = AppTextSize.dense,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }

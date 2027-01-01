@@ -70,6 +70,38 @@ class PortfolioPersistenceTest {
         assertEquals(1111.0, restored.acqPrice, 0.0)
     }
 
+    @Test fun directMixedQuantityEditRejectsMissingAllocationAndPersistsExplicitTaxSplit() {
+        val store = LocalImportStore(application)
+        store.saveHoldings(requireNotNull(store.loadHoldings()).map {
+            if (it.code == "7203") it.copy(shares = 200, taxFreeShares = 100, accountType = "複数口座") else it
+        })
+        val override = DividendHistoryOverride(2023, 3000.0, 75.0, true, true)
+        store.saveDividendHistoryOverrides(mapOf("7203" to listOf(override)))
+        val vm = model()
+        val original = vm.holdings.value.single { it.code == "7203" }
+        instrumentation.runOnMainSync {
+            assertFalse(vm.updateHolding("7203", 100, 1000.0))
+            assertFalse(vm.updateHolding("7203", 100, 1000.0, taxFreeShares = 101))
+            assertFalse(vm.updateHolding("7203", 300, 1000.0, taxFreeShares = 99))
+            assertFalse(vm.updateHolding("7203", 100, 1000.0, taxFreeShares = 0, expectedQuantity = 199 to 100))
+            assertEquals(original, vm.holdings.value.single { it.code == "7203" })
+            assertTrue(vm.updateHolding("7203", 100, 1000.0, taxFreeShares = 0, expectedQuantity = 200 to 100))
+        }
+        awaitSaved { store.loadHoldings()?.firstOrNull { it.code == "7203" }?.shares == 100 }
+        val saved = model().holdings.value.single { it.code == "7203" }
+        assertEquals(original.id, saved.id)
+        assertEquals(0, saved.effectiveTaxFreeShares)
+        assertEquals(100, saved.shares)
+        assertEquals(75.0, saved.dps, 0.0)
+        assertEquals(saved.dps * 100 * (1.0 - DividendTax.JAPAN_RATE), saved.getEffectiveAnnualDividend("net"), 0.001)
+        assertEquals(listOf(override), store.loadDividendHistoryOverrides().getValue("7203"))
+        instrumentation.runOnMainSync {
+            assertTrue(vm.updateHolding("7203", 200, 1000.0, taxFreeShares = 100, expectedQuantity = 100 to 0))
+        }
+        awaitSaved { store.loadHoldings()?.firstOrNull { it.code == "7203" }?.effectiveTaxFreeShares == 100 }
+        assertEquals(200, store.loadHoldings()!!.single { it.code == "7203" }.shares)
+    }
+
     @Test fun unreadableWatchlistIsNotOverwrittenByStartupOrHoldingSave() {
         val prefs = application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE)
         val broken = "invalid encrypted watchlist"

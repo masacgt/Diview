@@ -33,6 +33,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kurogane.dividend.data.*
+import com.kurogane.dividend.viewmodel.PortfolioRestorePreview
+import com.kurogane.dividend.viewmodel.RestoreSource
 import com.kurogane.dividend.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -52,7 +54,10 @@ private fun reportImportFailure(error: Throwable, fallback: String): String {
 fun CsvImportScreen(
     onBack: () -> Unit = {},
     onImportCsv: suspend (List<CsvHoldingRow>, Set<String>) -> Unit = { _, _ -> },
-    onImportDvm: suspend (List<DvmBackupPreview>) -> Unit = {}
+    onPreviewDvm: suspend (List<DvmBackupPreview>, RestoreSource) -> PortfolioRestorePreview = { _, _ -> error("Restore unavailable") },
+    onApplyDvm: suspend (PortfolioRestorePreview) -> Unit = { error("Restore unavailable") },
+    hasPreRestoreRecovery: () -> Boolean = { false },
+    onRecoverDvm: suspend () -> Boolean = { false }
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     val context = LocalContext.current
@@ -271,7 +276,8 @@ fun CsvImportScreen(
                     }
                 }
             } else {
-                item { GoogleDvmBackupCard(action = GoogleDvmBackupAction.IMPORT, onImportDvm = onImportDvm) }
+                item { GoogleDvmBackupCard(action = GoogleDvmBackupAction.IMPORT, onPreviewDvm = onPreviewDvm, onApplyDvm = onApplyDvm,
+                    hasPreRestoreRecovery = hasPreRestoreRecovery, onRecoverDvm = onRecoverDvm) }
             }
             error?.let { item { Text(it, color = ErrorRed, fontSize = AppTextSize.caption) } }
             if (mode == "csv") item { Text(stringResource(R.string.csv_import_text_10), color = OnSurfaceVariant, fontSize = AppTextSize.dense) }

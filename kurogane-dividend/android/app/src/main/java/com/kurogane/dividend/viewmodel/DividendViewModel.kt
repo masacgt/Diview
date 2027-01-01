@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.core.content.edit
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
+import com.kurogane.dividend.model.taxFreeSharesAfterQuantityEdit
 import com.kurogane.dividend.model.MonthlyDividend
 import com.kurogane.dividend.model.RoadmapStep
 import com.kurogane.dividend.model.StepStatus
@@ -48,12 +49,17 @@ import com.kurogane.dividend.data.assetManagementSectorLabel
 import com.kurogane.dividend.data.JPXTickSizeMaster
 import com.kurogane.dividend.data.CsvHoldingRow
 import com.kurogane.dividend.data.DvmBackupPreview
+import com.kurogane.dividend.data.RestorePortfolioState
+import com.kurogane.dividend.data.RestoreStorageChangedException
+import com.kurogane.dividend.data.AcquisitionJpyBasisConflictException
 import com.kurogane.dividend.data.LocalImportStore
 import com.kurogane.dividend.data.LocalAutoBackupStatus
 import com.kurogane.dividend.data.PortfolioImporter
 import com.kurogane.dividend.data.runCatchingCancellable
 import com.kurogane.dividend.model.HoldingAllocation
 import com.kurogane.dividend.model.PortfolioMath
+import com.kurogane.dividend.model.AcquisitionJpyBasis
+import com.kurogane.dividend.model.reconcileAcquisitionJpyBasis
 import com.kurogane.dividend.model.PortfolioMath.refreshPayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -69,6 +75,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
@@ -329,6 +336,13 @@ class DividendViewModel @JvmOverloads constructor(
     private val _localDataRestored = MutableStateFlow(false)
     val localDataRestored: StateFlow<Boolean> = _localDataRestored.asStateFlow()
     private val holdingsLoadFailure = MutableStateFlow(false)
+    internal val holdingsRestoreFailed: StateFlow<Boolean> = holdingsLoadFailure.asStateFlow()
+    // Read the underlying values together on the UI thread, not asynchronously collected screen snapshots.
+    internal fun currentAssetHoldingsReadiness() = com.kurogane.dividend.model.AssetHoldingsReadiness(
+        restored = _localDataRestored.value,
+        loadFailed = holdingsLoadFailure.value,
+        hasRegisteredHoldings = _holdings.value.isNotEmpty()
+    )
     private var holdingsLoadFailed: Boolean
         get() = holdingsLoadFailure.value
         set(value) { holdingsLoadFailure.value = value }
@@ -422,6 +436,12 @@ class DividendViewModel @JvmOverloads constructor(
     private var identities: Map<String, JapaneseSecurityIdentity> = emptyMap()
     private val _financialData = MutableStateFlow<Map<String, FinancialData>>(emptyMap())
     val financialData = _financialData.asStateFlow()
+
+    /** Existing successful local cache date, never a request/attempt timestamp. */
+    internal fun financialCacheDateForDisplay(code: String): String? =
+        runCatching { marketPreferences.getString("financial_date_${normalizeJapaneseSecurityCode(code)}", null) }.getOrNull()
+
+    internal fun marketCatalogResponseAtForDisplay(): Long? = priceRefreshJournal.lastResponseAtForDisplay()
     private val financialRevisionMutex = Mutex()
     @Volatile private var financialRevisionCheckedAt = 0L
     @Volatile private var cachedFinancialRevision: String? = null
@@ -1286,14 +1306,16 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun awaitRestoration() { restoration.await() }
 
-    private fun updatePortfolio(next: List<Holding>, forceNewHoldingData: Boolean = false) {
+    private fun updatePortfolio(next: List<Holding>, forceNewHoldingData: Boolean = false, scheduleNewHoldingData: Boolean = true) {
         if (next == _holdings.value) return
-        val previouslyHeldCodes = _holdings.value.asSequence()
-            .filter { it.shares > 0 }
-            .map { normalizedSecurityCode(it.code) }
-            .toSet()
-        val newlyHeld = next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
-            .distinctBy { normalizedSecurityCode(it.code) }
+        val newlyHeld = if (scheduleNewHoldingData) {
+            val previouslyHeldCodes = _holdings.value.asSequence()
+                .filter { it.shares > 0 }
+                .map { normalizedSecurityCode(it.code) }
+                .toSet()
+            next.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previouslyHeldCodes }
+                .distinctBy { normalizedSecurityCode(it.code) }
+        } else emptyList()
         hasRestoredLocalHoldings = true
         val prices = marketQuoteCache.readCachedPrices()
         val dividends = marketQuoteCache.readCachedDividendsPerShare()
@@ -1452,21 +1474,117 @@ class DividendViewModel @JvmOverloads constructor(
 
     private val portfolioImport = PortfolioImportCoordinator(localImportStore)
 
-    suspend fun importDvmBackups(backups: List<DvmBackupPreview>) {
-        restoration.await()
-        val imported = portfolioImport.importBackups(
-            backups, _holdings.value, _watchlist.value, _shareholderBenefits.value,
-            _yieldExcludedCodes.value, _stockClimateOverrides.value, _dividendHistoryOverrides.value
-        )
-        _shareholderBenefits.value = imported.benefits
-        _yieldExcludedCodes.value = imported.excludedCodes
-        _stockClimateOverrides.value = imported.climates
-        _dividendHistoryOverrides.value = imported.dividendHistory
-        imported.watchlist?.let {
-            watchlistLoadFailed = false
-            _watchlist.value = it
+    private fun restoreState() = RestorePortfolioState(_holdings.value, _watchlist.value, _shareholderBenefits.value,
+        _yieldExcludedCodes.value, _stockClimateOverrides.value, _dividendHistoryOverrides.value)
+
+    /** No writes, network requests or mutations while displaying the confirmation. */
+    suspend fun previewDvmRestore(backups: List<DvmBackupPreview>, source: RestoreSource): PortfolioRestorePreview =
+        withContext(Dispatchers.Main.immediate) {
+            restoration.await()
+            check(!holdingsLoadFailed && !watchlistLoadFailed) { "端末の既存データを読み込めません。復元前に確認してください。" }
+            val before = restoreState()
+            val token = withContext(Dispatchers.IO) { localImportStore.portfolioRestoreToken() }
+            if (restoreState() != before) throw StaleRestorePreviewException()
+            withContext(Dispatchers.Default) { portfolioImport.preview(backups, source, before, token) }
         }
-        finishPortfolioImport(imported.holdings)
+
+    suspend fun applyDvmRestore(preview: PortfolioRestorePreview) = withContext(Dispatchers.Main.immediate) {
+        restoration.await()
+        if (preview.fxConflicts > 0) throw AcquisitionJpyBasisConflictException()
+        // Let existing edits finish, instead of cancelling pending durable writes.
+        shareholderBenefitsSaveJob?.join()
+        stockClimateSaveJob?.join()
+        yieldExcludedSaveJob?.join()
+        val newlyHeld = saveMutex.withLock {
+            dividendHistoryOverrideSaveMutex.withLock {
+                if (!preview.isActive() || holdingsLoadFailed || watchlistLoadFailed || restoreState() != preview.before) throw StaleRestorePreviewException()
+                // The old import path persisted runtime-normalized holdings. Preserve those identity/price semantics
+                // so the recovery fingerprint survives an unchanged ViewModel restart.
+                val prices = marketQuoteCache.readCachedPrices()
+                val dividends = marketQuoteCache.readCachedDividendsPerShare()
+                val noDividend = marketQuoteCache.readCachedNoDividendCodes()
+                val dividendStatus = marketQuoteCache.readCachedDividendStatusCodes()
+                val yields = marketQuoteCache.readCachedYieldRates()
+                val yahooYields = marketQuoteCache.readCachedYfinanceYieldRates()
+                val persistedNext = preview.next.copy(
+                    holdings = preview.next.holdings.map { runtimeHolding(it, prices, dividends, noDividend, dividendStatus, yields, yahooYields) },
+                    watchlist = preview.next.watchlist.map { it.copy(name = japaneseDisplayName(it.code, it.name), price = prices[it.code.uppercase(java.util.Locale.ROOT)] ?: it.price) }
+                )
+                val prepared = try { withContext(Dispatchers.IO) { portfolioImport.prepare(preview, persistedNext) } }
+                    catch (_: RestoreStorageChangedException) { throw StaleRestorePreviewException() }
+                // The final check and primary commit/publish run without a suspension on Main. Encryption
+                // and merge preparation are off Main; the single small-in-normal-use atomic write is explicit.
+                if (!preview.isActive() || restoreState() != preview.before || !localImportStore.commitPortfolioRestore(prepared)) throw StaleRestorePreviewException()
+                val previousCodes = preview.before.holdings.filter { it.shares > 0 }.map { normalizedSecurityCode(it.code) }.toSet()
+                invalidateDeletionUndo()
+                publishRestoredState(persistedNext)
+                persistedNext.holdings.filter { it.shares > 0 && normalizedSecurityCode(it.code) !in previousCodes }
+            }
+        }
+        // Derived portable backup failures stay pending; the confirmed primary transaction remains committed.
+        withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackup() }
+        applyCachedDividendMonths()
+        refreshRuntimeValues()
+        if (newlyHeld.isNotEmpty()) scheduleAddedHoldingDataFetch(newlyHeld, forceRefresh = false)
+        refreshAssetManagementData()
+        Unit
+    }
+
+    private fun publishRestoredState(state: RestorePortfolioState) {
+        holdingsLoadFailed = false
+        watchlistLoadFailed = false
+        hasRestoredLocalHoldings = true
+        _holdings.value = state.holdings
+        _watchlist.value = state.watchlist
+        _shareholderBenefits.value = state.benefits
+        _yieldExcludedCodes.value = state.excludedCodes
+        _stockClimateOverrides.value = state.climates
+        _dividendHistoryOverrides.value = state.history
+    }
+
+    /** Used by the explicitly confirmed recovery action only, never during preview/startup. */
+    fun hasPreRestoreRecovery(): Boolean = localImportStore.hasPreRestoreRecovery()
+
+    suspend fun recoverPreviousDvmRestore(): Boolean = withContext(Dispatchers.Main.immediate) {
+        restoration.await()
+        shareholderBenefitsSaveJob?.join()
+        stockClimateSaveJob?.join()
+        yieldExcludedSaveJob?.join()
+        val restored = saveMutex.withLock {
+            dividendHistoryOverrideSaveMutex.withLock recover@{
+                // A pending UI edit might not have reached disk yet. Do not roll it back.
+                if (!restoreState().sameEditableFields(readRestoredState())) return@recover false
+                if (!localImportStore.recoverPreRestorePortfolio()) return@recover false
+                invalidateDeletionUndo()
+                publishRestoredState(readRestoredState())
+                true
+            }
+        }
+        if (restored) {
+            withContext(Dispatchers.IO) { localImportStore.retryPendingAutoBackup() }
+            applyCachedDividendMonths()
+            refreshRuntimeValues()
+        }
+        restored
+    }
+
+    private fun readRestoredState() = RestorePortfolioState(
+        localImportStore.loadHoldings().orEmpty(), localImportStore.loadWatchlist().orEmpty(),
+        localImportStore.loadShareholderBenefits(), localImportStore.loadYieldExcludedCodes(),
+        localImportStore.loadStockClimateOverrides(), localImportStore.loadDividendHistoryOverrides()
+    )
+
+    private fun RestorePortfolioState.sameEditableFields(other: RestorePortfolioState): Boolean {
+        fun holdingFields(h: Holding) = listOf(h.id, h.code, h.name, h.market, h.category, h.currency, h.price, h.shares, h.acqPrice, h.dividendType, h.accountType, h.taxFreeShares, h.acquisitionJpyBasis)
+        fun watchFields(w: WatchlistStock) = listOf(w.code, w.name, w.market, w.category, w.currency, w.price, w.targetYield, w.alertEnabled, w.defaultShares, w.desc, w.badge)
+        return holdings.map(::holdingFields) == other.holdings.map(::holdingFields) &&
+            watchlist.map(::watchFields) == other.watchlist.map(::watchFields) && benefits == other.benefits &&
+            excludedCodes == other.excludedCodes && climates == other.climates && history == other.history
+    }
+
+    /** Legacy test/internal call: normal UI entrypoints use explicit preview then confirmation. */
+    suspend fun importDvmBackups(backups: List<DvmBackupPreview>) {
+        applyDvmRestore(previewDvmRestore(backups, RestoreSource("旧形式バックアップ")))
     }
 
     private suspend fun finishPortfolioImport(next: List<Holding>) {
@@ -2576,22 +2694,101 @@ class DividendViewModel @JvmOverloads constructor(
         code: String,
         shares: Int,
         acqPrice: Double,
-        currentPrice: Double? = null
+        currentPrice: Double? = null,
+        taxFreeShares: Int? = null,
+        expectedQuantity: Pair<Int, Int>? = null
     ): Boolean {
         if (!restoration.isCompleted || holdingsLoadFailed) return false
         if (shares < 0 || !PortfolioMath.validMoney(acqPrice) ||
             (currentPrice != null && !PortfolioMath.validMoney(currentPrice))) return false
-        val existing = _holdings.value.firstOrNull { it.code.equals(code, true) } ?: return false
+        val existing = _holdings.value.singleOrNull { it.code.equals(code, true) } ?: return false
         if (!PortfolioMath.hasValidMoneyBasis(existing.category, existing.currency)) return false
+        if (expectedQuantity != null && expectedQuantity != (existing.shares to existing.effectiveTaxFreeShares)) return false
+        val free = existing.taxFreeSharesAfterQuantityEdit(shares, taxFreeShares) ?: return false
         updatePortfolio(_holdings.value.map { holding ->
-            if (!holding.code.equals(code, true)) holding else {
-                val free = if (holding.shares > 0) (shares.toDouble() * holding.effectiveTaxFreeShares / holding.shares).toInt() else 0
+            if (holding.id != existing.id) holding else {
                 holding.copy(shares = shares, acqPrice = acqPrice, price = currentPrice ?: holding.price,
                     taxFreeShares = free
-                ).refreshPayout()
+                ).reconcileAcquisitionJpyBasis().refreshPayout()
             }
         })
         return true
+    }
+
+    /** Local-only edit: compare acquisition identity and prior record, not transient quotes. */
+    fun updateAcquisitionJpyBasis(expected: Holding, totalJpy: Double?): Boolean {
+        if (!restoration.isCompleted || holdingsLoadFailed) return false
+        val current = _holdings.value.singleOrNull { it.id == expected.id } ?: return false
+        if (current.code != expected.code || current.category != expected.category ||
+            current.currency != expected.currency || current.shares != expected.shares ||
+            current.acqPrice != expected.acqPrice || current.effectiveTaxFreeShares != expected.effectiveTaxFreeShares ||
+            current.acquisitionJpyBasis != expected.acquisitionJpyBasis) return false
+        if (current.category != Category.US || current.currency != "$" || current.shares <= 0) return false
+        val basis = if (totalJpy == null) null else AcquisitionJpyBasis.record(current, totalJpy) ?: return false
+        updatePortfolio(_holdings.value.map { if (it.id == current.id) it.copy(acquisitionJpyBasis = basis) else it })
+        return true
+    }
+
+    private val deletionUndoQueue = DeletionUndoQueue(nowMillis = { android.os.SystemClock.elapsedRealtime() })
+    val pendingDeletionUndo = deletionUndoQueue.entries
+    private val _deletionUndoRestorations = kotlinx.coroutines.flow.MutableSharedFlow<DeletedPortfolioItem>(extraBufferCapacity = 8)
+    val deletionUndoRestorations = _deletionUndoRestorations.asSharedFlow()
+    private var undoExpiryJob: Job? = null
+    @Volatile private var deletionUndoResetting = false
+
+    private fun enqueueDeletionUndo(item: DeletedPortfolioItem) {
+        deletionUndoQueue.offer(item)
+        if (undoExpiryJob?.isActive != true) undoExpiryJob = viewModelScope.launch {
+            while (true) {
+                val wait = deletionUndoQueue.nextExpiryMillis() ?: break
+                delay(wait.coerceAtLeast(1L))
+                deletionUndoQueue.expire()
+            }
+        }
+    }
+
+    private fun invalidateDeletionUndo() {
+        deletionUndoQueue.clear()
+        undoExpiryJob?.cancel()
+        undoExpiryJob = null
+    }
+
+    fun deletionUndoRemainingMillis(token: Long): Long = deletionUndoQueue.remainingMillis(token)
+    fun dismissDeletionUndo(token: Long) = deletionUndoQueue.dismiss(token)
+    fun expireDeletionUndo() = deletionUndoQueue.expire()
+
+    /** The confirmation captured the user-controlled fields. Use the latest exact record as the undo snapshot. */
+    fun deleteHoldingWithUndo(expected: Holding): Holding? {
+        if (deletionUndoResetting || !restoration.isCompleted || holdingsLoadFailed) return null
+        val before = _holdings.value
+        val index = before.indexOfFirst { it.id == expected.id }
+        val actual = before.getOrNull(index) ?: return null
+        if (!actual.matchesDeletionConfirmation(expected)) {
+            _saveError.value = "保有情報が変更されました。削除する銘柄をもう一度確認してください。"
+            return null
+        }
+        if (!removeHolding(actual.id)) return null
+        enqueueDeletionUndo(DeletedPortfolioItem.Held(actual, index))
+        return actual
+    }
+
+    fun deleteWatchlistWithUndo(code: String, visibleNextCode: String? = null): WatchlistStock? {
+        if (deletionUndoResetting || !restoration.isCompleted || watchlistLoadFailed) return null
+        val index = _watchlist.value.indexOfFirst { it.code.equals(code, true) }
+        val removed = removeWatchlistStock(code) ?: return null
+        enqueueDeletionUndo(DeletedPortfolioItem.Watched(removed, index.coerceAtLeast(0), visibleNextCode))
+        return removed
+    }
+
+    fun undoDeletion(token: Long): Boolean {
+        val item = deletionUndoQueue.consume(token) ?: return false
+        val restored = !deletionUndoResetting && when (item) {
+            is DeletedPortfolioItem.Held -> restoreHoldingAt(item.holding, item.originalIndex, scheduleNewHoldingData = false)
+            is DeletedPortfolioItem.Watched -> watchlistEditor.restoreWatchlistStock(item.stock, item.originalIndex)
+        }
+        if (restored) _deletionUndoRestorations.tryEmit(item)
+        else _saveError.value = "銘柄の状態が変更されたため、元に戻せませんでした。既存のデータは変更していません。"
+        return restored
     }
 
     fun removeHolding(id: String): Boolean {
@@ -2602,12 +2799,16 @@ class DividendViewModel @JvmOverloads constructor(
         return true
     }
 
-    fun restoreHolding(holding: Holding): Boolean {
-        if (!restoration.isCompleted || holdingsLoadFailed) return false
+    fun restoreHolding(holding: Holding): Boolean = restoreHoldingAt(holding, null)
+
+    private fun restoreHoldingAt(holding: Holding, originalIndex: Int?, scheduleNewHoldingData: Boolean = true): Boolean {
+        if (!restoration.isCompleted || holdingsLoadFailed || deletionUndoResetting) return false
         if (!PortfolioMath.hasValidMoneyBasis(holding.category, holding.currency) ||
             !listOf(holding.price, holding.acqPrice, holding.dps).all(PortfolioMath::validMoney)) return false
-        if (_holdings.value.any { it.id == holding.id || it.code.equals(holding.code, true) }) return false
-        updatePortfolio(_holdings.value + holding)
+        if (_holdings.value.any { it.id == holding.id || it.code.equals(holding.code, true) ||
+                (it.category == Category.JAPAN && holding.category == Category.JAPAN && normalizedSecurityCode(it.code) == normalizedSecurityCode(holding.code)) }) return false
+        val current = _holdings.value
+        updatePortfolio(current.toMutableList().apply { add(originalIndex?.coerceIn(0, size) ?: size, holding) }, scheduleNewHoldingData = scheduleNewHoldingData)
         return true
     }
 
@@ -2687,6 +2888,9 @@ class DividendViewModel @JvmOverloads constructor(
 
     suspend fun resetLocalData() {
         restoration.await()
+        deletionUndoResetting = true
+        invalidateDeletionUndo()
+        try {
         yieldExcludedSaveJob?.cancel()
         synchronized(financialGenerationLock) { dataGeneration.incrementAndGet() }
         notificationMutex.withLock {
@@ -2731,6 +2935,10 @@ class DividendViewModel @JvmOverloads constructor(
             _exchangeRateError.value = null
             _saveError.value = null
         }
+        }
+        } finally {
+            invalidateDeletionUndo()
+            deletionUndoResetting = false
         }
     }
 

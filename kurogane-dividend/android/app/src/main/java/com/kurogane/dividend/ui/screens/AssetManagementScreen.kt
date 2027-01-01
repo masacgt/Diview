@@ -1,9 +1,10 @@
 package com.kurogane.dividend.ui.screens
 
 import com.kurogane.dividend.ui.components.AdaptiveRow
+import com.kurogane.dividend.ui.components.MarketFreshnessStrip
+import com.kurogane.dividend.model.MarketFreshness
+import com.kurogane.dividend.model.FreshnessPosition
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
-import com.kurogane.dividend.ui.components.DiviewSnackbarTone
-import com.kurogane.dividend.ui.components.showDiviewSnackbar
 import androidx.compose.ui.res.stringResource
 import com.kurogane.dividend.R
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,6 +52,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kurogane.dividend.model.AssetEmptyState
+import com.kurogane.dividend.model.assetEmptyState
+import com.kurogane.dividend.ui.components.FirstUseGuideDialog
 import com.kurogane.dividend.model.Category
 import com.kurogane.dividend.model.Holding
 import com.kurogane.dividend.ui.theme.*
@@ -78,14 +82,29 @@ fun AssetManagementScreen(
     onNavigateToDetail: (String) -> Unit = {},
     onOpenAddHolding: (String) -> Unit = {},
     onOpenHoldingRegistration: (String) -> Unit = onOpenAddHolding,
-    pendingRestoreHolding: Holding? = null,
-    onPendingRestoreHoldingConsumed: () -> Unit = {},
     sharedSnackbarHostState: SnackbarHostState? = null
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
     var holdingsRestored by remember(viewModel) { mutableStateOf(false) }
     val holdingsSnapshot by viewModel.holdings.collectAsStateWithLifecycle()
+    val holdingsRestoreFailed by viewModel.holdingsRestoreFailed.collectAsStateWithLifecycle()
+    var showFirstUseGuide by remember { mutableStateOf(false) }
+    if (showFirstUseGuide) {
+        FirstUseGuideDialog(
+            onDismiss = { showFirstUseGuide = false },
+            onRegister = { onOpenAddHolding("") }
+        )
+    }
+    var editingAcquisitionJpy by remember { mutableStateOf<Holding?>(null) }
+    editingAcquisitionJpy?.let { expected ->
+        com.kurogane.dividend.ui.components.AcquisitionJpyBasisDialog(
+            expected, onSave = { viewModel.updateAcquisitionJpyBasis(expected, it) },
+            onDismiss = { editingAcquisitionJpy = null }
+        )
+    }
     val listingData by viewModel.cloudflareSecurityData.collectAsStateWithLifecycle()
+    val freshnessQuotes by viewModel.publishedJapaneseQuotes.collectAsStateWithLifecycle()
+    val freshnessFinancials by viewModel.financialData.collectAsStateWithLifecycle()
     val reviewCodes = listingData.filterValues { com.kurogane.dividend.data.isIdentityQuarantined(it.identityStatus) || it.listingStatus == "inactive" }.keys
     val hasOldHoldingPrices = holdingsSnapshot.any { com.kurogane.dividend.data.normalizeJapaneseSecurityCode(it.code) in reviewCodes }
     val hasMissingJapaneseHoldingPrices = remember(viewModel, holdingsSnapshot) {
@@ -139,12 +158,14 @@ fun AssetManagementScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var quickEditHolding by remember { mutableStateOf<Holding?>(null) }
     var revealedHoldingId by remember { mutableStateOf<String?>(null) }
+    var holdingToConfirmDeletion by remember { mutableStateOf<Holding?>(null) }
     var exitingHoldings by remember { mutableStateOf<List<Holding>>(emptyList()) }
     var exitingNextHoldingIds by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
     var restoringHoldingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pendingRestoreScrollHoldingId by remember { mutableStateOf<String?>(null) }
     val localSnackbarHostState = remember { SnackbarHostState() }
     val snackbarHostState = sharedSnackbarHostState ?: localSnackbarHostState
+    if (sharedSnackbarHostState == null) com.kurogane.dividend.ui.components.DeletionUndoPresenter(viewModel, snackbarHostState)
     val screenScope = rememberCoroutineScope()
     val deleteActionWidth = 112.dp
     val deleteActionVisibleWidth = 80.dp
@@ -202,53 +223,49 @@ fun AssetManagementScreen(
         }
     }
 
-    fun restoreHoldingWithAnimation(holding: Holding): Boolean {
-        restoringHoldingIds = restoringHoldingIds + holding.id
-        if (viewModel.restoreHolding(holding)) {
-            pendingRestoreScrollHoldingId = holding.id
-            screenScope.launch {
-                kotlinx.coroutines.delay(600)
-                restoringHoldingIds = restoringHoldingIds - holding.id
+    LaunchedEffect(viewModel) {
+        viewModel.deletionUndoRestorations.collect { item ->
+            if (item is com.kurogane.dividend.viewmodel.DeletedPortfolioItem.Held) {
+                val holding = item.holding
+                // Undo is now available immediately, including before the 420ms exit animation completes.
+                exitingHoldings = exitingHoldings.filterNot { it.id == holding.id }
+                exitingNextHoldingIds = exitingNextHoldingIds - holding.id
+                restoringHoldingIds = restoringHoldingIds + holding.id
+                pendingRestoreScrollHoldingId = holding.id
+                screenScope.launch {
+                    kotlinx.coroutines.delay(600)
+                    restoringHoldingIds = restoringHoldingIds - holding.id
+                }
             }
-            return true
         }
-        restoringHoldingIds = restoringHoldingIds - holding.id
-        return false
-    }
-
-    suspend fun showDeletionSnackbar(holding: Holding) {
-        val result = snackbarHostState.showDiviewSnackbar(
-            message = "${viewModel.japaneseDisplayName(holding.code, holding.name)}を保有銘柄から削除しました",
-            actionLabel = "元に戻す",
-            withDismissAction = true,
-            duration = SnackbarDuration.Short,
-            tone = DiviewSnackbarTone.Success
-        )
-        if (result == SnackbarResult.ActionPerformed) restoreHoldingWithAnimation(holding)
     }
 
     fun deleteHolding(holding: Holding) {
         revealedHoldingId = null
         val indexBeforeDeletion = displayedHoldings.indexOfFirst { it.id == holding.id }
         val nextHoldingId = displayedHoldings.getOrNull(indexBeforeDeletion + 1)?.id
-        if (!viewModel.removeHolding(holding.id)) return
-        exitingNextHoldingIds = exitingNextHoldingIds + (holding.id to nextHoldingId)
-        exitingHoldings = exitingHoldings + holding
+        val deleted = viewModel.deleteHoldingWithUndo(holding) ?: return
+        exitingNextHoldingIds = exitingNextHoldingIds + (deleted.id to nextHoldingId)
+        exitingHoldings = exitingHoldings + deleted
         screenScope.launch {
             kotlinx.coroutines.delay(420)
-            exitingHoldings = exitingHoldings.filterNot { it.id == holding.id }
-            exitingNextHoldingIds = exitingNextHoldingIds - holding.id
-        }
-        screenScope.launch {
-            kotlinx.coroutines.delay(900)
-            showDeletionSnackbar(holding)
+            exitingHoldings = exitingHoldings.filterNot { it.id == deleted.id }
+            exitingNextHoldingIds = exitingNextHoldingIds - deleted.id
         }
     }
 
-    LaunchedEffect(pendingRestoreHolding) {
-        val holding = pendingRestoreHolding ?: return@LaunchedEffect
-        restoreHoldingWithAnimation(holding)
-        onPendingRestoreHoldingConsumed()
+    holdingToConfirmDeletion?.let { expected ->
+        AlertDialog(
+            onDismissRequest = { holdingToConfirmDeletion = null; revealedHoldingId = null },
+            title = { Text("保有銘柄を削除しますか？", color = OnSurface, fontWeight = FontWeight.Bold) },
+            text = { Text("${expected.name}（${expected.code}）を保有銘柄から削除します。", color = OnSurfaceVariant) },
+            confirmButton = { TextButton(modifier = Modifier.testTag("confirm_holding_deletion"), onClick = {
+                holdingToConfirmDeletion = null
+                deleteHolding(expected)
+            }) { Text("削除", color = ErrorRed, fontWeight = FontWeight.Bold) } },
+            dismissButton = { TextButton(onClick = { holdingToConfirmDeletion = null; revealedHoldingId = null }) { Text(stringResource(R.string.cancel), color = OnSurfaceVariant) } },
+            containerColor = SurfaceContainer
+        )
     }
 
     fun getSortLabel(): String {
@@ -328,6 +345,14 @@ fun AssetManagementScreen(
             // ================= TOTAL ASSET HERO CARD =================
             item(key = "asset_summary", contentType = "summary") {
                 val summary by viewModel.assetManagementSummary.collectAsStateWithLifecycle()
+                val freshnessNow = java.time.ZonedDateTime.now(com.kurogane.dividend.time.JapanMarketDate.zone)
+                val freshnessResponse = viewModel.marketCatalogResponseAtForDisplay()
+                val freshness = remember(holdingsSnapshot, freshnessQuotes, listingData, freshnessFinancials, freshnessResponse, freshnessNow.hour, freshnessNow.toLocalDate()) {
+                    val active = holdingsSnapshot.filter { it.shares > 0 }
+                    MarketFreshness.portfolio(active.filter { it.category == Category.JAPAN }.map { FreshnessPosition(it.code, it.price) },
+                        active.count { it.category != Category.JAPAN }, freshnessQuotes, listingData, freshnessFinancials, freshnessNow, catalogResponseAtMillis = freshnessResponse)
+                }
+                MarketFreshnessStrip(freshness, "asset_market_freshness")
                 if (hasOldHoldingPrices) Text("要確認の銘柄があり、資産評価・利回りには保存済みの過去データが含まれます。",
                     color = OnSurfaceVariant, fontSize = AppTextSize.caption)
                 val totalAssetsVal = summary.totalAssets
@@ -392,7 +417,9 @@ fun AssetManagementScreen(
                                     Spacer(modifier = Modifier.width(3.dp))
                                     val gainText = if (isPrivacyActive) "+¥••••••" else if (summary.hasMissingValuation) "損益未取得" else {
                                         val sign = if (totalGainVal >= 0) "+" else ""
-                                        "$sign¥${javaCurrencyFormat.format(totalGainVal.toLong())} ($sign${String.format(java.util.Locale.JAPAN, "%.1f", gainPctVal)}%)"
+                                        val amount = "$sign¥${javaCurrencyFormat.format(totalGainVal.toLong())}"
+                                        if (totalCostVal <= 0.0 && holdingsSnapshot.any { it.recordedAcquisitionJpy != null }) "$amount（率未取得）"
+                                        else "$amount ($sign${String.format(java.util.Locale.JAPAN, "%.1f", gainPctVal)}%)"
                                     }
                                     Text(gainText, fontSize = AppTextSize.dense, fontWeight = FontWeight.ExtraBold, color = if (totalGainVal >= 0) StatusSuccess else ErrorRed)
                                 }
@@ -425,6 +452,11 @@ fun AssetManagementScreen(
                             fontWeight = FontWeight.Medium,
                             color = SoftGray
                         )
+                        if (holdingsSnapshot.any(com.kurogane.dividend.model.HoldingFxGain::needsAcquisitionFx)) {
+                            Text(com.kurogane.dividend.model.HoldingFxGain.PORTFOLIO_REFERENCE_NOTE, fontSize = AppTextSize.dense, color = OnSurfaceVariant)
+                        } else if (holdingsSnapshot.any { it.recordedAcquisitionJpy != null }) {
+                            Text("米国株は登録された取得円額を使用（為替差込み）", fontSize = AppTextSize.dense, color = OnSurfaceVariant)
+                        }
                         if (summary.hasMissingValuation) {
                             Text("価格または為替が未取得の銘柄があります", fontSize = AppTextSize.dense, color = OnSurfaceVariant)
                         }
@@ -736,10 +768,36 @@ fun AssetManagementScreen(
                         border = BorderStroke(1.dp, BorderBlue)
                     ) {
                         Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            val hasFilters = selectedMonth != null || selectedCategory != null || searchQuery.isNotEmpty()
+                            val currentReadiness = viewModel.currentAssetHoldingsReadiness()
+                            val emptyState = assetEmptyState(
+                                restored = holdingsRestored && currentReadiness.restored,
+                                listReady = listItemsSnapshot != null,
+                                hasRegisteredHoldings = holdingsSnapshot.isNotEmpty() || currentReadiness.hasRegisteredHoldings,
+                                hasActiveFilters = hasFilters,
+                                loadFailed = holdingsRestoreFailed || currentReadiness.loadFailed
+                            )
+                            val title = when (emptyState) {
+                                AssetEmptyState.LOADING -> R.string.asset_empty_loading
+                                AssetEmptyState.RECOVERY_REQUIRED -> R.string.asset_empty_recovery
+                                AssetEmptyState.UNREGISTERED -> R.string.asset_empty_unregistered
+                                AssetEmptyState.FILTERED -> R.string.asset_management_text_9
+                                AssetEmptyState.UNAVAILABLE -> R.string.asset_empty_unavailable
+                            }
+                            val description = when (emptyState) {
+                                AssetEmptyState.LOADING -> stringResource(R.string.asset_empty_loading_description)
+                                AssetEmptyState.RECOVERY_REQUIRED -> stringResource(R.string.asset_empty_recovery_description)
+                                AssetEmptyState.UNREGISTERED -> stringResource(R.string.asset_empty_unregistered_description)
+                                AssetEmptyState.FILTERED -> {
+                                    if (selectedMonth != null) resources.getString(R.string.asset_management_label_17, selectedMonth.toString())
+                                    else stringResource(R.string.asset_management_label_18)
+                                }
+                                AssetEmptyState.UNAVAILABLE -> stringResource(R.string.asset_empty_unavailable_description)
+                            }
                             Icon(Icons.Default.EventBusy, contentDescription = null, tint = SoftGray, modifier = Modifier.size(32.dp))
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                stringResource(R.string.asset_management_text_9),
+                                stringResource(title),
                                 modifier = Modifier.fillMaxWidth(),
                                 color = OnSurface,
                                 fontWeight = FontWeight.Bold,
@@ -747,11 +805,34 @@ fun AssetManagementScreen(
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                if (selectedMonth != null) resources.getString(R.string.asset_management_label_17, (selectedMonth).toString()) else resources.getString(R.string.asset_management_label_18),
+                                description,
                                 color = SoftGray,
                                 fontSize = AppTextSize.dense,
                                 textAlign = TextAlign.Center
                             )
+                            when (emptyState) {
+                                AssetEmptyState.UNREGISTERED -> {
+                                    Spacer(Modifier.height(8.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (viewModel.currentAssetHoldingsReadiness().canOpenFirstUse) showFirstUseGuide = true
+                                        },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("asset_first_use")
+                                    ) { Text(stringResource(R.string.first_use_title)) }
+                                }
+                                AssetEmptyState.FILTERED -> {
+                                    Spacer(Modifier.height(8.dp))
+                                    TextButton(
+                                        onClick = {
+                                            searchQuery = ""
+                                            selectedMonth?.let(viewModel::selectMonth)
+                                            viewModel.selectCategory(null)
+                                        },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("asset_clear_empty_filters")
+                                    ) { Text(stringResource(R.string.asset_empty_clear_filters)) }
+                                }
+                                else -> Unit
+                            }
                         }
                     }
                 }
@@ -822,6 +903,7 @@ fun AssetManagementScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .testTag("holding_card_${holding.id}")
                             .animateItemPlacement(animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing))
                     ) {
                         Box(
@@ -840,7 +922,7 @@ fun AssetManagementScreen(
                                 contentAlignment = Alignment.CenterEnd
                             ) {
                                 Surface(
-                                    onClick = { deleteHolding(holding) },
+                                    onClick = { holdingToConfirmDeletion = holding },
                                     modifier = Modifier.width(deleteActionWidth).fillMaxHeight(),
                                     shape = RoundedCornerShape(0.dp),
                                     color = ErrorRed
@@ -988,12 +1070,34 @@ fun AssetManagementScreen(
                                     )
                                     val sign = if (diff >= 0) "+" else ""
                                     Text(
-                                        if (holding.valuationJpy == null && holding.shares > 0) "損益未取得" else stringResource(R.string.asset_management_1_s_2_s_3_s_4_s , sign, javaCurrencyFormat.format(diff.toLong()), sign, String.format(java.util.Locale.JAPAN, "%.1f", diffPct)),
+                                        if (holding.valuationJpy == null && holding.shares > 0) "損益未取得"
+                                        else if (holding.recordedAcquisitionJpy == 0.0) "$sign¥${javaCurrencyFormat.format(diff.toLong())}（率未取得）"
+                                        else stringResource(R.string.asset_management_1_s_2_s_3_s_4_s , sign, javaCurrencyFormat.format(diff.toLong()), sign, String.format(java.util.Locale.JAPAN, "%.1f", diffPct)),
                                         fontWeight = FontWeight.Bold,
                                         color = if (diff >= 0) StatusSuccess else ErrorRed,
                                         fontSize = AppTextSize.dense,
                                         fontFamily = AppNumericFontFamily
                                     )
+                                    if (holding.category == Category.US && holding.currency == "$" && holding.shares > 0) {
+                                        Text(when {
+                                            holding.recordedAcquisitionJpy != null -> "為替差込み（登録取得円額）"
+                                            holding.acquisitionJpyBasis != null -> "取得円額要再確認・参考損益"
+                                            else -> com.kurogane.dividend.model.HoldingFxGain.HOLDING_REFERENCE_NOTE
+                                        }, color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                        if (!isPrivacyActive) {
+                                            TextButton(onClick = { editingAcquisitionJpy = holding },
+                                                modifier = Modifier.testTag("edit_acquisition_jpy_" + holding.id)) {
+                                                Text(if (holding.acquisitionJpyBasis == null) "取得円額を登録" else "取得円額を確認・編集",
+                                                    fontSize = AppTextSize.caption)
+                                            }
+                                            val fxGain = com.kurogane.dividend.model.HoldingFxGain.summarize(holding)?.fxComponentJpy
+                                            if (holding.recordedAcquisitionJpy != null && fxGain != null) {
+                                                Text("為替差 " + (if (fxGain >= 0) "+" else "-") + "¥" +
+                                                    javaCurrencyFormat.format(kotlin.math.abs(fxGain).toLong()),
+                                                    color = OnSurfaceVariant, fontSize = AppTextSize.caption)
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -1007,13 +1111,13 @@ fun AssetManagementScreen(
                                 latestDividendChange >= 0.0 -> NeonGreenLight
                                 else -> ErrorRed
                             }
-                            val yieldValue = if (!holding.hasKnownAnnualDividend || (calculationBasis == "cost" && holding.acqPrice <= 0.0) || (calculationBasis != "cost" && holding.price <= 0.0)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
+                            val yieldValue = if (!holding.hasKnownAnnualDividend || (calculationBasis == "cost" && !holding.hasUsableYieldOnCost) || (calculationBasis != "cost" && holding.price <= 0.0)) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
                                 if (calculationBasis == "cost") holding.liveYoc else holding.liveYield,
                                 holding.isNoDividendConfirmed
                             )
                             val yieldDetail = resources.getString(
                                 R.string.asset_management_acquisition_yield_detail,
-                                if (!holding.hasKnownAnnualDividend || holding.acqPrice <= 0.0) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
+                                if (!holding.hasKnownAnnualDividend || !holding.hasUsableYieldOnCost) "未取得" else com.kurogane.dividend.model.formatDividendYieldDisplay(
                                     holding.liveYoc,
                                     holding.isNoDividendConfirmed
                                 ).replace('%', '％')
@@ -1393,13 +1497,18 @@ fun AssetManagementScreen(
                 Button(
                     onClick = {
                         if (stockCode.isNotEmpty() && shareCount.isNotEmpty() && acqPrice.isNotEmpty()) {
-                            val shares = shareCount.toIntOrNull() ?: 100
-                            val price = acqPrice.toDoubleOrNull() ?: 2500.0
-                            viewModel.updateHolding(stockCode, shares, price)
-                            showAddAssetModal = false
-                            stockCode = ""
-                            shareCount = ""
-                            acqPrice = ""
+                            val shares = shareCount.toIntOrNull()
+                            val price = acqPrice.toDoubleOrNull()
+                            if (shares != null && price != null && viewModel.updateHolding(stockCode, shares, price)) {
+                                showAddAssetModal = false
+                                stockCode = ""
+                                shareCount = ""
+                                acqPrice = ""
+                            } else if (shares != null && price != null) {
+                                // The legacy editor cannot allocate mixed accounts. Use the account editor instead.
+                                showAddAssetModal = false
+                                onOpenHoldingRegistration(stockCode)
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = NeonGreen),

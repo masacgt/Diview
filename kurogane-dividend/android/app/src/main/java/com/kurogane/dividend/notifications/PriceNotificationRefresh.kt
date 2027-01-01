@@ -16,6 +16,7 @@ internal class PriceNotificationRefresh(
         val quotes: Map<String, CachedNotificationPrice>,
         val retry: Boolean = false,
         val retryAfterSeconds: Long = 0,
+        val diagnosticResult: NotificationCheckResult = NotificationCheckResult.DATA_CHECKED,
     )
 
     suspend fun run(
@@ -29,7 +30,8 @@ internal class PriceNotificationRefresh(
 
         val original = currentQuotes()
         val missing = codes.distinct().filterNot(original::containsKey)
-        if (missing.isEmpty() || !mayFetch || !canContinue()) return Outcome(original)
+        if (missing.isEmpty()) return Outcome(original)
+        if (!mayFetch || !canContinue()) return Outcome(original, diagnosticResult = NotificationCheckResult.DATA_PARTIAL)
 
         val snapshot = try {
             fetch(missing, sessionDate)
@@ -39,20 +41,23 @@ internal class PriceNotificationRefresh(
             val http = error as? MarketHttpException
             val retryable = http == null || http.status == 408 || http.status == 425 ||
                 http.status == 429 || http.status in 500..599
-            return Outcome(currentQuotes(), retryable, http?.retryAfterSeconds ?: 0)
+            return Outcome(currentQuotes(), retryable, http?.retryAfterSeconds ?: 0, NotificationCheckResult.FAILED)
         }
-        if (!canContinue()) return Outcome(currentQuotes())
+        if (!canContinue()) return Outcome(currentQuotes(), diagnosticResult = NotificationCheckResult.NOT_AVAILABLE)
         if (snapshot.marketDataDate != requestedDate) {
-            return Outcome(currentQuotes(), retry = true, retryAfterSeconds = snapshot.retryAfterSeconds ?: 0)
+            return Outcome(currentQuotes(), retry = true, retryAfterSeconds = snapshot.retryAfterSeconds ?: 0,
+                diagnosticResult = NotificationCheckResult.WAITING_FOR_DATA)
         }
 
         val freshlyPublished = snapshot.quotes.filter { (code, quote) ->
             code in missing && quote.quoteDate == requestedDate
         }
         if (freshlyPublished.isNotEmpty() && !save(snapshot.copy(quotes = freshlyPublished))) {
-            return Outcome(currentQuotes(), retry = true)
+            return Outcome(currentQuotes(), retry = true, diagnosticResult = NotificationCheckResult.FAILED)
         }
         val current = currentQuotes()
-        return Outcome(current, missing.any { it !in current }, snapshot.retryAfterSeconds ?: 0)
+        val incomplete = missing.any { it !in current }
+        return Outcome(current, incomplete, snapshot.retryAfterSeconds ?: 0,
+            if (incomplete) NotificationCheckResult.DATA_PARTIAL else NotificationCheckResult.DATA_CHECKED)
     }
 }

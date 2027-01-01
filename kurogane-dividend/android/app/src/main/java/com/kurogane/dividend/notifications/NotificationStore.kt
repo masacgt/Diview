@@ -50,6 +50,46 @@ class NotificationStore(context: Context) {
         settings()
     }
 
+    private fun diagnosticKey(kind: NotificationKind, refresh: Boolean) =
+        "diagnostic_${kind.name}_${if (refresh) "refresh" else "delivery"}"
+
+    internal fun beginCheck(kind: NotificationKind, refresh: Boolean = false, expected: NotificationSettings? = null): NotificationCheckToken? =
+        synchronized(lock) {
+            runCatching {
+                val current = settings()
+                if ((expected != null && current != expected) || !current.enabled(kind)) return@runCatching null
+                val token = NotificationCheckToken(kind, refresh, current, UUID.randomUUID().toString())
+                val row = JSONObject().put("id", token.id).put("at", System.currentTimeMillis())
+                    .put("result", NotificationCheckResult.RUNNING.name)
+                delivery.edit().putString(diagnosticKey(kind, refresh), row.toString()).apply()
+                token
+            }.getOrNull()
+        }
+
+    internal fun finishCheck(token: NotificationCheckToken?, result: NotificationCheckResult) {
+        if (token == null) return
+        synchronized(lock) {
+            runCatching {
+                val key = diagnosticKey(token.kind, token.refresh)
+                val row = JSONObject(delivery.getString(key, "{}") ?: "{}")
+                // A reset removes the key; a newer check replaces the token. Never recreate either.
+                if (row.optString("id") != token.id || row.optString("result") != NotificationCheckResult.RUNNING.name) return@runCatching
+                val finalResult = if (settings() != token.settings) NotificationCheckResult.CANCELLED else result
+                row.put("at", System.currentTimeMillis()).put("result", finalResult.name)
+                delivery.edit().putString(key, row.toString()).apply()
+            }
+        }
+    }
+
+    internal fun lastCheck(kind: NotificationKind, refresh: Boolean = false): NotificationCheckRecord? =
+        synchronized(lock) {
+            runCatching {
+                val row = JSONObject(delivery.getString(diagnosticKey(kind, refresh), "{}") ?: "{}")
+                val at = row.optLong("at")
+                if (at <= 0) null else NotificationCheckRecord(at, NotificationCheckResult.valueOf(row.getString("result")))
+            }.getOrNull()
+        }
+
     fun priceStates(): Map<String, PriceAlertState> = synchronized(lock) {
         val root = JSONObject(delivery.getString("prices", "{}") ?: "{}")
         buildMap {

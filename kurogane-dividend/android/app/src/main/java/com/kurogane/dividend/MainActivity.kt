@@ -81,10 +81,10 @@ import com.kurogane.dividend.ui.components.SearchSheet
 import com.kurogane.dividend.ui.components.AddHoldingSheet
 import com.kurogane.dividend.ui.components.NotificationHistorySheet
 import com.kurogane.dividend.ui.components.DiviewSnackbarHost
+import com.kurogane.dividend.ui.components.DeletionUndoPresenter
 import com.kurogane.dividend.ui.components.DiviewSnackbarTone
 import com.kurogane.dividend.ui.components.showDiviewSnackbar
 import com.kurogane.dividend.viewmodel.DividendViewModel
-import com.kurogane.dividend.model.Holding
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 class MainActivity : androidx.fragment.app.FragmentActivity() {
@@ -252,10 +252,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 var addHoldingOpenedFromStockDetail by remember { mutableStateOf(false) }
                 var prefilledAddHoldingCode by remember { mutableStateOf("") }
                 val stockDetailSnackbarHostState = remember { SnackbarHostState() }
-                var pendingRestoreHolding by remember { mutableStateOf<Holding?>(null) }
                 val scrollToTopRequests = remember { mutableStateMapOf<String, Int>() }
                 val saveError by viewModel.saveError.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
+                DeletionUndoPresenter(viewModel, snackbarHostState)
                 LaunchedEffect(saveError) {
                     saveError?.let {
                         snackbarHostState.showDiviewSnackbar(it, tone = DiviewSnackbarTone.Error)
@@ -564,8 +564,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                         prefilledAddHoldingCode = code
                                         showAddHoldingSheet = true
                                     },
-                                    pendingRestoreHolding = pendingRestoreHolding,
-                                    onPendingRestoreHoldingConsumed = { pendingRestoreHolding = null },
                                     sharedSnackbarHostState = snackbarHostState
                                 )
                             }
@@ -584,6 +582,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                 WatchlistScreen(
                                     viewModel = viewModel,
                                     scrollToTopRequest = scrollToTopRequests["watchlist"] ?: 0,
+                                    rootHandlesDeletionUndo = true,
                                     onNavigateToDetail = { code -> navController.navigate("detail/${android.net.Uri.encode(code)}") { launchSingleTop = true } },
                                     onOpenAddHolding = { code ->
                                         addHoldingOpenedFromStockDetail = false
@@ -608,10 +607,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                         viewModel.importCsvRows(rows, fields)
                                         navController.popBackStack()
                                     },
-                                    onImportDvm = { backups ->
-                                        viewModel.importDvmBackups(backups)
-                                        navController.popBackStack()
-                                    }
+                                    onPreviewDvm = { backups, source -> viewModel.previewDvmRestore(backups, source) },
+                                    onApplyDvm = { preview -> viewModel.applyDvmRestore(preview) },
+                                    hasPreRestoreRecovery = { viewModel.hasPreRestoreRecovery() },
+                                    onRecoverDvm = { viewModel.recoverPreviousDvmRestore() }
                                 )
                             }
                             composable("contact_feedback") {
@@ -631,29 +630,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                                     stockCode = code,
                                     viewModel = viewModel,
                                     sharedSnackbarHostState = stockDetailSnackbarHostState,
+                                    rootHandlesDeletionUndo = true,
                                     onBack = { navController.popBackStack() },
                                     onOpenAddHolding = { selectedCode ->
                                         addHoldingOpenedFromStockDetail = true
                                         prefilledAddHoldingCode = selectedCode
                                         showAddHoldingSheet = true
                                     },
-                                    onHoldingRemoved = { holding ->
+                                    onHoldingRemoved = {
                                         navController.navigate("asset") {
                                             popUpTo("asset") { inclusive = false }
                                             launchSingleTop = true
-                                        }
-                                        activityScope.launch {
-                                            kotlinx.coroutines.delay(350)
-                                            val result = snackbarHostState.showDiviewSnackbar(
-                                                message = "${viewModel.japaneseDisplayName(holding.code, holding.name)}を保有銘柄から削除しました",
-                                                actionLabel = "元に戻す",
-                                                withDismissAction = true,
-                                                duration = SnackbarDuration.Short,
-                                                tone = DiviewSnackbarTone.Success
-                                            )
-                                            if (result == SnackbarResult.ActionPerformed) {
-                                                pendingRestoreHolding = holding
-                                            }
                                         }
                                     }
                                 )

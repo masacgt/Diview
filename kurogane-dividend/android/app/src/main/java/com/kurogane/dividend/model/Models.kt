@@ -28,7 +28,8 @@ data class Holding(
     val isNoDividendConfirmed: Boolean = false,
     val irbankYieldRate: Double? = null,
     val irbankYieldDps: Double? = null,
-    val yfinanceYieldRate: Double? = null
+    val yfinanceYieldRate: Double? = null,
+    val acquisitionJpyBasis: AcquisitionJpyBasis? = null
 ) {
     val priceUnit: Double get() = if (category == Category.FUND) 10_000.0 else 1.0
     val hasKnownAnnualDividend: Boolean get() = shares <= 0 || dps > 0.0 || isNoDividendConfirmed
@@ -41,7 +42,9 @@ data class Holding(
     }
     val valuationJpy: JpyAmount? get() =
         if (shares > 0 && price <= 0.0) null else PortfolioMath.holdingJpyAmount(this, price)
-    val costJpy: JpyAmount? get() = PortfolioMath.holdingJpyAmount(this, acqPrice)
+    val referenceCostJpy: JpyAmount? get() = PortfolioMath.holdingJpyAmount(this, acqPrice)
+    val recordedAcquisitionJpy: Double? get() = acquisitionJpyBasis?.takeIf { it.validFor(this) }?.totalJpy
+    val costJpy: JpyAmount? get() = recordedAcquisitionJpy?.let(::JpyAmount) ?: referenceCostJpy
     val annualDividendJpy: JpyAmount? get() = PortfolioMath.holdingJpyAmount(this, dps)
     val totalValuation: Double get() = valuationJpy?.value ?: 0.0
     val totalCost: Double get() = costJpy?.value ?: 0.0
@@ -55,7 +58,12 @@ data class Holding(
         ?: irbankYieldRate
         ?.takeIf { it.isFinite() && it in 0.0..100.0 && irbankYieldDps == dps }
         ?: PortfolioMath.yieldPercent(dps, price)
-    val liveYoc: Double get() = PortfolioMath.yieldPercent(dps, acqPrice)
+    val hasUsableYieldOnCost: Boolean get() = recordedAcquisitionJpy?.let { it > 0.0 && annualDividendJpy != null } ?: (acqPrice > 0.0)
+    val liveYoc: Double get() {
+        val recorded = recordedAcquisitionJpy ?: return PortfolioMath.yieldPercent(dps, acqPrice)
+        val dividend = annualDividendJpy?.value ?: return 0.0
+        return if (recorded > 0.0) (dividend / recorded * 100.0).takeIf(Double::isFinite) ?: 0.0 else 0.0
+    }
 
     fun getEffectiveAnnualDividend(taxRateMode: String): Double =
         getEffectiveAnnualDividendJpy(taxRateMode)?.value ?: 0.0

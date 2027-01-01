@@ -51,6 +51,56 @@ class PortfolioMathTest {
         assertEquals(17_968.5, merged.getEffectiveAnnualDividend("net"), 0.001)
     }
 
+    @Test fun mixedAccountQuantityChangesRequireExplicitTaxSplit() {
+        val mixed = holding().copy(shares = 200, taxFreeShares = 100, accountType = "複数口座")
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(100, null))
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(300, null))
+        assertEquals(100, mixed.taxFreeSharesAfterQuantityEdit(200, null))
+        assertEquals(0, mixed.taxFreeSharesAfterQuantityEdit(100, 0))
+        assertEquals(100, mixed.taxFreeSharesAfterQuantityEdit(100, 100))
+        assertEquals(200, mixed.taxFreeSharesAfterQuantityEdit(300, 200))
+        assertEquals(100, mixed.taxFreeSharesAfterQuantityEdit(300, 100))
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(100, 101))
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(300, 99))
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(200, 99))
+        assertNull(mixed.taxFreeSharesAfterQuantityEdit(-1, 0))
+        assertEquals(0, mixed.taxFreeSharesAfterQuantityEdit(0, 0))
+    }
+
+    @Test fun accountPrefillUsesStoredTaxQuantityEvenWhenLegacyLabelDisagrees() {
+        val expected = HoldingAccountPrefill(100, 0, 100, 0, true)
+        val mixed = holding().copy(shares = 200, taxFreeShares = 100)
+        assertEquals(expected, mixed.copy(accountType = "NISA").accountQuantityPrefill())
+        assertEquals(expected, mixed.copy(accountType = "特定口座").accountQuantityPrefill())
+        assertEquals(expected, mixed.copy(accountType = "複数口座").accountQuantityPrefill())
+        assertEquals(HoldingAccountPrefill(0, 100, 100, 0, true), mixed.copy(accountType = "新NISAつみたて枠").accountQuantityPrefill())
+        assertEquals(HoldingAccountPrefill(100, 0, 0, 100, true), mixed.copy(accountType = "一般口座").accountQuantityPrefill())
+        assertEquals(HoldingAccountPrefill(0, 0, 200, 0, true), mixed.copy(accountType = "NISA", taxFreeShares = 0).accountQuantityPrefill())
+        assertNull(mixed.copy(accountType = "NISA", taxFreeShares = 0).taxFreeSharesAfterQuantityEdit(250, null))
+    }
+
+    @Test fun unknownLegacySplitCannotBeInferredFromAnAccountLabelOrClampedCount() {
+        val missing = holding().copy(accountType = "複数口座", shares = 200, taxFreeShares = null)
+        val invalid = missing.copy(taxFreeShares = 201)
+        for (legacy in listOf(missing, invalid)) {
+            assertTrue(legacy.accountQuantityPrefill().requiresExplicitQuantity)
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(200, null))
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(100, null))
+            assertEquals(100, legacy.taxFreeSharesAfterQuantityEdit(100, 100))
+            assertNull(legacy.taxFreeSharesAfterQuantityEdit(100, 101))
+        }
+    }
+
+    @Test fun singleAccountQuantityEditPreservesTaxClassAndLegacyDefaults() {
+        val taxable = holding().copy(accountType = "特定口座", taxFreeShares = null)
+        val free = taxable.copy(accountType = "NISA")
+        assertEquals(HoldingAccountPrefill(0, 0, 100, 0, false), taxable.accountQuantityPrefill())
+        assertEquals(HoldingAccountPrefill(100, 0, 0, 0, false), free.accountQuantityPrefill())
+        assertEquals(0, taxable.taxFreeSharesAfterQuantityEdit(200, null))
+        assertEquals(200, free.taxFreeSharesAfterQuantityEdit(200, null))
+        assertEquals(0, free.taxFreeSharesAfterQuantityEdit(0, null))
+    }
+
     @Test fun zeroPricesAndInvalidNumbersNeverProduceInfiniteYields() {
         listOf(0.0, Double.NaN, Double.POSITIVE_INFINITY, -1.0).forEach {
             assertEquals(0.0, PortfolioMath.yieldPercent(100.0, it), 0.0)

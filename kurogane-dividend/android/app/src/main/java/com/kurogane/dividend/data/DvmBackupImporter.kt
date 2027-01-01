@@ -38,7 +38,9 @@ enum class DvmBackupKind(val fileName: String, val label: String) {
 }
 
 data class DvmStock(val code: String, val name: String, val shares: Double, val averageCost: Double, val currentPrice: Double, val account: String,
-                    val taxFreeShares: Double? = null)
+                    val taxFreeShares: Double? = null,
+                    val acquisitionJpyBasis: com.kurogane.dividend.model.AcquisitionJpyBasis? = null,
+                    val currency: String? = null)
 data class DvmPortableExtras(
     val shareholderBenefits: Map<String, List<ShareholderBenefit>> = emptyMap(),
     val stockClimateOverrides: Map<String, StockClimate> = emptyMap(),
@@ -77,8 +79,9 @@ object DvmBackupImporter {
         return magic + nonce + cipher.doFinal(plaintext)
     }
 
-    fun parse(fileName: String, bytes: ByteArray): DvmBackupPreview {
-        val plain = decrypt(bytes)
+    fun parse(fileName: String, bytes: ByteArray): DvmBackupPreview = parsePayload(fileName, decrypt(bytes))
+
+    internal fun parsePayload(fileName: String, plain: ByteArray): DvmBackupPreview {
         val text = plain.toString(StandardCharsets.UTF_8).trim()
         val kind = DvmBackupKind.fromName(fileName) ?: inferKind(text)
         if (kind == DvmBackupKind.DIVIEW_EXTRAS) {
@@ -135,7 +138,10 @@ object DvmBackupImporter {
                     positions.isNotEmpty() && holdingFields[holdingFields.indexOfFirst { (key, _) -> item.optDouble(key, 0.0) > 0 }].first.contains("Nisa") -> "NISA"
                     else -> "特定口座"
                 },
-                taxFreeShares = holdingFields.filter { it.first.contains("Nisa") }.sumOf { item.optDouble(it.first, 0.0) }
+                taxFreeShares = holdingFields.filter { it.first.contains("Nisa") }.sumOf { item.optDouble(it.first, 0.0) },
+                acquisitionJpyBasis = AcquisitionJpyBasisCodec.decode(item),
+                currency = if (item.optBoolean("isUSD", false) || item.optInt("isUSD", 0) == 1 ||
+                    item.optString("currency") == "$" || item.optString("category").equals("US", true)) "$" else null
             )
             if (!PortfolioMath.validCode(stock.code) || stock.name.isBlank()) return@mapNotNull null
             val benefitDescription = item.optString("shareholderBenefitDescription").trim()

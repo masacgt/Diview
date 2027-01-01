@@ -20,18 +20,24 @@ class DividendRightsRefreshWorker(context: Context, parameters: WorkerParameters
         val settings = store.settings()
         if (!settings.dividendEnabled) return@withContext Result.success()
 
+        val diagnostic = store.beginCheck(NotificationKind.DIVIDEND, refresh = true, expected = settings)
+        var incomplete = false
         try {
             val bySymbol = LocalImportStore(applicationContext).loadHoldings().orEmpty()
                 .asSequence()
                 .filter { it.shares > 0 }
                 .mapNotNull { holding -> symbolFor(holding)?.let { it to holding } }
                 .toMap()
-            if (bySymbol.isEmpty()) return@withContext Result.success()
+            if (bySymbol.isEmpty()) {
+                store.finishCheck(diagnostic, NotificationCheckResult.NO_TARGETS)
+                return@withContext Result.success()
+            }
 
             val repository = CloudflareMarketRepository()
             val records = mutableListOf<DividendRightsEvent>()
             bySymbol.keys.chunked(50).forEach { batch ->
                 val calendar = repository.fetchDividendMonths(batch)
+                if (batch.any { symbol -> calendar.historyStatusBySymbol[symbol] !in setOf("available", "empty") }) incomplete = true
                 calendar.eventsBySymbol.forEach symbolLoop@ { (symbol, events) ->
                     val holding = bySymbol[symbol] ?: return@symbolLoop
                     events.forEach eventLoop@ { event ->
@@ -68,11 +74,19 @@ class DividendRightsRefreshWorker(context: Context, parameters: WorkerParameters
                     System.currentTimeMillis()
                 )
             }
+            store.finishCheck(diagnostic, if (incomplete) NotificationCheckResult.DATA_PARTIAL else NotificationCheckResult.DATA_CHECKED)
             Result.success()
         } catch (cancelled: CancellationException) {
+            store.finishCheck(diagnostic, NotificationCheckResult.CANCELLED)
             throw cancelled
         } catch (_: Exception) {
-            if (runAttemptCount < 3) Result.retry() else Result.failure()
+            if (runAttemptCount < 3) {
+                store.finishCheck(diagnostic, NotificationCheckResult.RETRY_PENDING)
+                Result.retry()
+            } else {
+                store.finishCheck(diagnostic, NotificationCheckResult.FAILED)
+                Result.failure()
+            }
         }
     }
 

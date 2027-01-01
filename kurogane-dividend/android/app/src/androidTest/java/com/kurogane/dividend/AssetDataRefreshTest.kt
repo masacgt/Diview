@@ -749,10 +749,10 @@ class AssetDataRefreshTest {
                 else com.kurogane.dividend.ui.screens.WatchlistScreen(vm)
             }
         }
-        compose.waitUntil(15_000) { compose.onAllNodesWithText("−21 (-0.70%)").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("−21 (-0.70%)"))
         compose.onNodeWithText("−21 (-0.70%)").assertIsDisplayed()
         compose.runOnIdle { detail.value = true }
-        compose.waitUntil(15_000) { compose.onAllNodesWithText("−21 (-0.70%)").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("−21 (-0.70%)"))
         compose.onNodeWithText("−21 (-0.70%)").assertIsDisplayed()
     }
 

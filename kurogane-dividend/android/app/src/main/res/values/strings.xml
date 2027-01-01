@@ -109,7 +109,7 @@
     <string name="annual_dividend_text_24">"ポートフォリオ診断"</string>
     <string name="annual_dividend_portfolio_info_content_description">ポートフォリオ診断の説明</string>
     <string name="annual_dividend_portfolio_info_title">診断について</string>
-    <string name="annual_dividend_portfolio_info_description">ポートフォリオ診断に記載されている内容は、一般的な情報です。すべての状況に当てはまるとは限らず、必ずしも正しいとは限りません。将来の運用成果を保証するものでもありません。投資判断はご自身で行ってください。</string>
+    <string name="annual_dividend_portfolio_info_description">評価額と年間配当の取得件数を確認し、評価項目に未取得がある場合は総合評価を保留します。ポートフォリオ診断に記載されている内容は、一般的な情報です。すべての状況に当てはまるとは限らず、必ずしも正しいとは限りません。将来の運用成果を保証するものでもありません。投資判断はご自身で行ってください。</string>
     <string name="annual_dividend_text_25">"分散スコア &amp; リスク評価"</string>
     <string name="annual_dividend_text_26">"未評価: %1$s"</string>
     <string name="annual_dividend_text_27">"増配・非減配の実績"</string>
@@ -117,7 +117,7 @@
     <string name="annual_dividend_text_29">"年間配当推移"</string>
     <string name="annual_dividend_text_30">"%1$s年〜%2$s年・現在株数で換算した参考推移"</string>
     <string name="annual_dividend_text_31">"5期"</string>
-    <string name="annual_dividend_text_32">"過年度は取得済みの国内株実績配当を現在の保有株数で換算し、最新年は国内株・米国株・投資信託を含む現在の年間配当見込みを表示します。最新年は予想額のため、過年度の実績とは集計対象・基準が異なります。実際の受取履歴ではありません。税引後は現在の口座区分を適用します。"</string>
+    <string name="annual_dividend_text_32">"過年度は取得済みの国内株実績配当を現在の保有株数で換算し、最新年も同じ国内株の年間配当見込みを表示します。取得件数が不足する年、集計待ちの年、決算期参考の年は正確な比較に用いません。過年度の増加率・年平均増配率には最新年の見込みを含めません。実際の受取履歴ではありません。税引後は現在の口座区分を適用します。米国株・投資信託を含む年間配当見込みは上部の年間配当額で確認できます。"</string>
     <string name="annual_dividend_text_34">"一部の履歴を更新できませんでした。取得済みの値を表示しています。"</string>
     <string name="annual_dividend_text_35">"年間配当増加額"</string>
     <string name="annual_dividend_text_36">"%1$s → %2$s・年額差"</string>
@@ -352,7 +352,7 @@
     <string name="settings_label_10">"ⓘ  各証券会社CSVのダウンロード手順   保存データ上書き/追加"</string>
     <string name="settings_label_12">"CSVを端末に保存"</string>
     <string name="settings_label_13">"暗号化バックアップ（Googleドライブに保存）"</string>
-    <string name="settings_label_14">"CSVは端末に保存し、暗号化バックアップはGoogleドライブに保存します。どちらからもデータをインポートできます。"</string>
+    <string name="settings_label_14">"CSVは端末に保存します。暗号化バックアップは新規世代をGoogleドライブに保存し、復元時は毎回選択して内容を確認します。"</string>
     <string name="backup_csv_import_title">"CSVからインポート"</string>
     <string name="backup_csv_import_subtitle">"証券会社のCSVから銘柄を取り込みます"</string>
     <string name="backup_csv_export_subtitle">"保有銘柄をCSVファイルとして保存します"</string>
@@ -702,7 +702,7 @@
     <string name="csv_import_label">"証券CSVインポート"</string>
     <string name="csv_import_label_2">"Googleドライブからインポート"</string>
     <string name="csv_import_label_3">"CSVから"</string>
-    <string name="csv_import_label_4">"Googleドライブから"</string>
+    <string name="csv_import_label_4">"バックアップから"</string>
     <string name="csv_import_label_5">"保有数量"</string>
     <string name="csv_import_label_7">"口座区分"</string>
     <string name="csv_import_message_2">"取り込む銘柄を選択してください"</string>
@@ -1022,7 +1022,7 @@
     <string name="csv_broker_manual_selection">%1$sを選択中</string>
     <string name="dvm_drive_backup_subtitle">銘柄と編集データをGoogleドライブに保存します</string>
     <string name="dvm_drive_restore_title">Googleドライブからインポート</string>
-    <string name="dvm_drive_restore_subtitle">初回に選択すると、次回から保存済みのファイルを自動で読み込みます</string>
+    <string name="dvm_drive_restore_subtitle">毎回ファイルを選択し、復元内容を確認してから反映します</string>
     <string name="dvm_drive_import_not_remembered">読み込みました。ファイルのアクセス権を保存できなかったため、次回は再選択してください。</string>
     <string name="dvm_drive_backup_success">暗号化バックアップをGoogleドライブに保存しました。</string>
     <string name="dvm_drive_restore_success">Googleドライブから%1$d件の銘柄をインポートしました。</string>
@@ -1105,4 +1105,15 @@
     <string name="local_backup_recovery_required">復元が必要です</string>
     <string name="local_backup_recovery_notice">未復元のデータがあります。既存のデータを保護するため、自動では復元しません。</string>
     <string name="dividend_history_pending">&#x96C6;&#x8A08;&#x5F85;&#x3061;</string>
+    <string name="list_state_loading">保存データを読み込み中…</string>
+    <string name="watchlist_unregistered">ウォッチリストに銘柄が登録されていません。</string>
+    <string name="watchlist_filtered_empty">条件に一致する登録銘柄がありません。</string>
+    <string name="watchlist_readiness_unknown">条件に一致する銘柄はありません。価格・配当・目標が未確認の銘柄は判定できません。</string>
+    <string name="list_state_clear_filter">絞り込みを解除</string>
+    <string name="search_results_unverified">検索結果を確認できません</string>
+    <string name="search_error_with_reference">%1$s\n表示中の候補は参考情報です。</string>
+    <string name="watchlist_readiness_unavailable">判定未確認</string>
+    <string name="watchlist_metric_coverage">確認済み %1$d/%2$d銘柄</string>
+    <string name="watchlist_target_unavailable">買場目安: %1$s</string>
+    <string name="watchlist_dps_unavailable">1株配当 %1$s</string>
 </resources>

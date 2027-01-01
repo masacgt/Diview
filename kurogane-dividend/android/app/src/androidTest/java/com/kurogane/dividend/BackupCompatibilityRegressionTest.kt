@@ -52,6 +52,19 @@ class BackupCompatibilityRegressionTest {
         assertTrue(application.getSharedPreferences("local_import_store", Context.MODE_PRIVATE).edit().clear().commit())
     }
 
+    @Test fun acquisitionYenRecordSurvivesEncryptedSaveAndSnapshotRestore() {
+        val initial = holding().copy(code = "TEST", category = Category.US, currency = "$")
+        val basis = requireNotNull(com.kurogane.dividend.model.AcquisitionJpyBasis.record(initial, 10_000_000.0))
+        val recorded = initial.copy(acquisitionJpyBasis = basis)
+        val store = LocalImportStore(application)
+        store.saveHoldings(listOf(recorded))
+        assertEquals(basis, LocalImportStore(application).loadHoldings()?.single()?.acquisitionJpyBasis)
+        removeDeviceEncryptedPreferences()
+        val restored = requireNotNull(LocalImportStore(application).loadHoldings()).single()
+        assertEquals(basis, restored.acquisitionJpyBasis)
+        assertEquals(10_000_000.0, requireNotNull(restored.recordedAcquisitionJpy), 0.0)
+    }
+
     @Test fun noDividendConfirmationSurvivesEncryptedSaveAndSnapshotRestore() {
         val store = LocalImportStore(application)
         store.saveWatchlist(listOf(watchlist()))

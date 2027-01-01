@@ -48,10 +48,11 @@ internal class WatchlistEditor(
         return removed
     }
 
-    fun restoreWatchlistStock(stock: WatchlistStock): Boolean {
+    fun restoreWatchlistStock(stock: WatchlistStock, originalIndex: Int? = null): Boolean {
         if (!canEdit()) return false
-        if (stocks.value.any { it.code.equals(stock.code, true) }) return false
-        stocks.update { list -> list + stock }
+        if (stocks.value.any { it.code.equals(stock.code, true) || (it.category == "jp" && stock.category == "jp" &&
+                PortfolioMath.normalizeCode(it.code).removeSuffix(".T") == PortfolioMath.normalizeCode(stock.code).removeSuffix(".T")) }) return false
+        stocks.update { list -> list.toMutableList().apply { add(originalIndex?.coerceIn(0, size) ?: size, stock) } }
         requestSave()
         return true
     }

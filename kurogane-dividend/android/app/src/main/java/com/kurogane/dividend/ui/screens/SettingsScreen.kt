@@ -120,6 +120,13 @@ fun SettingsScreen(
     onNavigateToCsv: () -> Unit = {}
 ) {
     val resources = androidx.compose.ui.platform.LocalContext.current.resources
+    var showFirstUseGuide by remember { mutableStateOf(false) }
+    if (showFirstUseGuide) {
+        com.kurogane.dividend.ui.components.FirstUseGuideDialog(
+            onDismiss = { showFirstUseGuide = false },
+            onImportCsv = onNavigateToCsv
+        )
+    }
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val systemDarkTheme = isSystemInDarkTheme()
     val oledBlackAvailable = themeMode == "dark" || (themeMode == "system" && systemDarkTheme)
@@ -201,7 +208,10 @@ fun SettingsScreen(
                             )
                             GoogleDvmBackupCard(
                                 action = GoogleDvmBackupAction.IMPORT,
-                                onImportDvm = { backups -> viewModel.importDvmBackups(backups) }
+                                onPreviewDvm = { backups, source -> viewModel.previewDvmRestore(backups, source) },
+                                onApplyDvm = { preview -> viewModel.applyDvmRestore(preview) },
+                                hasPreRestoreRecovery = { viewModel.hasPreRestoreRecovery() },
+                                onRecoverDvm = { viewModel.recoverPreviousDvmRestore() }
                             )
                         } else {
                             DataManagementActionButton(
@@ -405,6 +415,11 @@ fun SettingsScreen(
                             }
                         }
                     }
+                    NotificationSubsection {
+                        NotificationDiagnosticsSection(notificationSettings,
+                            notificationAccess.priceAllowed, notificationAccess.dividendAllowed,
+                            notificationAccess.dividendChangeAllowed)
+                    }
                 }
             }
         }
@@ -431,6 +446,8 @@ fun SettingsScreen(
         item {
             SettingsSection(stringResource(R.string.settings_text_15), Icons.Default.Info) {
                 Column {
+                    SupportRow(stringResource(R.string.first_use_title)) { showFirstUseGuide = true }
+                    HorizontalDivider(color = SettingsBorder, thickness = .6.dp)
                     SupportRow(stringResource(R.string.settings_label_37), onNavigateToFeedback)
                     HorizontalDivider(color = SettingsBorder, thickness = .6.dp)
                     SupportRow(stringResource(R.string.settings_label_38), onNavigateToTerms)
