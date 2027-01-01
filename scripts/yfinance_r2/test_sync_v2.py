@@ -1648,8 +1648,11 @@ class OfflineFinancialSyncTests(TestCase):
         def __init__(self, documents=None):
             self.documents = deepcopy(documents or {})
             self.writes = []
+            self.direct_writes = []
+            self.reads = []
 
         def read(self, client, bucket, key):
+            self.reads.append(key)
             return deepcopy(self.documents.get(key))
 
         def write(self, client, bucket, key, value):
@@ -1658,6 +1661,7 @@ class OfflineFinancialSyncTests(TestCase):
             return True
 
         def put_object(self, *, Bucket, Key, Body, **kwargs):
+            self.direct_writes.append(Key)
             self.documents[Key] = json.loads(Body.decode("utf-8"))
 
         def get_object(self, *, Bucket, Key):
@@ -2385,7 +2389,20 @@ class OfflineFinancialSyncTests(TestCase):
             stack.enter_context(patch.object(sync, "read_json", side_effect=store.read))
             stack.enter_context(patch.object(sync, "put_json_if_changed", side_effect=store.write))
             generations = []
-            for _ in range(2):
+            for iteration in range(2):
+                if iteration:
+                    # Identical retry must keep the already verified immutable
+                    # generation and every compatibility reference untouched.
+                    before = deepcopy(store.documents)
+                    before_writes = list(store.writes)
+                    before_revision_writes = list(store.direct_writes)
+                    self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+                    self.assertEqual(store.documents, before)
+                    self.assertEqual(store.writes, before_writes)
+                    self.assertEqual(store.direct_writes, before_revision_writes)
+                    # A real metadata change still exercises immutable generation
+                    # creation, pointer order, and preservation of the old one.
+                    store.documents[sync.IRBANK_UNIVERSE_R2_KEY]["fetched_at"] = "2026-10-19T12:01:00Z"
                 self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
                 catalog = store.documents[sync.object_key("catalog", "current.json")]
                 self.assertEqual(catalog["items"][0]["price"], 200)
@@ -2539,7 +2556,7 @@ class DailySyncRecoveryTests(TestCase):
                 result = sync.run(publish=True, max_workers=1, dry_run=False)
                 self.assertEqual(result, 1, "operational failure must remain a failing run")
                 report = json.loads(metrics.read_text(encoding="utf-8"))
-                self.assertEqual(report["publication_status"], "published")
+                self.assertEqual(report["publication_status"], "published" if attempt <= sync.MAX_DAILY_ATTEMPTS else "retained_unchanged")
                 self.assertEqual(report["publication"]["operational_failure_count"], 1)
                 failure_row = report["top_level_failures"][0]
                 self.assertEqual(failure_row["code"], self.FAILED_CODE)
@@ -2555,6 +2572,139 @@ class DailySyncRecoveryTests(TestCase):
                 self.assertIsNone(catalog["items"][-1]["price"], "do not relabel a prior close as current")
                 self.assertEqual(calls.count("1001"), 1)
                 self.assertEqual(calls.count(self.FAILED_CODE), min(attempt, sync.MAX_DAILY_ATTEMPTS))
+
+    def _exhausted_missing_fixture(self, directory):
+        message = f"Completed security has no publishable current record: {self.FAILED_CODE}"
+        def failure(code, _):
+            if code == self.FAILED_CODE:
+                raise RuntimeError(message)
+        store, calls, metrics, _ = self.prepare(directory, failure)
+        for _ in range(sync.MAX_DAILY_ATTEMPTS):
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+        checkpoint = sync.object_key("securities", f"{self.FAILED_CODE}.T", "sync.json")
+        store.documents[checkpoint].update(
+            status="partial", last_success_session_date=self.DAY.isoformat(),
+            retry_session_date=self.DAY.isoformat(), attempt_count_today=sync.MAX_DAILY_ATTEMPTS,
+        )
+        # Simulate a prior buggy run's schedule that reopened a terminal checkpoint.
+        schedule_key = sync.object_key("schedules", "current.json")
+        store.documents[schedule_key]["retry_pending"] = True
+        return store, calls, metrics, checkpoint
+
+    def test_missing_exhausted_checkpoint_retains_generation_and_closes_retry_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, checkpoint = self._exhausted_missing_fixture(Path(temporary))
+            manifest_key = sync.object_key("manifest.json")
+            revision_key = sync.REVISION_KEY
+            schedule_key = sync.object_key("schedules", "current.json")
+            before_manifest = deepcopy(store.documents[manifest_key])
+            before_revision = deepcopy(store.documents[revision_key])
+            before_checkpoint = deepcopy(store.documents[checkpoint])
+            before_calls = list(calls)
+            store.writes.clear()
+            store.direct_writes.clear()
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertEqual(store.writes, [schedule_key])
+            self.assertEqual(store.direct_writes, [])
+            self.assertFalse(store.documents[schedule_key]["retry_pending"])
+            self.assertEqual(store.documents[manifest_key], before_manifest)
+            self.assertEqual(store.documents[revision_key], before_revision)
+            self.assertEqual(store.documents[checkpoint], before_checkpoint)
+            self.assertEqual(calls, before_calls)
+            report = json.loads(metrics.read_text(encoding="utf-8"))
+            self.assertEqual(report["publication_status"], "retained_unchanged")
+            self.assertEqual(report["current_run"]["yfinance_call_count"], 0)
+            self.assertEqual(report["top_level_failures"][0]["code"], self.FAILED_CODE)
+            self.assertFalse(report["top_level_failures"][0]["confirmed_yahoo_no_data"])
+            self.assertFalse(report["top_level_failures"][0]["retry_same_session"])
+            self.assertEqual(report["publication"]["generation"], before_manifest["active_generation"])
+
+            # Even an explicit same-session rerun is harmless; no R2 writes.
+            store.writes.clear()
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertEqual(store.writes, [])
+            self.assertEqual(store.direct_writes, [])
+            self.assertEqual(calls, before_calls)
+            self.assertEqual(store.documents[manifest_key], before_manifest)
+
+            # Next real trading session starts a new attempt budget for this code.
+            next_day = date(2027, 1, 4)
+            collected_attempts = {}
+            def next_collect(client, bucket, code, symbol, session_date, **kwargs):
+                collected_attempts[code] = kwargs["attempt_count"]
+                store.write(client, bucket, sync.object_key("securities", symbol, "sync.json"), {
+                    "status": "ok", "last_success_session_date": session_date.isoformat(),
+                })
+                return {"status": "ok", "catalog_item": {
+                    "code": code, "name": code, "status": "ok", "price": 121,
+                    "quote_date": session_date.isoformat(),
+                }}
+            with patch.object(sync, "latest_completed_xtks_session", return_value=next_day), \
+                    patch.object(sync, "collect_symbol", side_effect=next_collect):
+                self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 0)
+            self.assertEqual(len(collected_attempts), 20)
+            self.assertEqual(collected_attempts[self.FAILED_CODE], 1)
+            self.assertTrue(store.documents[manifest_key]["active_generation"].startswith(next_day.isoformat()))
+            self.assertTrue(all(row["price"] == 121 for row in
+                                store.documents[sync.object_key("catalog", "current.json")]["items"]))
+
+    def test_completed_missing_checkpoint_only_retries_with_proven_remaining_budget(self):
+        for counter in (1, None, sync.MAX_DAILY_ATTEMPTS):
+            with self.subTest(counter=counter), tempfile.TemporaryDirectory() as temporary:
+                store, calls, _, checkpoint = self._exhausted_missing_fixture(Path(temporary))
+                store.documents[checkpoint].update(status="ok", attempt_count_today=counter)
+                attempts = []
+                def collect(client, bucket, code, symbol, session_date, **kwargs):
+                    attempts.append((code, kwargs["attempt_count"]))
+                    store.write(client, bucket, checkpoint, {"status": "ok", "last_success_session_date": self.DAY.isoformat()})
+                    return {"status": "ok", "catalog_item": {"code": code, "name": code, "status": "ok",
+                            "price": 120, "quote_date": self.DAY.isoformat()}}
+                with patch.object(sync, "collect_symbol", side_effect=collect):
+                    result = sync.run(publish=True, max_workers=1, dry_run=False)
+                if counter == 1:
+                    self.assertEqual(result, 0)
+                    self.assertEqual(attempts, [(self.FAILED_CODE, 2)])
+                else:
+                    self.assertEqual(result, 1)
+                    self.assertEqual(attempts, [])
+
+    def test_partial_missing_checkpoint_without_valid_budget_is_terminal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, checkpoint = self._exhausted_missing_fixture(Path(temporary))
+            store.documents[checkpoint].update(attempt_count_today=None)
+            prior_calls = list(calls)
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertEqual(calls, prior_calls)
+            self.assertFalse(store.documents[sync.object_key("schedules", "current.json")]["retry_pending"])
+            self.assertFalse(json.loads(metrics.read_text(encoding="utf-8"))["top_level_failures"][0]["retry_same_session"])
+
+    def test_missing_mirror_or_real_storage_failure_does_not_claim_no_change(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store, calls, metrics, _ = self._exhausted_missing_fixture(Path(temporary))
+            manifest_key = sync.object_key("manifest.json")
+            active = store.documents[manifest_key]["active_generation"]
+            store.documents.pop(sync.object_key("catalog", "current.json"))
+            self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertNotEqual(store.documents[manifest_key]["active_generation"], active)
+            self.assertEqual(json.loads(metrics.read_text(encoding="utf-8"))["publication_status"], "published")
+            with patch.object(sync, "restore_catalog_item", side_effect=OSError("R2 read failed")):
+                self.assertEqual(sync.run(publish=True, max_workers=1, dry_run=False), 1)
+            self.assertTrue(store.documents[sync.object_key("schedules", "current.json")]["retry_pending"])
+            row = json.loads(metrics.read_text(encoding="utf-8"))["top_level_failures"][0]
+            self.assertTrue(row["retry_same_session"])
+            self.assertFalse(row["confirmed_yahoo_no_data"])
+            self.assertIn("R2 read failed", row["reason"])
+
+    def test_restore_missing_unpriced_documents_is_typed_not_transport_failure(self):
+        for profile, current in (({}, {"price": {"close": 10}}), ({"name": "x"}, {}),
+                                 ({"name": "x"}, {"price": {"close": 0}}),
+                                 ({"name": "x"}, {"price": {"close": float("inf")}})):
+            with self.subTest(profile=profile, current=current), patch.object(sync, "read_json", side_effect=[profile, current]):
+                with self.assertRaisesRegex(sync.CompletedSecurityRecordMissing, "Completed security has no publishable"):
+                    sync.restore_catalog_item(None, "b", self.FAILED_CODE, {}, {}, self.DAY)
+        with patch.object(sync, "read_json", side_effect=OSError("fixture transport")):
+            with self.assertRaisesRegex(OSError, "fixture transport"):
+                sync.restore_catalog_item(None, "b", self.FAILED_CODE, {}, {}, self.DAY)
 
     def test_retry_success_replaces_only_failed_item_and_clears_schedule(self):
         def failure(code, attempt):

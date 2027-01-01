@@ -28,7 +28,7 @@ import yfinance as yf
 yf.config.debug.hide_exceptions = False
 
 import fetch_and_upload as collector
-from financial_revision import bump_financial_revision
+from financial_revision import REVISION_KEY, bump_financial_revision
 from calendar_year_completion import annual_completion_metrics
 from exchange_session_calendar import calendar_for_dates, latest_completed_xtks_session as select_latest_completed_xtks_session
 from irbank_universe import IRBANK_UNIVERSE_R2_KEY, validate_snapshot
@@ -53,7 +53,7 @@ from sync_v2_corporate_actions import (
     confirmed_legacy_resolution,
     has_new_split,
 )
-from sync_v2_publication import build_catalog, validate_publication_quotes
+from sync_v2_publication import build_catalog, validate_publication_quotes, same_generation_payload
 from sync_v2_r2 import (
     ActivityTimeline,
     r2_object_category,
@@ -3295,6 +3295,13 @@ def catalog_item_from_documents(code: str, security: dict[str, Any], profile: di
     }
 
 
+class CompletedSecurityRecordMissing(RuntimeError):
+    """A successful/exhausted checkpoint cannot reconstruct a priced catalog row.
+
+    This is distinct from transport/storage failures while reading the documents.
+    """
+
+
 def restore_catalog_item(client: Any, bucket: str, code: str, security: dict[str, Any],
                          state: dict[str, Any], session_date: date) -> dict[str, Any]:
     """Recover a completed per-security write even if catalog publication was interrupted."""
@@ -3304,7 +3311,7 @@ def restore_catalog_item(client: Any, bucket: str, code: str, security: dict[str
     current = read_json(client, bucket, object_key("securities", safe, "current.json")) or {}
     item = catalog_item_from_documents(code, security, profile, current, state)
     if item is None:
-        raise RuntimeError(f"Completed security has no publishable current record: {code}")
+        raise CompletedSecurityRecordMissing(f"Completed security has no publishable current record: {code}")
     dividends = load_year_records(client, bucket, symbol, "dividends",
                                   set(range(session_date.year - 3, session_date.year)), include_archive=False)
     item["income_advice"] = income_advice_candidate(code, item["name"], current, dividends, session_date)
@@ -3628,6 +3635,18 @@ def run(
     unavailable: set[str] = set()
     retryable_failures: set[str] = set()
     failure_origins: dict[str, str] = {}
+    collection_attempted = threading.Event()
+    uncertain_recovery = threading.Event()
+
+    def terminal_missing_record(exc: CompletedSecurityRecordMissing) -> dict[str, Any]:
+        # Preserve the previously published failure wording and keep it
+        # operational, not confirmed provider unavailability.
+        return {
+            "collection_failure": f"RuntimeError: {exc}",
+            "confirmed_yahoo_no_data": False,
+            "retry_same_session": False,
+            "failure_origin": exception_origin(exc),
+        }
 
     def process(code: str) -> dict[str, Any]:
         with r2_document_cache_scope():
@@ -3652,26 +3671,50 @@ def run(
                 "retry_same_session": False,
                 "failure_origin": previous_sync.get("failure_origin"),
             }
+        attempt_limit = MAX_DAILY_ATTEMPTS + (1 if allow_one_extra_attempt else 0)
         if (previous_sync.get("status") == "ok"
                 and previous_sync.get("last_success_session_date") == session_date.isoformat()
                 and not reprocess_successful):
-            catalog_item = reusable_same_session_catalog_item(
-                previous_catalog_items, previous_catalog_session_date, code, session_date,
-            )
-            if catalog_item is None:
-                catalog_item = restore_catalog_item(
-                    client, bucket, code, security_by_code[code], previous_sync, session_date,
+            try:
+                catalog_item = reusable_same_session_catalog_item(
+                    previous_catalog_items, previous_catalog_session_date, code, session_date,
                 )
-            return {"code": code, "symbol": symbol, "status": "ok", "field_failures": [],
-                    "catalog_item": catalog_item}
-        attempt_limit = MAX_DAILY_ATTEMPTS + (1 if allow_one_extra_attempt else 0)
-        if attempts_used >= attempt_limit:
+                if catalog_item is None:
+                    catalog_item = restore_catalog_item(
+                        client, bucket, code, security_by_code[code], previous_sync, session_date,
+                    )
+            except CompletedSecurityRecordMissing as exc:
+                # A legacy/invalid counter does not prove an unused attempt.
+                # Retry only through the normal durable attempt reservation.
+                counter = previous_sync.get("attempt_count_today")
+                if (previous_sync.get("retry_session_date") != session_date.isoformat()
+                        or type(counter) is not int or not 1 <= counter < attempt_limit):
+                    return terminal_missing_record(exc)
+                attempts_used = counter
+            else:
+                return {"code": code, "symbol": symbol, "status": "ok", "field_failures": [],
+                        "catalog_item": catalog_item}
+        # An old partial checkpoint with a malformed/missing attempt counter
+        # cannot prove budget remains. Restore its existing data if possible,
+        # but do not open a new same-session provider attempt on that basis.
+        raw_counter = previous_sync.get("attempt_count_today")
+        partial_budget_unverified = (
+            previous_sync.get("status") == "partial"
+            and previous_sync.get("last_success_session_date") == session_date.isoformat()
+            and (previous_sync.get("retry_session_date") != session_date.isoformat()
+                 or type(raw_counter) is not int or raw_counter < 1)
+        )
+        if attempts_used >= attempt_limit or partial_budget_unverified:
             reason = str(previous_sync.get("failure_reason") or "")
             fields = reason.removeprefix("Field fetch failed: ").split(", ") if reason else []
             if previous_sync.get("status") == "partial":
+                try:
+                    catalog_item = restore_catalog_item(client, bucket, code, security_by_code[code],
+                                                        previous_sync, session_date)
+                except CompletedSecurityRecordMissing as exc:
+                    return terminal_missing_record(exc)
                 return {"code": code, "symbol": symbol, "status": "partial", "field_failures": fields,
-                        "catalog_item": restore_catalog_item(client, bucket, code, security_by_code[code],
-                                                             previous_sync, session_date)}
+                        "catalog_item": catalog_item}
             return {
                 "collection_failure": reason or "Daily per-security attempt limit reached",
                 "confirmed_yahoo_no_data": False,
@@ -3699,6 +3742,9 @@ def run(
             previous_sync.get("monthly_retry_pending") is True
             or (initialize_monthly and not previous_monthly)
         )
+        # Set before the first write attempt; unsuccessful/ambiguous writes
+        # also disqualify no-change retention.
+        collection_attempted.set()
         running_sync = record_attempt_start(
             client, bucket, code, symbol, session_date, attempt_count,
             previous_sync=previous_sync,
@@ -3762,6 +3808,7 @@ def run(
                 except Exception as exc:
                     # A failed state read/write can still be transient. It is
                     # operational, even if the underlying Yahoo call was absent.
+                    uncertain_recovery.set()
                     log_attribute_error_traceback(exc)
                     failures[code] = f"{type(exc).__name__}: {exc}"
                     retryable_failures.add(code)
@@ -3806,6 +3853,13 @@ def run(
             },
             "publication": publication,
             "publication_status": status,
+            "current_run": {
+                "success_count": len(results),
+                "partial_count": sum(row.get("status") == "partial" for row in results.values()),
+                "failure_count": len(failures),
+                "unavailable_count": len(unavailable),
+                "yfinance_call_count": sum(_YF_CALLS.values()),
+            },
             "requested_session_date": session_date.isoformat(),
             "previous_market_data_date": previous_catalog_session_date,
             "publication_rejection": rejection,
@@ -3820,10 +3874,19 @@ def run(
         }
         write_sync_metrics_artifact(metrics_path, metrics_report)
 
-    if publish:
-        # Current statistics, annual statements, and dividend history are read
-        # together by the financial endpoint. Advance one shared token after
-        # the parallel writes finish, including partial per-security runs.
+    measured_calls = r2_metrics.snapshot()["calls"]
+    maybe_unchanged = (
+        not collection_attempted.is_set() and not uncertain_recovery.is_set()
+        and not retryable_failures and not any(_YF_CALLS.values())
+        and not (reprocess_successful or allow_one_extra_attempt or refresh_company_info)
+        and not any(measured_calls.get(method, 0) for method in ("put_object", "delete_object"))
+        and previous_catalog_session_date == session_date.isoformat()
+        and isinstance(prior_manifest, dict)
+        and schedule_state.get("active_session_date") == session_date.isoformat()
+    )
+    if publish and not maybe_unchanged:
+        # Collection attempts and uncertain writes retain the original
+        # unconditional invalidation. A proven no-write retry may defer it.
         bump_financial_revision(client, bucket)
 
     collection_ended = time.perf_counter()
@@ -3859,6 +3922,8 @@ def run(
         validate_publication_quotes(catalog, session_date, previous_catalog, len(fetched),
                                     identity_review_codes | identity_pending_codes | confirmed_delisted_codes)
     except RuntimeError as exc:
+        if publish and maybe_unchanged:
+            bump_financial_revision(client, bucket)
         save_run_metrics("rejected_coverage", rejection=str(exc))
         raise
     attach_listing_master(catalog, universe_rows, previous_catalog, universe_source)
@@ -3880,13 +3945,108 @@ def run(
     }
     phase_seconds["catalog_build"] = round(time.perf_counter() - phase_started, 3)
     phase_started = time.perf_counter()
-    put_json_if_changed(client, bucket, object_key("universe", "current.json"), {
+    universe_document = {
         "schema_version": 1, "updated_at": iso_now(), "source": universe_source,
         "source_snapshot_key": IRBANK_UNIVERSE_R2_KEY,
         "source_fetched_at": universe_fetched_at,
         "security_code_sha256": universe_code_sha256,
         "session_date": session_date.isoformat(), "security_count": len(fetched), "securities": universe_rows,
-    })
+    }
+    schedule_document = {
+        "schema_version": 1,
+        "active_session_date": session_date.isoformat(),
+        "retry_pending": bool(retryable_failures),
+        "active_full_history_bucket": full_history_bucket,
+        "active_financial_bucket": financial_bucket,
+        "next_full_history_bucket": (full_history_bucket + 1) % FULL_HISTORY_BUCKETS,
+        "next_financial_bucket": (financial_bucket + 1) % FINANCIAL_BUCKETS,
+        "updated_at": iso_now(),
+    }
+
+    if publish and maybe_unchanged:
+        # Verify full committed generation, listing metadata, schedule rotations,
+        # and all compatibility mirrors. A prior manifest crash may leave
+        # incomplete mirrors; never infer no-change from the date alone.
+        known_review_codes = sorted(set(catalog.get("identity_review_codes", []))
+                                    | set((prior_manifest or {}).get("identity_review_codes", [])))
+        known_pending_codes = sorted(identity_pending_codes)
+        manifest_fields = {
+            "schema_version": 1,
+            "active_generation": prior_active,
+            "source": "Yahoo Finance via yfinance",
+            "yfinance_version": yf.__version__,
+            "identity_review_revision": hashlib.sha256(("\n".join(known_review_codes)
+                + "|pending|" + "\n".join(known_pending_codes)).encode()).hexdigest(),
+            "universe_source": universe_source,
+            "universe_fetched_at": universe_fetched_at,
+            "universe_code_sha256": universe_code_sha256,
+            "security_count": len(fetched),
+            "catalog_count": len(catalog["items"]),
+            "identity_review_codes": known_review_codes,
+            "identity_pending_codes": known_pending_codes,
+        }
+        publication_fields = {
+            **{key: manifest_fields[key] for key in ("universe_source", "universe_fetched_at",
+                "universe_code_sha256", "security_count", "catalog_count")},
+            "generation": prior_active,
+            "market_data_date": session_date.isoformat(),
+            "success_count": len(results),
+            "partial_count": sum(row.get("status") == "partial" for row in results.values()),
+            "failure_count": len(failures),
+            "unavailable_count": len(unavailable),
+            "operational_failure_count": len(failures) - len(unavailable),
+            "yfinance_version": yf.__version__,
+        }
+
+        def without(document: dict[str, Any], *keys: str) -> dict[str, Any]:
+            return {key: value for key, value in document.items() if key not in keys}
+
+        if (same_generation_payload(previous_catalog or {}, catalog)
+                and all(prior_manifest.get(key) == value for key, value in manifest_fields.items())
+                and date_value(prior_manifest.get("generated_at")) is not None
+                and without(old_universe, "updated_at") == without(universe_document, "updated_at")
+                and without(schedule_state, "updated_at", "retry_pending")
+                    == without(schedule_document, "updated_at", "retry_pending")
+                and type(schedule_state.get("retry_pending")) is bool):
+            try:
+                prior_publication = read_json(client, bucket, object_key("publications", "current.json"))
+                prior_advice = read_json(client, bucket, object_key("derived", "income_advice", "current.json"))
+                current_mirror = read_json(client, bucket, object_key("catalog", "current.json"))
+                revision = read_json(client, bucket, REVISION_KEY)
+            except Exception as exc:
+                # No proof means fall back to the normal validated publisher;
+                # unreadable compatibility objects are not treated as equal.
+                print(f"Cannot verify unchanged publication mirrors: {type(exc).__name__}", file=sys.stderr)
+                prior_publication = prior_advice = current_mirror = revision = None
+            # No missing/incorrect mirror or unverified revision is retained.
+            if (isinstance(prior_publication, dict)
+                    and all(prior_publication.get(key) == value for key, value in publication_fields.items())
+                    and isinstance(prior_publication.get("last_completed_at"), str)
+                    and isinstance(prior_advice, dict) and prior_advice.get("generation") == prior_active
+                    and same_generation_payload(prior_advice, income_advice_catalog)
+                    and current_mirror == previous_catalog
+                    and isinstance(revision, dict) and revision.get("schema_version") == 1
+                    and isinstance(revision.get("revision"), str)
+                    and date_value(revision.get("updated_at")) is not None
+                    and re.fullmatch(r"[0-9a-f]{32}", revision["revision"])):
+                if read_json(client, bucket, manifest_key) != prior_manifest:
+                    raise RuntimeError("Refusing to retain a catalog manifest changed during recovery")
+                if read_json(client, bucket, schedule_key) != schedule_state:
+                    raise RuntimeError("Refusing to replace a schedule changed during recovery")
+                if schedule_state["retry_pending"] != schedule_document["retry_pending"]:
+                    put_json_if_changed(client, bucket, schedule_key, schedule_document)
+                save_run_metrics("retained_unchanged", publication=prior_publication)
+                print(
+                    f"Retained unchanged v2 generation {prior_active}: success={len(results)}, "
+                    f"unavailable={len(unavailable)}, failed={len(failures)-len(unavailable)}, "
+                    f"catalog={len(catalog['items'])}, yfinance_calls=0; retry_pending={bool(retryable_failures)}",
+                    flush=True,
+                )
+                return publication_exit_code(failures, unavailable)
+        # No equality proof: preserve the established publication path.
+        bump_financial_revision(client, bucket)
+
+    put_json_if_changed(client, bucket, object_key("universe", "current.json"), universe_document)
     put_json_if_changed(client, bucket, object_key("catalog", "generations", f"{generation}.json"), catalog)
     put_json_if_changed(client, bucket, object_key("derived", "income_advice", "current.json"), income_advice_catalog)
     phase_seconds["catalog_publication"] = round(time.perf_counter() - phase_started, 3)
@@ -3969,16 +4129,7 @@ def run(
     # These mutable compatibility mirrors are never modern quote authorities.
     put_json_if_changed(client, bucket, object_key("publications", "current.json"), publication)
     put_json_if_changed(client, bucket, object_key("catalog", "current.json"), catalog)
-    put_json_if_changed(client, bucket, schedule_key, {
-        "schema_version": 1,
-        "active_session_date": session_date.isoformat(),
-        "retry_pending": bool(retryable_failures),
-        "active_full_history_bucket": full_history_bucket,
-        "active_financial_bucket": financial_bucket,
-        "next_full_history_bucket": (full_history_bucket + 1) % FULL_HISTORY_BUCKETS,
-        "next_financial_bucket": (financial_bucket + 1) % FINANCIAL_BUCKETS,
-        "updated_at": iso_now(),
-    })
+    put_json_if_changed(client, bucket, schedule_key, {**schedule_document, "updated_at": iso_now()})
     save_run_metrics("published", publication=publication)
     print(
         f"Published v2 generation {generation}: success={len(results)}, unavailable={len(unavailable)}, "

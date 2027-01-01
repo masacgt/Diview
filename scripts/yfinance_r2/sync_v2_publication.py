@@ -112,3 +112,48 @@ def validate_publication_quotes(catalog: dict[str, Any], session_date: date,
                        status="failed", failure_reason=row.get("failure_reason") or f"No close for {day}")
             row.pop("income_advice", None)
             row.pop("previous_close", None)
+
+
+def same_generation_payload(previous: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Compare all semantic fields, ignoring only publication identity/time.
+
+    Generation links on advice rows must actually refer to the containing
+    generation; malformed links never qualify for no-change retention.
+    """
+    if not isinstance(previous, dict) or not isinstance(candidate, dict):
+        return False
+    ignored = {"generation", "generated_at", "items"}
+    if ({key: value for key, value in previous.items() if key not in ignored}
+            != {key: value for key, value in candidate.items() if key not in ignored}):
+        return False
+    a, b = previous.get("items"), candidate.get("items")
+    if not isinstance(a, list) or not isinstance(b, list) or len(a) != len(b):
+        return False
+    if not all(isinstance(doc.get(key), str) and doc[key] for doc in (previous, candidate)
+               for key in ("generation", "generated_at")):
+        return False
+
+    def strip_row(row: Any, generation: str) -> dict[str, Any] | None:
+        if not isinstance(row, dict):
+            return None
+        row = dict(row)
+        if "source_catalog_generation" in row:
+            if row.pop("source_catalog_generation") != generation:
+                return None
+        advice = row.get("income_advice")
+        if isinstance(advice, dict):
+            advice = dict(advice)
+            if "source_catalog_generation" not in advice or advice.pop("source_catalog_generation") != generation:
+                return None
+            row["income_advice"] = advice
+        return row
+
+    for old, proposed in zip(a, b):
+        old_row = strip_row(old, previous["generation"])
+        proposed_row = strip_row(proposed, candidate["generation"])
+        if old_row is None or proposed_row is None or old_row != proposed_row:
+            return False
+        # A missing generation link is not equivalent to a verified link.
+        if ("source_catalog_generation" in old) != ("source_catalog_generation" in proposed):
+            return False
+    return True
